@@ -102,7 +102,7 @@ What a Dupelix card shows depends on what the Dupelix server reports. Current se
 - **Who is watching**: the account and profile, as "Account (Profile)" when they differ. When someone watches on another account's device sign-in, the card adds "signed in as" that account.
 
 - **Client address, location, and LAN or WAN** need the Dupelix permission **See playback client IP addresses** (`activity.network`) on the key, or the location is left out. Without the address, LAN or WAN still shows when Dupelix says whether the client is local.
-- **SRTL source**: Dupelix does not report file paths to SRTL, so Dupelix cards show no local or remote storage badge.
+- **SRTL source** needs **See the file each stream plays** (`activity.paths`), which only an administrator's key can carry. With it, Dupelix sends the library path it opens for each stream (for a title with several versions, the one playing), and SRTL maps it through the server's path prefix mappings to its links like a Plex or Jellyfin path; when Dupelix sees the library at the same path as SRTL, no mapping is needed. Without the permission, or when Dupelix does not know the path, the card shows no local or remote badge.
 - **Stop** needs **Stop playback streams** (`activity.stop`), as above.
 - **Guest profiles** appear only with **Let API keys created by this role include guests' streams** (`activity.guests`), which stopping a guest's stream also needs.
 

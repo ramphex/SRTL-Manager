@@ -546,7 +546,10 @@ export function parseJellyfinSession(raw: unknown, now: Date = new Date()): Pars
 // output media, the transcoder (hardware use, tone mapping, speed, throttling, how far ahead it is), throughput,
 // network, and whether the session can be stopped; the address needs the activity.network scope. Older servers
 // send less, so each field is read when present and left empty when not, never guessed. Enums may grow: a value
-// SRTL does not know reads as empty. Dupelix does not report file paths to SRTL.
+// SRTL does not know reads as empty. With the activity.paths scope (an admin's key only) a session carries filePath:
+// the library path as Dupelix opens it under its media root, not resolved, and for a title with several versions
+// the one playing. It is missing or null without the scope or when Dupelix does not know it, and then the card
+// has no local or remote label.
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const dupelixHardwareEncoder = /(?:nvenc|qsv|vaapi|videotoolbox|amf|v4l2m2m|mediacodec|rkmpp|omx|mf)(?:$|[@_])/i;
@@ -811,13 +814,13 @@ export function parseDupelixSession(raw: unknown, now: Date = new Date()): Parse
   const signInId = str(session.signInAccountId);
   const accountId = str(session.accountId);
   const signedInAs = signInName && text(session.displayName) && ((signInId && accountId && signInId !== accountId) || (!signInId && signInName.toLowerCase() !== text(session.displayName)!.toLowerCase())) ? signInName : null;
-  const file = obj(session.file);
   const client = obj(session.client);
 
   return {
     sessionKey,
     itemKey: titleId,
-    filePath: str(session.filePath) ?? str(session.path) ?? str(file?.path) ?? null,
+    // Only the contract's field: a path read from anywhere else could label the wrong file.
+    filePath: str(session.filePath),
     posterPath: dupelixPosterPath(titleId),
     terminateId: null,
     // Dupelix says per session whether it can be stopped; the key also needs activity.stop.
