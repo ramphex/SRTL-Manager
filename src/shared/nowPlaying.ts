@@ -87,7 +87,8 @@ export interface NowPlayingStream {
   // What the client receives when the server changes the stream; null for direct play.
   output: NowPlayingMediaInfo | null;
   transcode: NowPlayingTranscode | null;
-  // Plex reports a reserved ("nominal") bandwidth per stream; anything else is an estimate from bitrates.
+  // "nominal" is the server's own figure, shown as is: Plex's reserved bandwidth, or Dupelix's send rate over the
+  // last ~20 s (which can be 0 while a player is buffered ahead). "estimate" comes from the media bitrates.
   bandwidth: { kbps: number | null; kind: "nominal" | "estimate" };
   network: { location: "lan" | "wan" | null; ip: string | null; relayed: boolean; secure: boolean | null; geo: NowPlayingGeo | null };
   srtl: NowPlayingSource;

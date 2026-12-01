@@ -8,6 +8,10 @@ All notable changes are documented here. The project follows Semantic Versioning
 
 - **Local or remote on Dupelix streams.** Now Playing labels a Dupelix stream local or remote when the API key has the Dupelix permission **See the file each stream plays** (`activity.paths`, Dupelix API revision 157), which only an administrator's key can carry. SRTL maps the path Dupelix plays through the server's path prefix mappings to its links, the same way as for Plex and Jellyfin. Without the permission, or when Dupelix does not know the path, the card shows no label, as before.
 
+### Changed
+
+- **Dupelix bandwidth is the real send rate.** A Dupelix stream's bandwidth is now the rate Dupelix actually sent to the player over about the last 20 seconds (`sendRateKbps`, Dupelix API revision 167), counted in the total like Plex's figure. It reads 0 while the player is buffered ahead and paused streams are still left out of the total. An older Dupelix shows an estimate from the bitrate. SRTL no longer reads Dupelix's burst throughput figure, which ran far above what a stream actually used.
+
 ## [0.1.6-beta.3] - 2026-11-26
 
 Dupelix streams in Now Playing now arrive live over Dupelix's activity stream, with polling as the fallback. The container image picks up Debian's latest security fixes, and the automated checks run faster. There is no database migration.

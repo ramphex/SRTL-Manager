@@ -543,13 +543,16 @@ export function parseJellyfinSession(raw: unknown, now: Date = new Date()): Pars
 // One entry of Dupelix's GET /api/v1/activity/sessions (ActivitySession, contract revision 148). It carries the
 // account, profile and signed-in account, device and client, the title with its show, episode and artwork, the
 // state, pause and buffering, position and duration, the route and its reason, per-track decisions, source and
-// output media, the transcoder (hardware use, tone mapping, speed, throttling, how far ahead it is), throughput,
+// output media, the transcoder (hardware use, tone mapping, speed, throttling, how far ahead it is), the send rate,
 // network, and whether the session can be stopped; the address needs the activity.network scope. Older servers
 // send less, so each field is read when present and left empty when not, never guessed. Enums may grow: a value
 // SRTL does not know reads as empty. With the activity.paths scope (an admin's key only) a session carries filePath:
 // the library path as Dupelix opens it under its media root, not resolved, and for a title with several versions
 // the one playing. It is missing or null without the scope or when Dupelix does not know it, and then the card
-// has no local or remote label.
+// has no local or remote label. Bandwidth is sendRateKbps (revision 167): the rate of bytes actually sent to the
+// client over about the last 20 seconds, 0 once sending stops (a player buffered ahead). Without it the card shows
+// an estimate from the bitrate. throughputKbps is not read: it is a lifetime burst rate measured inside socket writes,
+// far above what the stream uses, and Dupelix has deprecated it.
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const dupelixHardwareEncoder = /(?:nvenc|qsv|vaapi|videotoolbox|amf|v4l2m2m|mediacodec|rkmpp|omx|mf)(?:$|[@_])/i;
@@ -608,6 +611,13 @@ function kbpsField(media: Json | null, ...prefixes: string[]): number | null {
     if (bps !== null) return bpsToKbps(bps);
   }
   return null;
+}
+
+// Dupelix's send rate in kbps. 0 is a real reading (nothing sent lately), unlike a 0 bitrate, which means unknown.
+function dupelixSendRate(value: unknown): number | null {
+  const kbps = num(value);
+  if (kbps === null || kbps < 0) return null;
+  return kbps === 0 ? 0 : clampKbps(kbps);
 }
 
 // A media description: the session's `source` or `output`. Only fields that say their unit are read.
@@ -802,7 +812,7 @@ export function parseDupelixSession(raw: unknown, now: Date = new Date()): Parse
   const reportedLocation = lower(network?.location) ?? lower(session.location) ?? lower(session.network);
   const local = bool(network?.local) ?? bool(session.local) ?? bool(session.isLocal);
   const location = reportedLocation === "lan" || reportedLocation === "wan" ? reportedLocation : local !== null ? (local ? "lan" : "wan") : ip ? (isPrivateAddress(ip) ? "lan" : "wan") : null;
-  const reportedBandwidth = kbpsField(session, "throughput", "bandwidth");
+  const sendRate = dupelixSendRate(session.sendRateKbps);
   const duration = num(session.durationMs) ?? num(title.runtimeMs);
   const readyAhead = num(transcoderField("readyAheadMs"));
   const positionMs = Math.max(0, Math.round(num(session.positionMs) ?? 0));
@@ -852,7 +862,7 @@ export function parseDupelixSession(raw: unknown, now: Date = new Date()): Parse
       source,
       output,
       transcode,
-      bandwidth: reportedBandwidth !== null ? { kbps: reportedBandwidth, kind: "nominal" } : { kbps: output?.bitrateKbps ?? source.bitrateKbps, kind: "estimate" },
+      bandwidth: sendRate !== null ? { kbps: sendRate, kind: "nominal" } : { kbps: output?.bitrateKbps ?? source.bitrateKbps, kind: "estimate" },
       network: { location, ip, relayed: bool(session.relayed) === true, secure: bool(network?.secure) ?? bool(session.secure), geo: null }
     }
   };

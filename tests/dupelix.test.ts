@@ -17,7 +17,7 @@ import { getWatchSyncState, loadWatchSyncContext } from "../src/server/lib/watch
 import { DupelixClient, dupelixKeyExpired, dupelixKeyLanOnly, dupelixKeyRejected, dupelixWrongAddress } from "../src/server/lib/dupelixClient";
 import { retryAfterMs, watchSyncHttpTiming } from "../src/server/lib/watchSyncHttp";
 import type { MediaServerList } from "../src/shared/mediaServers";
-import type { NowPlayingHostEvent, NowPlayingSnapshot } from "../src/shared/nowPlaying";
+import { summarizeStreams, type NowPlayingHostEvent, type NowPlayingSnapshot } from "../src/shared/nowPlaying";
 import { readSetupToken } from "./authHelpers";
 import { dupelixArtworkUrl, dupelixDirectStream, dupelixEnded, dupelixGuestSession, dupelixHardwareTranscode, dupelixIds, dupelixFullSession, dupelixRichSession, dupelixSession, dupelixTitle } from "./dupelixFixtures";
 import { createTestDatabase } from "./testDb";
@@ -86,7 +86,8 @@ describe("Dupelix session mapping", () => {
       source: { container: "mkv", videoCodec: "hevc", width: 3840, height: 2160, resolution: "4K", dynamicRange: "HDR10", audioCodec: "truehd", audioChannels: 8, bitrateKbps: 42_000 },
       output: { container: "ts", videoCodec: "h264", width: 1920, height: 1080, resolution: "1080p", dynamicRange: "SDR", audioCodec: "aac", audioChannels: 2, bitrateKbps: 8000 },
       transcode: { engine: "cpu", hardwareEncode: null },
-      bandwidth: { kbps: 8500, kind: "nominal" },
+      // bandwidthKbps is not a Dupelix field: without sendRateKbps the output bitrate is the estimate.
+      bandwidth: { kbps: 8000, kind: "estimate" },
       network: { location: "wan", ip: "203.0.113.25" }
     });
     // A title's runtime stands in for the duration, a paused flag or richer state is honoured, and a private address is LAN.
@@ -112,7 +113,7 @@ describe("Dupelix session mapping", () => {
       source: { container: "mkv", videoCodec: "hevc", resolution: "4K", dynamicRange: "Dolby Vision", audioCodec: "eac3", audioChannels: 6, bitrateKbps: 38_000 },
       output: { container: "mp4", videoCodec: "h264", resolution: "1080p", dynamicRange: "SDR", audioCodec: "eac3", audioChannels: 6, bitrateKbps: 9000 },
       transcode: { engine: "hardware", hardwareEncode: "h264_nvenc", hardwareDecode: "GPU", speed: 2.4, throttled: false, reasons: ["This TV cannot play HEVC.", "HDR tone mapped to SDR on the GPU"] },
-      bandwidth: { kbps: 9100, kind: "nominal" },
+      bandwidth: { kbps: 6900, kind: "nominal" },
       network: { location: "wan", ip: "198.51.100.40", secure: true }
     });
     // Track decisions outrank the route: copied video and audio make a direct stream, and a hardware flag of false means CPU.
@@ -135,6 +136,26 @@ describe("Dupelix session mapping", () => {
     for (const filePath of [null, undefined, "", "   ", true, { path: "/x.mkv" }]) expect(parseDupelixSession(dupelixSession({ filePath }), now)!.filePath).toBeNull();
     // Direct play has nothing prepared ahead by the server.
     expect(parseDupelixSession(dupelixSession({ readyAheadMs: 30_000 }), now)!.stream.bufferedMs).toBeNull();
+  });
+
+  it("uses Dupelix's send rate for bandwidth, 0 included, and falls back to a bitrate estimate, never the burst throughput", () => {
+    const full = dupelixFullSession();
+    const bandwidth = (session: Record<string, unknown>) => parseDupelixSession(session, now)!.stream.bandwidth;
+    expect(bandwidth(full)).toEqual({ kbps: 6900, kind: "nominal" });
+    // A player buffered ahead gets nothing for a while: 0 is a reading, not unknown.
+    expect(bandwidth({ ...full, sendRateKbps: 0 })).toEqual({ kbps: 0, kind: "nominal" });
+    expect(bandwidth({ ...full, sendRateKbps: "4200" })).toEqual({ kbps: 4200, kind: "nominal" });
+    // Without a send rate (an older Dupelix), the output bitrate, else the source bitrate, is an estimate; throughputKbps is ignored.
+    const { sendRateKbps: _sendRate, ...older } = full;
+    expect(bandwidth(older)).toEqual({ kbps: 9000, kind: "estimate" });
+    expect(bandwidth({ ...older, output: { ...(full.output as object), bitrateKbps: null } })).toEqual({ kbps: 38_000, kind: "estimate" });
+    for (const sendRateKbps of [null, -5, "fast", 2_147_483_647]) expect(bandwidth({ ...full, sendRateKbps })).toEqual({ kbps: 9000, kind: "estimate" });
+    expect(bandwidth({ ...older, throughputBps: 113_000_000, bandwidthKbps: 8500, bandwidthBps: 8_500_000 })).toEqual({ kbps: 9000, kind: "estimate" });
+    // A paused stream keeps its figure; the summary leaves it out of the total.
+    const paused = parseDupelixSession({ ...full, paused: true, sendRateKbps: 0 }, now)!.stream;
+    expect(paused).toMatchObject({ state: "paused", bandwidth: { kbps: 0, kind: "nominal" } });
+    const playing = parseDupelixSession(full, now)!.stream;
+    expect(summarizeStreams([playing, { ...paused, bandwidth: { kbps: 5000, kind: "nominal" } }])).toMatchObject({ totalKbps: 6900, totalIsEstimate: false });
   });
 
   it("tells hardware and software encoders apart, and the codec they write", () => {
@@ -667,6 +688,23 @@ describe("Now Playing on Dupelix's activity stream", () => {
   };
   const polls = () => mock.requests.filter((entry) => entry.path.startsWith("/api/v1/activity/sessions?")).length;
   const sessionId = "9ef2cfab-bdeb-4fa0-8b9d-e0cefcbdff10";
+
+  it("updates a stream's send rate from session events, down to 0 and back, without polling", async () => {
+    mock.sessions = [dupelixSession({ sendRateKbps: 6900 })];
+    const view = watchHub();
+    await waitFor(() => view.latest()?.servers[0]?.status === "live" && view.latest()!.streams[0]?.bandwidth.kbps === 6900);
+    expect(view.latest()!.streams[0]!.bandwidth).toEqual({ kbps: 6900, kind: "nominal" });
+    const pollsBefore = polls();
+    mock.push("session", dupelixSession({ sendRateKbps: 0 }));
+    await waitFor(() => view.latest()?.streams[0]?.bandwidth.kbps === 0);
+    expect(view.latest()!.streams[0]!.bandwidth).toEqual({ kbps: 0, kind: "nominal" });
+    expect(view.latest()!.summary.totalKbps).toBe(0);
+    mock.push("session", dupelixSession({ sendRateKbps: 12_400, throughputKbps: 113_000 }));
+    await waitFor(() => view.latest()?.streams[0]?.bandwidth.kbps === 12_400);
+    expect(view.latest()!.summary).toMatchObject({ totalKbps: 12_400, totalIsEstimate: false });
+    expect(polls()).toBe(pollsBefore);
+    view.unsubscribe();
+  });
 
   it("goes Live, replaces on a snapshot, applies session updates and ends without polling, with one key header and no forwarding headers", async () => {
     mock.sessions = [dupelixSession()];
