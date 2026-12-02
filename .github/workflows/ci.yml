@@ -226,7 +226,7 @@ jobs:
       - name: Validate container definition
         run: docker build --check .
       - name: Build container
-        run: docker build -t srtl-manager:ci .
+        run: docker build --build-arg APT_REFRESH="$(date -u +%F)" -t srtl-manager:ci .
       - name: Scan container
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -282,6 +282,11 @@ jobs:
           echo "value=$version" >> "$GITHUB_OUTPUT"
       - name: Validate container definition
         run: docker build --check .
+      # The scan build and the publish build share this value, so the published image
+      # carries the packages that were scanned. It changes daily to refresh them.
+      - id: apt-refresh
+        name: Record the package refresh date
+        run: echo "value=$(date -u +%F)" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       # Scanned before anything is pushed, so a public version tag never points at an image that failed the scan.
@@ -293,6 +298,7 @@ jobs:
           load: true
           push: false
           tags: srtl-manager:beta-scan
+          build-args: APT_REFRESH=${{ steps.apt-refresh.outputs.value }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Scan the beta image before publishing
@@ -322,6 +328,7 @@ jobs:
           push: true
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
+          build-args: APT_REFRESH=${{ steps.apt-refresh.outputs.value }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: mode=max

@@ -36,7 +36,11 @@ LABEL org.opencontainers.image.source="https://github.com/ramphex/SRTL-Manager"
 # CVE-2025-6020) before installing anything else. The container scan fails on
 # fixed HIGH or CRITICAL issues, so this keeps it passing between refreshes.
 COPY docker/apt.postgresql.org.asc /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+# A warm build cache would otherwise keep the packages from the day the layer was
+# first built. CI passes the build date here, so a new day reruns the upgrade.
+ARG APT_REFRESH=unset
 RUN set -eu \
+    && echo "Debian package refresh: ${APT_REFRESH}" \
     && apt-get update \
     && apt-get upgrade --no-install-recommends -y \
     && apt-get install --no-install-recommends -y ca-certificates ffmpeg tini \
