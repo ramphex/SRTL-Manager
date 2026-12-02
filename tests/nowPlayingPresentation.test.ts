@@ -114,6 +114,8 @@ describe("Now Playing presentation", () => {
     expect(streamQuality({ ...transcode, videoDecision: "copy", output: media({ resolution: "720p" }) })).toBe("4K");
     expect(streamSummaryLine({ ...direct, bandwidth: { kbps: 54_000, kind: "estimate" } })).toBe("≈ 54.0 Mbps · 1080p");
     expect(streamSummaryLine({ ...direct, bandwidth: { kbps: null, kind: "nominal" } })).toBe("Bandwidth unknown · 1080p");
+    // A send rate of 0 (a player buffered ahead) is a reading, shown as such.
+    expect(streamSummaryLine({ ...direct, bandwidth: { kbps: 0, kind: "nominal" } })).toBe("0 kbps · 1080p");
     // Music has no video, so the line names the audio format instead.
     expect(streamSummaryLine({ ...direct, source: media({ videoCodec: null, resolution: null, width: null, height: null, audioCodec: "flac" }) })).toBe("8.2 Mbps · FLAC Stereo");
   });

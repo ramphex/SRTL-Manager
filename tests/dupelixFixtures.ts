@@ -134,7 +134,9 @@ export const dupelixFullSession = () => dupelixSession({
   audio: { decision: "copy", codec: "eac3", language: "eng" },
   subtitle: { decision: "burn", codec: "pgs", language: "English" },
   transcoder: { hardwareEncode: true, hardwareDecode: true, toneMapping: "gpu", encoderSpeed: 2.37, throttled: false, readyAheadMs: 45_000 },
-  throughputKbps: 9100,
+  // The deprecated lifetime burst rate, far above the stream; SRTL ignores it.
+  throughputKbps: 113_000,
+  sendRateKbps: 6900,
   network: { local: false, secure: true },
   remoteAddress: "198.51.100.40",
   canStop: true

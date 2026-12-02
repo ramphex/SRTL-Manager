@@ -6,7 +6,8 @@ import { WatchSyncError, normalizeServerUrl, watchSyncJson } from "./watchSyncHt
 // Dupelix speaks its own API under /api/v1. SRTL authenticates with an API key (msk_...) in the Authorization
 // header only; Dupelix refuses credentials in the query string. The key needs activity.read for Now Playing;
 // activity.stop, activity.network and activity.guests add Stop, client addresses and guest profiles, and
-// library.read lets SRTL look up a title's artwork when a stream carries none. Dupelix's key form (Admin >
+// library.read lets SRTL look up a title's artwork when a stream carries none. activity.paths adds each stream's
+// file path, which Now Playing maps to SRTL's links for the local or remote label; only an admin's key can carry it. Dupelix's key form (Admin >
 // Integrations) names these as permissions, which is what SRTL's messages show. A key another machine sent over plain
 // HTTP becomes LAN only and is refused on Dupelix's HTTPS address; keys used on Dupelix's own address or its
 // integration network are not marked. On Dupelix's local integration routes every request needs the

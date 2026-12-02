@@ -11,11 +11,14 @@ export function supportsWatchSync(kind: MediaServerKind): kind is WatchSyncCapab
 
 // Dupelix API key scopes: the ones Now Playing needs, and the ones that add features when the key has them.
 // Streams carry their own artwork, so library.read only lets SRTL look a title's artwork up when a stream has none.
+// activity.paths adds each stream's file path, which Now Playing maps to SRTL's links for the local or remote label;
+// Dupelix lets only an admin's key carry it.
 export const dupelixRequiredScopes = ["activity.read"] as const;
 export const dupelixOptionalScopes = [
   { scope: "activity.stop", purpose: "the Stop button" },
   { scope: "activity.network", purpose: "client addresses, location, and LAN or WAN" },
   { scope: "activity.guests", purpose: "guest profiles' streams, and stopping them" },
+  { scope: "activity.paths", purpose: "the file each stream plays, for local or remote" },
   { scope: "library.read", purpose: "artwork for streams that carry none" }
 ] as const;
 
@@ -26,6 +29,7 @@ export const dupelixPermissionNames: Readonly<Record<string, string>> = {
   "activity.stop": "Stop playback streams",
   "activity.network": "See playback client IP addresses",
   "activity.guests": "Let API keys created by this role include guests' streams",
+  "activity.paths": "See the file each stream plays",
   "library.read": "Browse the library"
 };
 

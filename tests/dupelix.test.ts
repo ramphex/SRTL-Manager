@@ -5,17 +5,19 @@ import type { ServerResponse } from "node:http";
 import fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp, type AppContext } from "../src/server/app";
-import { openDatabase } from "../src/server/db/database";
+import { nowIso, openDatabase, type DatabaseContext } from "../src/server/db/database";
+import * as schema from "../src/server/db/schema";
 import { markOnboardingCompleteForExistingInstall } from "../src/server/lib/onboarding";
 import { loadMediaServers, type MediaServerRecord } from "../src/server/lib/mediaServers";
 import { dupelixEncoderCodec, dupelixEncoderEngine, dupelixPosterPath, parseDupelixSession } from "../src/server/lib/nowPlaying/classify";
 import { NowPlayingHub, type NowPlayingEvent, type NowPlayingTiming } from "../src/server/lib/nowPlaying/hub";
+import { SourceResolver } from "../src/server/lib/nowPlaying/sourceResolver";
 import { DupelixLiveAdapter, dupelixArtworkAllowed, dupelixArtworkHttp, dupelixArtworkLink, dupelixStopNeedsScope, dupelixStopRefused, dupelixStopUnavailable, pickDupelixPoster } from "../src/server/lib/nowPlaying/upstream";
 import { getWatchSyncState, loadWatchSyncContext } from "../src/server/lib/watchSync";
 import { DupelixClient, dupelixKeyExpired, dupelixKeyLanOnly, dupelixKeyRejected, dupelixWrongAddress } from "../src/server/lib/dupelixClient";
 import { retryAfterMs, watchSyncHttpTiming } from "../src/server/lib/watchSyncHttp";
 import type { MediaServerList } from "../src/shared/mediaServers";
-import type { NowPlayingHostEvent, NowPlayingSnapshot } from "../src/shared/nowPlaying";
+import { summarizeStreams, type NowPlayingHostEvent, type NowPlayingSnapshot } from "../src/shared/nowPlaying";
 import { readSetupToken } from "./authHelpers";
 import { dupelixArtworkUrl, dupelixDirectStream, dupelixEnded, dupelixGuestSession, dupelixHardwareTranscode, dupelixIds, dupelixFullSession, dupelixRichSession, dupelixSession, dupelixTitle } from "./dupelixFixtures";
 import { createTestDatabase } from "./testDb";
@@ -84,7 +86,8 @@ describe("Dupelix session mapping", () => {
       source: { container: "mkv", videoCodec: "hevc", width: 3840, height: 2160, resolution: "4K", dynamicRange: "HDR10", audioCodec: "truehd", audioChannels: 8, bitrateKbps: 42_000 },
       output: { container: "ts", videoCodec: "h264", width: 1920, height: 1080, resolution: "1080p", dynamicRange: "SDR", audioCodec: "aac", audioChannels: 2, bitrateKbps: 8000 },
       transcode: { engine: "cpu", hardwareEncode: null },
-      bandwidth: { kbps: 8500, kind: "nominal" },
+      // bandwidthKbps is not a Dupelix field: without sendRateKbps the output bitrate is the estimate.
+      bandwidth: { kbps: 8000, kind: "estimate" },
       network: { location: "wan", ip: "203.0.113.25" }
     });
     // A title's runtime stands in for the duration, a paused flag or richer state is honoured, and a private address is LAN.
@@ -110,7 +113,7 @@ describe("Dupelix session mapping", () => {
       source: { container: "mkv", videoCodec: "hevc", resolution: "4K", dynamicRange: "Dolby Vision", audioCodec: "eac3", audioChannels: 6, bitrateKbps: 38_000 },
       output: { container: "mp4", videoCodec: "h264", resolution: "1080p", dynamicRange: "SDR", audioCodec: "eac3", audioChannels: 6, bitrateKbps: 9000 },
       transcode: { engine: "hardware", hardwareEncode: "h264_nvenc", hardwareDecode: "GPU", speed: 2.4, throttled: false, reasons: ["This TV cannot play HEVC.", "HDR tone mapped to SDR on the GPU"] },
-      bandwidth: { kbps: 9100, kind: "nominal" },
+      bandwidth: { kbps: 6900, kind: "nominal" },
       network: { location: "wan", ip: "198.51.100.40", secure: true }
     });
     // Track decisions outrank the route: copied video and audio make a direct stream, and a hardware flag of false means CPU.
@@ -125,9 +128,34 @@ describe("Dupelix session mapping", () => {
     // The same account signed in and watching shows no second name.
     expect(parseDupelixSession(dupelixSession(), now)!.stream.user).toEqual({ id: dupelixIds.account, name: "Alex" });
     expect(parseDupelixSession(dupelixSession({ network: { local: true } }), now)!.stream.network.location).toBe("lan");
-    expect(parseDupelixSession(dupelixSession({ path: "/data/media/movies/Example Movie (2024)/Example Movie.mkv" }), now)!.filePath).toBe("/data/media/movies/Example Movie (2024)/Example Movie.mkv");
+    // Only the contract's filePath is read; other names are not taken for the played file.
+    expect(parseDupelixSession(dupelixSession({ filePath: "/data/media/movies/Example Movie (2024)/Example Movie.mkv" }), now)!.filePath).toBe("/data/media/movies/Example Movie (2024)/Example Movie.mkv");
+    expect(parseDupelixSession(dupelixSession({ path: "/data/media/movies/Example Movie (2024)/Example Movie.mkv" }), now)!.filePath).toBeNull();
+    expect(parseDupelixSession(dupelixSession({ file: { path: "/data/media/movies/Example Movie (2024)/Example Movie.mkv" } }), now)!.filePath).toBeNull();
+    // Without activity.paths, or when Dupelix does not know the file, the path is missing or null.
+    for (const filePath of [null, undefined, "", "   ", true, { path: "/x.mkv" }]) expect(parseDupelixSession(dupelixSession({ filePath }), now)!.filePath).toBeNull();
     // Direct play has nothing prepared ahead by the server.
     expect(parseDupelixSession(dupelixSession({ readyAheadMs: 30_000 }), now)!.stream.bufferedMs).toBeNull();
+  });
+
+  it("uses Dupelix's send rate for bandwidth, 0 included, and falls back to a bitrate estimate, never the burst throughput", () => {
+    const full = dupelixFullSession();
+    const bandwidth = (session: Record<string, unknown>) => parseDupelixSession(session, now)!.stream.bandwidth;
+    expect(bandwidth(full)).toEqual({ kbps: 6900, kind: "nominal" });
+    // A player buffered ahead gets nothing for a while: 0 is a reading, not unknown.
+    expect(bandwidth({ ...full, sendRateKbps: 0 })).toEqual({ kbps: 0, kind: "nominal" });
+    expect(bandwidth({ ...full, sendRateKbps: "4200" })).toEqual({ kbps: 4200, kind: "nominal" });
+    // Without a send rate (an older Dupelix), the output bitrate, else the source bitrate, is an estimate; throughputKbps is ignored.
+    const { sendRateKbps: _sendRate, ...older } = full;
+    expect(bandwidth(older)).toEqual({ kbps: 9000, kind: "estimate" });
+    expect(bandwidth({ ...older, output: { ...(full.output as object), bitrateKbps: null } })).toEqual({ kbps: 38_000, kind: "estimate" });
+    for (const sendRateKbps of [null, -5, "fast", 2_147_483_647]) expect(bandwidth({ ...full, sendRateKbps })).toEqual({ kbps: 9000, kind: "estimate" });
+    expect(bandwidth({ ...older, throughputBps: 113_000_000, bandwidthKbps: 8500, bandwidthBps: 8_500_000 })).toEqual({ kbps: 9000, kind: "estimate" });
+    // A paused stream keeps its figure; the summary leaves it out of the total.
+    const paused = parseDupelixSession({ ...full, paused: true, sendRateKbps: 0 }, now)!.stream;
+    expect(paused).toMatchObject({ state: "paused", bandwidth: { kbps: 0, kind: "nominal" } });
+    const playing = parseDupelixSession(full, now)!.stream;
+    expect(summarizeStreams([playing, { ...paused, bandwidth: { kbps: 5000, kind: "nominal" } }])).toMatchObject({ totalKbps: 6900, totalIsEstimate: false });
   });
 
   it("tells hardware and software encoders apart, and the codec they write", () => {
@@ -661,6 +689,23 @@ describe("Now Playing on Dupelix's activity stream", () => {
   const polls = () => mock.requests.filter((entry) => entry.path.startsWith("/api/v1/activity/sessions?")).length;
   const sessionId = "9ef2cfab-bdeb-4fa0-8b9d-e0cefcbdff10";
 
+  it("updates a stream's send rate from session events, down to 0 and back, without polling", async () => {
+    mock.sessions = [dupelixSession({ sendRateKbps: 6900 })];
+    const view = watchHub();
+    await waitFor(() => view.latest()?.servers[0]?.status === "live" && view.latest()!.streams[0]?.bandwidth.kbps === 6900);
+    expect(view.latest()!.streams[0]!.bandwidth).toEqual({ kbps: 6900, kind: "nominal" });
+    const pollsBefore = polls();
+    mock.push("session", dupelixSession({ sendRateKbps: 0 }));
+    await waitFor(() => view.latest()?.streams[0]?.bandwidth.kbps === 0);
+    expect(view.latest()!.streams[0]!.bandwidth).toEqual({ kbps: 0, kind: "nominal" });
+    expect(view.latest()!.summary.totalKbps).toBe(0);
+    mock.push("session", dupelixSession({ sendRateKbps: 12_400, throughputKbps: 113_000 }));
+    await waitFor(() => view.latest()?.streams[0]?.bandwidth.kbps === 12_400);
+    expect(view.latest()!.summary).toMatchObject({ totalKbps: 12_400, totalIsEstimate: false });
+    expect(polls()).toBe(pollsBefore);
+    view.unsubscribe();
+  });
+
   it("goes Live, replaces on a snapshot, applies session updates and ends without polling, with one key header and no forwarding headers", async () => {
     mock.sessions = [dupelixSession()];
     const view = watchHub();
@@ -823,6 +868,106 @@ describe("Now Playing on Dupelix's activity stream", () => {
     expect(mock.openStreams.size).toBe(1);
     hub!.close();
     await waitFor(() => mock.openStreams.size === 0, 1000);
+    view.unsubscribe();
+  });
+});
+
+// The played file's path, mapped to SRTL's links by the same resolver as Plex and Jellyfin.
+describe("Local or remote on Dupelix streams", () => {
+  let mock: MockDupelix;
+  let hub: NowPlayingHub | null = null;
+  let database: Awaited<ReturnType<typeof createTestDatabase>>;
+  let context: DatabaseContext;
+
+  const localFile = "/mnt/links/movies/Example Movie (2024)/Example Movie (2024).mkv";
+  const remoteFile = "/mnt/links/tv/Example Show/Season 02/Example Show - S02E05.mkv";
+  const localStream = "9ef2cfab-bdeb-4fa0-8b9d-e0cefcbdff10";
+  const remoteStream = "a0f3d0bc-cefc-4ab1-9cae-f1dfacdeaa11";
+
+  beforeEach(async () => {
+    database = await createTestDatabase();
+    context = await openDatabase(database.databaseUrl);
+    const timestamp = nowIso();
+    const link = (linkPath: string, kind: string, policy: string) => ({
+      section: linkPath.split("/")[3]!, itemName: linkPath.split("/")[4]!, relativePath: linkPath.slice("/mnt/links/".length), linkPath, targetPath: `/storage${linkPath}`,
+      kind, targetExists: true, isMedia: true, storagePolicy: policy, resolvedStorageFileId: null, updatedAt: timestamp
+    });
+    await context.db.insert(schema.mediaLinks).values([link(localFile, "local", "location_1"), link(remoteFile, "remote", "location_2")]);
+    mock = new MockDupelix();
+    mock.streamEnabled = true;
+    mock.scopes.add("activity.paths");
+    await mock.start();
+  });
+
+  afterEach(async () => {
+    hub?.close();
+    hub = null;
+    await mock.stop();
+    await context.close();
+    await database.cleanup();
+  });
+
+  const watchHub = (prefixMappings: MediaServerRecord["prefixMappings"]) => {
+    const resolver = new SourceResolver(context.db);
+    const servers: MediaServerRecord[] = [{ id: "dx1", kind: "dupelix", name: "Dupelix", url: mock.base, token: mock.apiKey, prefixMappings, machineIdentifier: null, accountName: null, accountId: null, version: null, lastCheckedAt: null, lastError: null }];
+    hub = new NowPlayingHub({
+      loadServers: async () => servers,
+      clientIdentifier: async () => "client-1",
+      loadSettings: async () => ({ geoLookup: false }),
+      resolveSource: (serverId, mappings, filePath) => resolver.resolve(serverId, mappings, filePath),
+      createAdapter: (config) => new DupelixLiveAdapter(config, { streamIdleMs: 400 }),
+      hostMonitor: idleHost,
+      timing: { ...fastTiming, safetyPollMs: 60_000 }
+    });
+    let latest: NowPlayingSnapshot | null = null;
+    const unsubscribe = hub.subscribe((event: NowPlayingEvent) => { if (event.type === "sessions") latest = event.snapshot; });
+    const source = (id: string) => (latest as NowPlayingSnapshot | null)?.streams.find((stream) => stream.sessionKey === id)?.srtl.status;
+    return { unsubscribe, source, latest: () => latest as NowPlayingSnapshot | null };
+  };
+
+  it("labels a stream local or remote from the path Dupelix plays, as is when it sees the library where SRTL does", async () => {
+    mock.sessions = [dupelixSession({ filePath: localFile }), { ...dupelixHardwareTranscode(), filePath: remoteFile }];
+    const view = watchHub([]);
+    await waitFor(() => view.source(localStream) === "local" && view.source(remoteStream) === "remote");
+    expect(view.latest()!.streams.find((stream) => stream.sessionKey === localStream)!.srtl).toEqual({ status: "local", locationName: "Local", policy: "location_1" });
+    expect(view.latest()!.streams.find((stream) => stream.sessionKey === remoteStream)!.srtl).toEqual({ status: "remote", locationName: "Remote", policy: "location_2" });
+    expect(view.latest()!.servers[0]).toMatchObject({ status: "live", message: null });
+    view.unsubscribe();
+  });
+
+  it("maps the path through the server's prefix mappings, and carries a changed path through session events", async () => {
+    mock.sessions = [dupelixSession({ filePath: "/media/movies/Example Movie (2024)/Example Movie (2024).mkv" })];
+    const view = watchHub([{ serverPrefix: "/media", srtlPrefix: "/mnt/links" }]);
+    await waitFor(() => view.source(localStream) === "local" && view.latest()!.servers[0]!.status === "live");
+    // A session event with another version's path relabels the card.
+    mock.push("session", dupelixSession({ filePath: "/media/tv/Example Show/Season 02/Example Show - S02E05.mkv" }));
+    await waitFor(() => view.source(localStream) === "remote");
+    // A path SRTL has no link for is not labelled local or remote.
+    mock.push("session", dupelixSession({ filePath: "/media/movies/Other Movie (2020)/Other Movie (2020).mkv" }));
+    await waitFor(() => view.source(localStream) === "unlinked");
+    // A snapshot carries paths too.
+    mock.push("snapshot", { sessions: [dupelixSession({ filePath: "/media/movies/Example Movie (2024)/Example Movie (2024).mkv" })] });
+    await waitFor(() => view.source(localStream) === "local");
+    // An event without the path drops the label instead of keeping the old one.
+    mock.push("session", dupelixSession({ filePath: null }));
+    await waitFor(() => view.source(localStream) === "unknown");
+    view.unsubscribe();
+  });
+
+  it("shows no label and no warning when the key lacks activity.paths or the path is unknown", async () => {
+    mock.scopes.delete("activity.paths");
+    mock.sessions = [dupelixSession(), { ...dupelixHardwareTranscode(), filePath: null }];
+    const view = watchHub([]);
+    await waitFor(() => view.latest()?.streams.length === 2 && view.latest()!.servers[0]!.status === "live");
+    expect(view.latest()!.streams.map((stream) => stream.srtl)).toEqual([
+      { status: "unknown", locationName: null, policy: null },
+      { status: "unknown", locationName: null, policy: null }
+    ]);
+    expect(view.latest()!.servers[0]).toMatchObject({ status: "live", message: null });
+    // A relative path is never guessed at.
+    mock.push("session", dupelixSession({ filePath: "movies/Example Movie (2024)/Example Movie (2024).mkv" }));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(view.source(localStream)).toBe("unknown");
     view.unsubscribe();
   });
 });
