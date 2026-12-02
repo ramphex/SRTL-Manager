@@ -1,0 +1,23 @@
+GeoLite2 City database
+======================
+
+This product includes GeoLite Data created by MaxMind, available from
+https://www.maxmind.com.
+
+The GeoLite2 City database in this folder (GeoLite2-City.mmdb.br, the database
+compressed with brotli, and GeoLite2-City.json, which names its edition) is
+licensed under the Creative Commons Attribution-ShareAlike 4.0 International
+License (CC BY-SA 4.0) and MaxMind's GeoLite End User License Agreement:
+
+  https://creativecommons.org/licenses/by-sa/4.0/
+  https://www.maxmind.com/en/geolite2/eula
+
+SRTL Manager uses it only to show the city and country of the public addresses
+of Now Playing clients. It was copied unmodified from SRTL Manager's GitHub
+release "geolite2" when this image was built. A running SRTL replaces it once a
+week from the same release, and stops using any copy built more than 35 days
+ago, as the GeoLite license asks that old editions not be kept in use. When
+this folder holds only this notice, no database was published yet when the
+image was built, and SRTL downloads one at runtime.
+
+The rest of SRTL Manager is licensed separately; see its LICENSE file.

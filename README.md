@@ -57,6 +57,7 @@ Copy `.env.example` to `.env`, then edit these deployment values before starting
 - `SRTL_POSTGRES_PASSWORD`: a database password you must set before Compose will start.
 - `SRTL_EXTRA_SYMLINK_DIRS` (optional): folders of symlinks kept by other tools, checked before an orphan purge. Each also needs a read-only mount. See [Symlinks kept by other tools](docs/orphan-review.md#symlinks-kept-by-other-tools).
 - `SRTL_BACKUP_HOST_PATH`: the folder for scheduled database backups, outside your media roots and owned by `SRTL_UID`. Create it first, or Docker creates it as root and Settings > Backups will say it cannot be written. See [Database backups](docs/backups.md).
+- `SRTL_GEOIP_HOST_PATH`: the folder where SRTL keeps weekly updates of the GeoLite2 City database that places Now Playing clients, owned by `SRTL_UID`. The database itself comes with SRTL; no MaxMind account is needed. See [Now Playing](docs/now-playing.md#geolite2-city-database).
 - `SRTL_SECRET_KEY`: the key that encrypts saved media server tokens and keys and Radarr and Sonarr API keys. Generate it once with `openssl rand -base64 32` and keep a copy with your backups. Compose will not start without it. See [Backup And Restore](#backup-and-restore).
 - `SRTL_UID` and `SRTL_GID`: the host account that can read the managed roots and write to destinations used by copy jobs.
 - `SRTL_BIND_HOST`, `SRTL_WEB_PORT`, and the security settings: review these if the defaults do not match your network or reverse proxy. See [Reverse proxy and network security](#reverse-proxy-and-network-security).
@@ -210,6 +211,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CHANGEL
 SRTL Manager is available under the [MIT License](LICENSE). Contributions are accepted under the same license.
 
 Plex and Jellyfin names and logos are trademarks of their respective owners, used only to identify the server type.
+
+This product includes GeoLite Data created by MaxMind, available from [maxmind.com](https://www.maxmind.com). The GeoLite2 City database that the image ships and SRTL updates from its [`geolite2` release](https://github.com/ramphex/SRTL-Manager/releases/tag/geolite2) is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) and MaxMind's [GeoLite End User License Agreement](https://www.maxmind.com/en/geolite2/eula), not the MIT License. See [Now Playing](docs/now-playing.md#geolite2-city-database).
 
 ## Roadmap
 

@@ -23,7 +23,7 @@ Each stream shows the title (show, season, and episode for TV), the poster, the 
 
 Below that, the stream's technical details are folded into one line: the play method, the bandwidth, and the quality, such as **Transcode (HW)** `10.5 Mbps · 4K → 1080p`. Quality is a resolution label (4K, 1440p, 1080p, 720p, or SD for anything smaller); the arrow appears when a transcode changes it. The chevron next to the line shows the full details below and hides the line; it works with the keyboard too. Each card remembers whether it is expanded until the browser tab is closed, and new cards start folded.
 
-The bottom row of each card shows the **user**, the **server** with its type icon, and the **location**: LAN or WAN, and the place from plex.tv when the lookup is on: "City, State" for a client in the United States (such as "Austin, Texas") and "City, Country" for everyone else. When a part is unknown it is left out, down to just the state and country, or the country alone. The client address is not printed on the card; hover over, focus, or tap the location to see it.
+The bottom row of each card shows the **user**, the **server** with its type icon, and the **location**: LAN or WAN, and the place when the lookup is on (see [Locations of client addresses](#locations-of-client-addresses)): "City, State" for a client in the United States (such as "Austin, Texas") and "City, Country" for everyone else. When a part is unknown it is left out, down to just the state and country, or the country alone. The client address is not printed on the card; hover over, focus, or tap the location to see it.
 
 In detail:
 
@@ -49,7 +49,33 @@ Owners and admins can stop a stream; moderators can only watch this page. The re
 
 ## Locations of client addresses
 
-When **Look up the location of public client addresses with plex.tv** is on (the default, at the bottom of the page), SRTL asks plex.tv where each public client address is, using the token of a connected Plex server. Private, loopback, link-local, and CGNAT (100.64.0.0/10) addresses are never sent. Each answer is cached in memory for a day (failures for ten minutes) and lookups never delay updates. Without a signed-in Plex server, no lookups happen.
+When **Show the location of public client addresses** is on (the default, at the bottom of the page), SRTL looks up where each public client address is. Private, loopback, link-local, and CGNAT (100.64.0.0/10) addresses are never looked up anywhere. Each answer is cached in memory for a day (failures for ten minutes) and lookups never delay updates.
+
+Where the answer comes from:
+
+1. **The GeoLite2 City database**, which comes with SRTL (below). SRTL reads it on its own server, so the address goes nowhere. It names the city, the first subdivision (the state in the United States), and the country.
+2. **plex.tv**, using the token of a connected Plex server, when no current copy of the database is available or the database has no city for the address. When the database knows the country but not the city, plex.tv's city is used only if plex.tv places the address in the same country (and the same region, when the database names one); otherwise the card shows the database's answer. Without a signed-in Plex server, plex.tv is never asked.
+
+Without a current database, locations come from plex.tv alone, as in earlier versions. plex.tv's answers are often less precise; for example, a home connection can show up at its provider's data center.
+
+### GeoLite2 City database
+
+SRTL ships MaxMind's free GeoLite2 City database, so there is nothing to sign up for or set up. The image carries a compressed copy of the edition that was current when it was built, and SRTL unpacks it into memory at start (about 50 MB).
+
+**Updates.** MaxMind publishes a new edition about twice a week. SRTL's GitHub repository republishes each one on its [`geolite2` release](https://github.com/ramphex/SRTL-Manager/releases/tag/geolite2), and SRTL looks there for a newer edition once a week, and daily while its copy is more than a week old. A check reads a small description of the edition first and downloads the database (about 20 MB) only when it is newer. Every download is checked against the release's SHA-256 checksum and opened before it is used, and it is kept in `SRTL_GEOIP_DIR` (below), so a restart does not repeat it. SRTL always uses the newest copy it has, the bundled one or the downloaded one, and removes a downloaded copy once the image brings a newer one. A failed check leaves the copy in use as it was. These requests go to github.com only; no key or account is involved, and nothing about your server or clients is sent.
+
+**Age limit.** MaxMind's GeoLite license asks that an edition stop being used within 30 days of a newer one. SRTL therefore never uses a copy built more than 35 days ago: when the newest copy it has passes that age, SRTL stops using it, deletes it if it was downloaded, logs a warning, and locations come from plex.tv until a newer edition arrives. An install that cannot reach github.com keeps using the bundled copy for at most 35 days after it was built, then falls back to plex.tv; updating SRTL brings a new bundled copy.
+
+Below the location switch, owners and admins see the **GeoLite2 City database** panel: the edition in use and whether it was bundled with SRTL or updated from GitHub, the last check and update, and the last error. **Check now** checks the release at once (at most six times an hour). When the newest copy is past the age limit, the panel says so.
+
+Updated copies are kept in `SRTL_GEOIP_DIR`:
+
+- **Docker Compose:** `/geoip` in the API container, the host folder `SRTL_GEOIP_HOST_PATH` (default `./geoip` next to `docker-compose.yml`). Create it before starting, owned by `SRTL_UID`, as for backups: `mkdir -p geoip && chown "$SRTL_UID:$SRTL_GID" geoip`. If Docker creates it, it belongs to root and the panel says SRTL cannot write to it. Without this mount, updates land in the container's temporary folder and are downloaded again after a restart.
+- **Outside Docker:** `geoip` in the data directory (`SRTL_DATA_DIR`) unless `SRTL_GEOIP_DIR` names another absolute path. A source checkout has no bundled copy, so it downloads the database from the release at its first check.
+
+When location lookups are turned off, SRTL checks for updates only when you select **Check now**.
+
+This product includes GeoLite Data created by MaxMind, available from [maxmind.com](https://www.maxmind.com). The GeoLite data is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) and MaxMind's [GeoLite End User License Agreement](https://www.maxmind.com/en/geolite2/eula). The image keeps this notice next to the database, in `/app/geolite2/NOTICE`.
 
 ## How updates arrive
 

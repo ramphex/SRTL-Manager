@@ -12,3 +12,4 @@ verification_logs
 .srtl_copy_sources.nul
 *.log
 tests
+geoip

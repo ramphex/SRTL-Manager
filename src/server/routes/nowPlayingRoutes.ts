@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { NowPlayingSettings } from "../../shared/nowPlaying";
@@ -5,8 +6,10 @@ import { onAccountChanged } from "../accounts";
 import { assertSessionActive } from "../auth";
 import { defaultNowPlayingStreamLimits, type NowPlayingStreamLimits } from "../config";
 import { getJsonSetting, setSetting, type Db } from "../db/database";
+import { AppError } from "../errors";
 import { recordActionAudit } from "../lib/actionAudit";
 import { loadMediaServers, mediaServerClientIdentifier, mediaServerIdSchema } from "../lib/mediaServers";
+import { GeoDatabaseUpdater, type GeoDatabaseTiming } from "../lib/nowPlaying/geoDatabase";
 import { NowPlayingHub, type NowPlayingEvent } from "../lib/nowPlaying/hub";
 import { SourceResolver } from "../lib/nowPlaying/sourceResolver";
 import { isRestrictedRequest, loadSensitiveRoots, scrubValue, type RestrictedViewRuntime, type SensitiveRoot } from "../lib/restrictedView";
@@ -29,6 +32,12 @@ export async function loadNowPlayingSettings(db: Db): Promise<NowPlayingSettings
 export interface NowPlayingRouteOptions {
   limits?: Partial<NowPlayingStreamLimits>;
   restrictedView?: RestrictedViewRuntime;
+  // Where updated copies of the GeoLite2 City database are kept (SRTL_GEOIP_DIR). Without it, locations come from
+  // plex.tv alone.
+  geoipDir?: string;
+  // The copy that came with SRTL (`geolite2` next to the app in the image).
+  geoipBundledDir?: string;
+  geoDatabaseTiming?: Partial<GeoDatabaseTiming>;
 }
 
 // Live sessions over server-sent events. Upstream connections exist only while a browser holds this stream open.
@@ -37,13 +46,30 @@ export interface NowPlayingRouteOptions {
 export function registerNowPlayingRoutes(app: FastifyInstance, db: Db, options: NowPlayingRouteOptions = {}): NowPlayingHub {
   const limits = { ...defaultNowPlayingStreamLimits, ...options.limits };
   const resolver = new SourceResolver(db);
+  let geoDatabase: GeoDatabaseUpdater | null = null;
   const hub = new NowPlayingHub({
     loadServers: () => loadMediaServers(db),
     clientIdentifier: () => mediaServerClientIdentifier(db),
     loadSettings: () => loadNowPlayingSettings(db),
     resolveSource: (serverId, mappings, filePath) => resolver.resolve(serverId, mappings, filePath),
+    geoDatabase: () => geoDatabase?.active() ?? null,
     onError: (message) => app.log.warn(message)
   });
+  if (options.geoipDir) {
+    geoDatabase = new GeoDatabaseUpdater({
+      db,
+      directory: options.geoipDir,
+      bundledDirectory: options.geoipBundledDir ?? path.join(process.cwd(), "geolite2"),
+      onChange: () => hub.geoDatabaseChanged(),
+      enabled: async () => (await loadNowPlayingSettings(db)).geoLookup,
+      log: { info: (message) => app.log.info(message), warn: (message) => app.log.warn(message) },
+      timing: options.geoDatabaseTiming
+    });
+    const updater = geoDatabase;
+    app.addHook("onReady", async () => {
+      void updater.start().catch((error: unknown) => app.log.warn(`The GeoLite2 City database could not be loaded: ${error instanceof Error ? error.message : String(error)}`));
+    });
+  }
   const openStreams = new Map<string, Set<() => void>>();
   const streamsByUser = new Map<number, Set<() => void>>();
   let openStreamCount = 0;
@@ -52,6 +78,7 @@ export function registerNowPlayingRoutes(app: FastifyInstance, db: Db, options: 
     for (const close of [...(streamsByUser.get(userId) ?? [])]) close();
   });
   app.addHook("onClose", async () => {
+    geoDatabase?.stop();
     stopListening();
     for (const streams of [...openStreams.values()]) for (const close of [...streams]) close();
     hub.close();
@@ -162,6 +189,14 @@ export function registerNowPlayingRoutes(app: FastifyInstance, db: Db, options: 
     hub.updateSettings(settings);
     return settings;
   });
+
+  // The GeoLite2 City database SRTL ships: its status, and a check for a newer edition on SRTL's GitHub release.
+  const requireGeoDatabase = () => {
+    if (!geoDatabase) throw new AppError("Location lookups from a local database are not available here.", 404);
+    return geoDatabase;
+  };
+  app.get("/api/now-playing/geo-database", async () => requireGeoDatabase().status());
+  app.post("/api/now-playing/geo-database/check", { config: { rateLimit: { max: 6, timeWindow: "1 hour" } } }, async () => requireGeoDatabase().checkNow());
 
   return hub;
 }

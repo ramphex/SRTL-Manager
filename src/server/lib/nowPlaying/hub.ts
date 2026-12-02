@@ -12,7 +12,7 @@ import type {
 import type { MediaServerRecord } from "../mediaServers";
 import { WatchSyncError } from "../watchSyncHttp";
 import { summarizeStreams, type ParsedSession } from "./classify";
-import { GeoLookup, type GeoLookupOptions } from "./geo";
+import { GeoLookup, type GeoLookupOptions, type LocalGeoSource } from "./geo";
 import { HostMonitor } from "./hostStats";
 import { NowPlayingError, createLiveAdapter, plexPassActive, type LiveAdapter, type LiveServerConfig, type ServerExtras, type SocketEvent } from "./upstream";
 
@@ -65,6 +65,8 @@ export interface NowPlayingHubOptions {
   createAdapter?: (config: LiveServerConfig) => LiveAdapter;
   plexPass?: (token: string, clientIdentifier: string) => Promise<boolean>;
   geoFetch?: GeoLookupOptions["fetch"];
+  // The local GeoLite2 City database, when one is loaded.
+  geoDatabase?: () => LocalGeoSource | null;
   hostMonitor?: (onSample: (event: NowPlayingHostEvent) => void) => HostMonitorLike;
   timing?: Partial<NowPlayingTiming>;
   onError?: (message: string) => void;
@@ -401,7 +403,8 @@ export class NowPlayingHub {
       token: () => this.records.find((record) => record.kind === "plex" && record.token)?.token ?? null,
       clientIdentifier: () => this.clientId,
       onResolved: () => this.scheduleBroadcast(),
-      fetch: options.geoFetch
+      fetch: options.geoFetch,
+      database: options.geoDatabase
     });
     const onSample = (host: NowPlayingHostEvent) => this.emit({ type: "host", host });
     this.host = options.hostMonitor ? options.hostMonitor(onSample) : new HostMonitor({ onSample });
@@ -518,6 +521,12 @@ export class NowPlayingHub {
 
   updateSettings(settings: NowPlayingSettings): void {
     this.settings = settings;
+    this.scheduleBroadcast();
+  }
+
+  // A new, replaced or removed location database: earlier answers are dropped and the cards updated.
+  geoDatabaseChanged(): void {
+    this.geo.clear();
     this.scheduleBroadcast();
   }
 

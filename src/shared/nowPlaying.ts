@@ -171,8 +171,36 @@ export interface NowPlayingHostEvent {
 }
 
 export interface NowPlayingSettings {
-  // Look up the city and country of public client addresses with plex.tv.
+  // Show the city and country of public client addresses: from the GeoLite2 City database SRTL ships, and from
+  // plex.tv for addresses it cannot place or when no current copy is available.
   geoLookup: boolean;
+}
+
+// A copy of the GeoLite2 City database: the one that came with SRTL, or one downloaded since from SRTL's GitHub release.
+export interface NowPlayingGeoDatabaseCopy {
+  source: "bundled" | "updated";
+  // MaxMind's edition date, YYYY-MM-DD.
+  edition: string;
+  builtAt: string;
+  type: string;
+}
+
+export interface NowPlayingGeoDatabaseStatus {
+  // The copy lookups use, when there is one young enough.
+  database: NowPlayingGeoDatabaseCopy | null;
+  // The newest copy SRTL has when it is older than maxAgeDays and therefore not used.
+  expired: NowPlayingGeoDatabaseCopy | null;
+  maxAgeDays: number;
+  lastCheckedAt: string | null;
+  lastUpdatedAt: string | null;
+  lastAttemptAt: string | null;
+  lastError: string | null;
+  checking: boolean;
+}
+
+export interface NowPlayingGeoDatabaseCheckResult {
+  result: "updated" | "current" | "failed";
+  status: NowPlayingGeoDatabaseStatus;
 }
 
 export interface NowPlayingStopRequest {

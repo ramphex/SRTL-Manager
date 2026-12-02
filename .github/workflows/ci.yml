@@ -12,12 +12,18 @@ on:
         required: false
         type: boolean
         default: false
+      publish_geolite2:
+        description: Publish MaxMind's current GeoLite2 City database on the geolite2 release
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# A run started by hand gets its own group, so it neither cancels nor is cancelled by the checks of a push.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && '-dispatch' || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -254,6 +260,18 @@ jobs:
               exit 1
             fi
           done
+
+  # The same job as geolite2.yml, which runs on a schedule once it is on main. Through this input it can also be
+  # started from beta (Actions > CI > Run workflow), because a workflow file only gets its own Run button and its
+  # schedule from the default branch. It does not wait for the checks and runs no project code.
+  publish-geolite2:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_geolite2 == true
+    permissions:
+      contents: write
+    uses: ./.github/workflows/geolite2.yml
+    secrets:
+      MAXMIND_ACCOUNT_ID: ${{ secrets.MAXMIND_ACCOUNT_ID }}
+      MAXMIND_LICENSE_KEY: ${{ secrets.MAXMIND_LICENSE_KEY }}
 
   publish-beta:
     if: github.event_name == 'workflow_dispatch' && inputs.publish_beta == true

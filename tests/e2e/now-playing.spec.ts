@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { MediaServer } from "../../src/shared/mediaServers";
-import type { NowPlayingHostEvent, NowPlayingMediaInfo, NowPlayingServerState, NowPlayingSnapshot, NowPlayingStream } from "../../src/shared/nowPlaying";
+import type { NowPlayingGeoDatabaseStatus, NowPlayingHostEvent, NowPlayingMediaInfo, NowPlayingServerState, NowPlayingSnapshot, NowPlayingStream } from "../../src/shared/nowPlaying";
 
 const baseUrl = process.env.SRTL_E2E_BASE_URL;
 test.skip(!baseUrl, "Set SRTL_E2E_BASE_URL to run browser checks.");
@@ -86,8 +86,13 @@ function restrictedSnapshot(value: NowPlayingSnapshot): NowPlayingSnapshot {
   };
 }
 
-async function fixture(page: Page, options: { servers?: MediaServer[]; plexPass?: boolean; moderator?: boolean; transform?: (value: NowPlayingSnapshot) => NowPlayingSnapshot } = {}) {
+async function fixture(page: Page, options: { servers?: MediaServer[]; plexPass?: boolean; moderator?: boolean; transform?: (value: NowPlayingSnapshot) => NowPlayingSnapshot; geoDatabase?: NowPlayingGeoDatabaseStatus } = {}) {
   const stops: unknown[] = [];
+  const geoDatabaseRequests: Array<{ method: string; body: unknown }> = [];
+  let geoDatabase: NowPlayingGeoDatabaseStatus = options.geoDatabase ?? {
+    database: { source: "bundled", edition: "2026-11-28", builtAt: "2026-11-27T15:50:30.000Z", type: "GeoLite2-City" },
+    expired: null, maxAgeDays: 35, lastCheckedAt: null, lastUpdatedAt: null, lastAttemptAt: null, lastError: null, checking: false
+  };
   let preferences: Record<string, unknown> = { timeFormat: "24h", autoOpenTaskStatus: false, recentJobsCompletedWindowMinutes: 1440, nowPlayingHiddenServers: [] };
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -116,13 +121,21 @@ async function fixture(page: Page, options: { servers?: MediaServer[]; plexPass?
       response = { currentVersion: "0.1.4-beta.3", currentChannel: "beta", currentChannelLabel: "Beta", stable: { ...release, channel: "stable" }, beta: { ...release, channel: "beta" }, ...release };
     } else if (url.pathname === "/api/media-servers") response = { servers: options.servers ?? connectedServers, limit: 10 };
     else if (url.pathname === "/api/now-playing/settings") response = { geoLookup: true };
+    else if (url.pathname === "/api/now-playing/geo-database") {
+      geoDatabaseRequests.push({ method: request.method(), body: null });
+      response = geoDatabase;
+    } else if (url.pathname === "/api/now-playing/geo-database/check") {
+      geoDatabaseRequests.push({ method: request.method(), body: null });
+      geoDatabase = { ...geoDatabase, lastAttemptAt: "2026-12-01T15:00:00.000Z", lastError: "GitHub could not be reached (ENOTFOUND)." };
+      response = { result: "failed", status: geoDatabase };
+    }
     else if (url.pathname === "/api/now-playing/stop") {
       stops.push(request.postDataJSON());
       response = { result: "stopped", message: "The stream has stopped." };
     }
     await route.fulfill({ status: 200, json: response });
   });
-  return { stops, preferences: () => preferences };
+  return { stops, geoDatabaseRequests, preferences: () => preferences };
 }
 
 async function openNowPlaying(page: Page) {
@@ -280,6 +293,43 @@ test("shows a moderator the viewer, with no address, location or Stop", async ({
   await expect(page.locator("body")).not.toContainText("Netherlands");
   await expect(page.getByRole("button", { name: "Terminate the stream" })).toHaveCount(0);
   await expect(page.locator("body")).not.toContainText("192.168.1.40");
+});
+
+test("shows the bundled location database with attribution, and a failed check", async ({ page }) => {
+  const { geoDatabaseRequests } = await fixture(page);
+  await openNowPlaying(page);
+  const panel = page.getByRole("region", { name: "GeoLite2 City database" });
+  await expect(panel).toContainText("2026-11-28, bundled with SRTL");
+  await expect(panel).toContainText("This product includes GeoLite Data created by MaxMind");
+  await expect(panel.getByRole("link", { name: "maxmind.com" })).toHaveAttribute("href", "https://www.maxmind.com");
+  await expect(panel.getByRole("textbox")).toHaveCount(0);
+  await expect(panel).not.toContainText("License key");
+  await panel.getByRole("button", { name: "Check now" }).click();
+  await expect(panel.getByRole("alert")).toContainText("GitHub could not be reached (ENOTFOUND).");
+  await expect(panel).toContainText("2026-11-28, bundled with SRTL");
+  expect(geoDatabaseRequests.filter((entry) => entry.method !== "GET")).toEqual([{ method: "POST", body: null }]);
+});
+
+test("warns when the newest location database is past the age limit", async ({ page }) => {
+  await fixture(page, {
+    geoDatabase: {
+      database: null,
+      expired: { source: "bundled", edition: "2026-10-20", builtAt: "2026-10-19T15:00:00.000Z", type: "GeoLite2-City" },
+      maxAgeDays: 35, lastCheckedAt: null, lastUpdatedAt: null, lastAttemptAt: "2026-12-01T15:00:00.000Z", lastError: "GitHub could not be reached.", checking: false
+    }
+  });
+  await openNowPlaying(page);
+  const panel = page.getByRole("region", { name: "GeoLite2 City database" });
+  await expect(panel).toContainText("None in use");
+  await expect(panel).toContainText("The newest copy (edition 2026-10-20) is more than 35 days old, so SRTL stopped using it");
+  await expect(panel).toContainText("Locations come from plex.tv");
+});
+
+test("hides the location database panel from a moderator", async ({ page }) => {
+  await fixture(page, { moderator: true });
+  await openNowPlaying(page);
+  await expect(page.getByRole("heading", { name: "Now Playing", level: 1 })).toBeVisible();
+  await expect(page.getByRole("region", { name: "GeoLite2 City database" })).toHaveCount(0);
 });
 
 test("stops a stream after confirming an edited message", async ({ page }) => {

@@ -47,6 +47,8 @@ export interface AppConfig {
   backupDir: string;
   /** Folder holding pg_dump and pg_restore (SRTL_PG_BIN_DIR); null finds them on PATH. */
   pgBinDir: string | null;
+  /** Where downloaded updates of the GeoLite2 City database for Now Playing locations are kept (SRTL_GEOIP_DIR). */
+  geoipDir: string;
 }
 
 export interface NowPlayingStreamLimits {
@@ -324,6 +326,8 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   if (!path.isAbsolute(backupDir)) throw new Error(`SRTL_BACKUP_DIR must be an absolute path: ${backupDir}`);
   const pgBinDir = (overrides.pgBinDir !== undefined ? overrides.pgBinDir : process.env.SRTL_PG_BIN_DIR ?? envFile.SRTL_PG_BIN_DIR)?.trim() || null;
   if (pgBinDir && !path.isAbsolute(pgBinDir)) throw new Error(`SRTL_PG_BIN_DIR must be an absolute path: ${pgBinDir}`);
+  const geoipDir = (overrides.geoipDir ?? process.env.SRTL_GEOIP_DIR ?? envFile.SRTL_GEOIP_DIR)?.trim() || path.join(dataDir, "geoip");
+  if (!path.isAbsolute(geoipDir)) throw new Error(`SRTL_GEOIP_DIR must be an absolute path: ${geoipDir}`);
 
   return {
     rootDir,
@@ -331,6 +335,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     databaseUrl,
     backupDir,
     pgBinDir,
+    geoipDir,
     host: overrides.host ?? process.env.SRTL_HOST ?? envFile.SRTL_HOST ?? "127.0.0.1",
     port: portSetting(overrides.port ?? process.env.SRTL_PORT ?? envFile.SRTL_PORT, 3010),
     sessionCookieName: overrides.sessionCookieName ?? (publicWebPort ? `srtl_session_${publicWebPort}` : "srtl_session"),
