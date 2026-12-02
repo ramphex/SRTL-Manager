@@ -171,8 +171,33 @@ export interface NowPlayingHostEvent {
 }
 
 export interface NowPlayingSettings {
-  // Look up the city and country of public client addresses with plex.tv.
+  // Show the city and country of public client addresses: from the GeoLite2 City database when one is set up,
+  // otherwise (and for addresses it cannot place) from plex.tv.
   geoLookup: boolean;
+}
+
+// The MaxMind GeoLite2 City database. The license key is never sent back; only whether one is saved.
+export interface NowPlayingGeoDatabaseStatus {
+  accountId: string | null;
+  hasLicenseKey: boolean;
+  // The database in use, when one is loaded.
+  database: { builtAt: string; type: string } | null;
+  lastSuccessAt: string | null;
+  lastCheckedAt: string | null;
+  lastAttemptAt: string | null;
+  lastError: string | null;
+  downloading: boolean;
+}
+
+export interface NowPlayingGeoDatabaseCredentials {
+  accountId: string;
+  // Empty keeps the saved key when the account ID is unchanged.
+  licenseKey: string;
+}
+
+export interface NowPlayingGeoDatabaseDownloadResult {
+  result: "updated" | "current" | "failed";
+  status: NowPlayingGeoDatabaseStatus;
 }
 
 export interface NowPlayingStopRequest {

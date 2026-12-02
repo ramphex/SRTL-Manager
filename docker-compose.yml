@@ -51,6 +51,8 @@ services:
       SRTL_POSTGRES_HOST: postgres
       # Seals saved Plex, Jellyfin, Radarr and Sonarr credentials. Back it up separately from database dumps.
       SRTL_SECRET_KEY: ${SRTL_SECRET_KEY:?Set SRTL_SECRET_KEY in .env (openssl rand -base64 32)}
+      # The GeoLite2 City database for Now Playing locations, kept across restarts.
+      SRTL_GEOIP_DIR: /geoip
     # Publishes the web UI on the host for direct LAN access. Set SRTL_BIND_HOST
     # to 127.0.0.1 when a reverse proxy on this host is the only client. When the
     # proxy shares a Docker network with SRTL instead, delete this ports block,
@@ -76,6 +78,13 @@ services:
         source: ${SRTL_LOCATION_2_PATH:?Set SRTL_LOCATION_2_PATH in .env}
         target: ${SRTL_LOCATION_2_PATH:?Set SRTL_LOCATION_2_PATH in .env}
         read_only: true
+      # The location database, used only once a MaxMind license key is saved in
+      # Now Playing. SRTL_UID must own this folder, as for backups.
+      - type: bind
+        source: ${SRTL_GEOIP_HOST_PATH:-./geoip}
+        target: /geoip
+        bind:
+          create_host_path: true
     tmpfs:
       - /tmp:size=256m,mode=1777
     healthcheck:

@@ -4,6 +4,8 @@ import { isSealedSecret, SecretDecryptError, SecretKeyMismatchError, secretPurpo
 type Queryable = Pick<PoolClient, "query">;
 
 export const secretKeyCheckSetting = "secretKeyCheck";
+// The MaxMind account for the GeoLite2 City database: `{ accountId, licenseKey }`, with the key sealed.
+export const maxmindCredentialsSetting = "maxmindCredentials";
 const keyCheckPlaintext = "srtl-secret-key-check";
 const arrSettings: ReadonlyArray<{ key: string; purpose: SecretPurpose; name: string }> = [
   { key: "radarrInstances", purpose: secretPurposes.radarrApiKey, name: "Radarr" },
@@ -33,6 +35,13 @@ async function readArrSettings(client: Queryable): Promise<Array<{ key: string; 
     const value = parseArrSetting(row.value);
     return value ? [{ ...definition, value }] : [];
   });
+}
+
+async function readMaxmindLicenseKey(client: Queryable): Promise<string | null> {
+  if (!await tableExists(client, "app_settings")) return null;
+  const raw = (await client.query<{ value: string }>(`SELECT value FROM app_settings WHERE key = $1`, [maxmindCredentialsSetting])).rows[0]?.value;
+  const value = raw ? parseArrSetting(raw) : null;
+  return typeof value?.licenseKey === "string" ? value.licenseKey : null;
 }
 
 async function writeKeyCheck(client: Queryable, box: SecretBox, timestamp: string): Promise<void> {
@@ -97,6 +106,8 @@ async function sealedValues(client: Queryable): Promise<string[]> {
   for (const setting of await readArrSettings(client)) {
     for (const instance of setting.value.instances ?? []) if (isSealedSecret(instance.apiKey as string | undefined)) values.push(instance.apiKey as string);
   }
+  const maxmindKey = await readMaxmindLicenseKey(client);
+  if (isSealedSecret(maxmindKey)) values.push(maxmindKey);
   return values;
 }
 
@@ -105,18 +116,18 @@ export class StoredCredentialsKeyError extends SecretKeyMismatchError {
     super(storedKeyId, currentKeyId);
     this.message = [
       `Stored credentials were encrypted with secret key ${storedKeyId}, but the configured secret key is ${currentKeyId}.`,
-      "SRTL Manager will not start with a different key, because it could not read the saved Plex tokens and Jellyfin, Radarr and Sonarr API keys.",
+      "SRTL Manager will not start with a different key, because it could not read the saved Plex tokens, Jellyfin, Radarr and Sonarr API keys, and MaxMind license key.",
       "Restore the original SRTL_SECRET_KEY, SRTL_SECRET_KEY_FILE or data-directory secret.key and start again.",
       "If the original key is lost, start once with SRTL_DISCARD_UNREADABLE_CREDENTIALS=true to remove the unreadable credentials, then enter them again in Settings."
     ].join(" ");
   }
 }
 
-export interface DiscardResult { mediaServers: number; watchSyncUsers: number; arrInstances: number }
+export interface DiscardResult { mediaServers: number; watchSyncUsers: number; arrInstances: number; maxmindKeys: number }
 
 // Removes the credentials no configured key can open. Only ever runs when the admin asked for it.
 async function discardUnreadableSecrets(client: Queryable, box: SecretBox, timestamp: string): Promise<DiscardResult> {
-  const result: DiscardResult = { mediaServers: 0, watchSyncUsers: 0, arrInstances: 0 };
+  const result: DiscardResult = { mediaServers: 0, watchSyncUsers: 0, arrInstances: 0, maxmindKeys: 0 };
   if (await tableExists(client, "media_servers")) {
     for (const row of (await client.query<{ id: string; token: string }>(`SELECT id, token FROM media_servers WHERE token LIKE 'enc:%'`)).rows) {
       if (box.canOpen(row.token)) continue;
@@ -147,6 +158,12 @@ async function discardUnreadableSecrets(client: Queryable, box: SecretBox, times
       return { ...instance, apiKey: "", lastError: `The saved ${setting.name} API key could not be decrypted with the current secret key. Enter it again.` };
     });
     if (changed) await client.query(`UPDATE app_settings SET value = $1, updated_at = $2 WHERE key = $3`, [JSON.stringify({ ...setting.value, instances }), timestamp, setting.key]);
+  }
+  const maxmindKey = await readMaxmindLicenseKey(client);
+  if (isSealedSecret(maxmindKey) && !box.canOpen(maxmindKey)) {
+    // The account goes with its key; the database file stays until a new key replaces it or it is removed.
+    await client.query(`DELETE FROM app_settings WHERE key = $1`, [maxmindCredentialsSetting]);
+    result.maxmindKeys += 1;
   }
   return result;
 }
@@ -191,7 +208,7 @@ export async function verifySecretKey(pool: Pool, box: SecretBox, options: Verif
         const removed = await discardUnreadableSecrets(client, box, options.timestamp);
         options.warn?.(
           `SRTL_DISCARD_UNREADABLE_CREDENTIALS removed credentials sealed with secret key ${storedKeyId(unreadable[0]!)}: ` +
-          `${removed.mediaServers} media server token(s), ${removed.watchSyncUsers} watch sync user token(s), ${removed.arrInstances} Radarr or Sonarr API key(s). ` +
+          `${removed.mediaServers} media server token(s), ${removed.watchSyncUsers} watch sync user token(s), ${removed.arrInstances} Radarr or Sonarr API key(s), ${removed.maxmindKeys} MaxMind license key(s). ` +
           `Enter them again in Settings, and remove SRTL_DISCARD_UNREADABLE_CREDENTIALS.`
         );
       }

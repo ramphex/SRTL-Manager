@@ -8475,6 +8475,16 @@ button.danger-button:hover:not(:disabled) {
 .np-setting { align-items: start; color: var(--muted); display: flex; flex-wrap: wrap; font-size: 12px; gap: 8px; }
 .np-setting input { margin-top: 1px; }
 .np-setting span { flex: 1 1 260px; }
+.np-geo-database { border-top: 1px solid var(--border-soft); color: var(--muted); display: grid; font-size: 12px; gap: 8px; margin-top: 12px; padding-top: 12px; }
+.np-geo-database h3 { color: var(--text); font-size: 13px; margin: 0; }
+.np-geo-database p { margin: 0; max-width: 72ch; }
+.np-geo-database-form { align-items: end; display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.np-geo-database-form label { display: grid; gap: 4px; }
+.np-geo-database-form input { min-width: 0; width: 220px; }
+.np-geo-database-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.np-geo-database-status { display: grid; gap: 2px 12px; grid-template-columns: max-content 1fr; margin: 0; }
+.np-geo-database-status dt { font-weight: 600; }
+.np-geo-database-status dd { margin: 0; }
 .np-stop-message { display: grid; gap: 6px; font-size: 13px; }
 .np-stop-message textarea { font: inherit; min-height: 72px; resize: vertical; width: 100%; box-sizing: border-box; }
 .np-stop-done { color: var(--good); }

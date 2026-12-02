@@ -1,4 +1,5 @@
-// Encryption at rest for stored credentials: Plex tokens, Jellyfin API keys, and Radarr and Sonarr API keys.
+// Encryption at rest for stored credentials: Plex tokens, Jellyfin API keys, Radarr and Sonarr API keys, and the
+// MaxMind license key.
 //
 // Values are sealed with AES-256-GCM as `enc:v1:<key id>:<iv>:<ciphertext>:<tag>` (base64url parts). The key id
 // names the key that sealed a value, so a later key rotation can keep older keys for reading. The version, key id
@@ -20,6 +21,7 @@ export const secretPurposes = {
   watchSyncUserToken: "watch_sync_users.access_token",
   radarrApiKey: "radarrInstances.apiKey",
   sonarrApiKey: "sonarrInstances.apiKey",
+  maxmindLicenseKey: "maxmindCredentials.licenseKey",
   keyCheck: "secret-key-check"
 } as const;
 

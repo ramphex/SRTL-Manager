@@ -1,13 +1,13 @@
 import { useCallback, useId, useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Check, ChevronDown, CircleAlert, CircleX, Cloud, Cpu, Film, HardDrive, LoaderCircle, MapPin, MemoryStick, Microchip, MonitorPlay, MonitorSmartphone, Music, Network, OctagonX, Pause, Play, RefreshCw, Tv, UserRound, X } from "lucide-react";
-import type { NowPlayingHostSample, NowPlayingServerState, NowPlayingSettings, NowPlayingSnapshot, NowPlayingStopResult, NowPlayingStream, NowPlayingSummary } from "../shared/nowPlaying";
+import type { NowPlayingGeoDatabaseCredentials, NowPlayingGeoDatabaseDownloadResult, NowPlayingGeoDatabaseStatus, NowPlayingHostSample, NowPlayingServerState, NowPlayingSettings, NowPlayingSnapshot, NowPlayingStopResult, NowPlayingStream, NowPlayingSummary } from "../shared/nowPlaying";
 import { nowPlayingDefaultStopMessage, summarizeStreams } from "../shared/nowPlaying";
 import type { UserPreferences } from "../shared/types";
 import type { StoragePolicyKind } from "../shared/types";
 import { Page } from "./App";
 import { api, request } from "./api";
-import { defaultUserPreferences, storagePolicyLabel, useLiveTimestamp, useModalLifecycle, useStorageLocations, useUserPreferences } from "./appShared";
+import { defaultUserPreferences, formatDate, storagePolicyLabel, useLiveTimestamp, useModalLifecycle, useStorageLocations, useUserPreferences } from "./appShared";
 import { useAccess } from "./access";
 import { mediaServerApi, mediaServersKey } from "./mediaServerApi";
 import { useNowPlayingEvents, type NowPlayingConnection } from "./nowPlayingFeed";
@@ -400,9 +400,94 @@ function GeoSetting() {
   return (
     <label className="np-setting">
       <input type="checkbox" checked={settings.data?.geoLookup ?? true} disabled={!settings.data || update.isPending} onChange={(event) => update.mutate({ geoLookup: event.target.checked })} />
-      <span>Look up the location of public client addresses with plex.tv. Private and LAN addresses are never sent.</span>
+      <span>Show the location of public client addresses, from the GeoLite2 City database below when it is set up, otherwise from plex.tv. Private and LAN addresses are never looked up.</span>
       {update.error ? <span className="action-error">{update.error instanceof Error ? update.error.message : "Could not save."}</span> : null}
     </label>
+  );
+}
+
+const geoDatabaseKey = ["now-playing-geo-database"];
+
+function errorText(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback;
+}
+
+// The MaxMind account for the GeoLite2 City database. The license key is write-only: the page only learns whether one is saved.
+function GeoDatabaseSetting() {
+  const queryClient = useQueryClient();
+  const { timeFormat } = useUserPreferences();
+  const status = useQuery({
+    queryKey: geoDatabaseKey,
+    queryFn: () => request<NowPlayingGeoDatabaseStatus>("/api/now-playing/geo-database"),
+    refetchInterval: (query) => query.state.data?.downloading ? 3000 : false
+  });
+  const [accountId, setAccountId] = useState<string | null>(null);
+  const [licenseKey, setLicenseKey] = useState("");
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const save = useMutation({
+    mutationFn: (value: NowPlayingGeoDatabaseCredentials) => request<NowPlayingGeoDatabaseStatus>("/api/now-playing/geo-database", { method: "PUT", body: JSON.stringify(value) }),
+    onSuccess: (value) => { queryClient.setQueryData(geoDatabaseKey, value); setAccountId(null); setLicenseKey(""); }
+  });
+  const remove = useMutation({
+    mutationFn: () => request<NowPlayingGeoDatabaseStatus>("/api/now-playing/geo-database", { method: "DELETE" }),
+    onSuccess: (value) => { queryClient.setQueryData(geoDatabaseKey, value); setConfirmRemove(false); setAccountId(null); setLicenseKey(""); }
+  });
+  const download = useMutation({
+    mutationFn: () => request<NowPlayingGeoDatabaseDownloadResult>("/api/now-playing/geo-database/download", { method: "POST" }),
+    onSuccess: (value) => queryClient.setQueryData(geoDatabaseKey, value.status)
+  });
+  const data = status.data;
+  const shownAccountId = accountId ?? data?.accountId ?? "";
+  const keyRequired = !data?.hasLicenseKey || shownAccountId.trim() !== (data?.accountId ?? "");
+  const busy = save.isPending || remove.isPending || download.isPending;
+  const downloading = download.isPending || Boolean(data?.downloading);
+  return (
+    <section className="np-geo-database" aria-labelledby="np-geo-database-title">
+      <h3 id="np-geo-database-title">GeoLite2 City database</h3>
+      <p>
+        MaxMind's free GeoLite2 City database places client addresses more accurately than plex.tv, and lookups then stay on this server; plex.tv is asked only for addresses the database has no city for.
+        It needs a free MaxMind account and a license key (maxmind.com, Manage license keys). SRTL downloads the database, checks for a new edition once a week, and keeps it in its data directory.
+        This product includes GeoLite2 data created by MaxMind, available from <a href="https://www.maxmind.com" target="_blank" rel="noreferrer">maxmind.com</a>.
+      </p>
+      {status.error ? <p className="action-error" role="alert">{errorText(status.error, "The database status could not be loaded.")}</p> : null}
+      <form
+        className="np-geo-database-form"
+        onSubmit={(event) => { event.preventDefault(); save.mutate({ accountId: shownAccountId.trim(), licenseKey: licenseKey.trim() }); }}
+      >
+        <label>
+          <span>Account ID</span>
+          <input inputMode="numeric" autoComplete="off" required pattern="[0-9]{1,12}" value={shownAccountId} disabled={!data || busy} onChange={(event) => setAccountId(event.target.value)} />
+        </label>
+        <label>
+          <span>License key</span>
+          <input type="password" autoComplete="new-password" required={keyRequired} value={licenseKey} placeholder={data?.hasLicenseKey ? "Saved; leave blank to keep" : "MaxMind license key"} disabled={!data || busy} onChange={(event) => setLicenseKey(event.target.value)} />
+        </label>
+        <div className="np-geo-database-actions">
+          <button type="submit" className="secondary" disabled={!data || busy}>{save.isPending ? <LoaderCircle className="is-spinning" size={16} /> : <Check size={16} />}Save</button>
+          <button type="button" className="secondary" disabled={!data?.hasLicenseKey || busy || downloading} onClick={() => download.mutate()}>{downloading ? <LoaderCircle className="is-spinning" size={16} /> : <RefreshCw size={16} />}{downloading ? "Downloading…" : "Download now"}</button>
+          {data?.hasLicenseKey && !confirmRemove ? <button type="button" className="secondary" disabled={busy} onClick={() => setConfirmRemove(true)}><X size={16} />Remove</button> : null}
+          {confirmRemove ? (
+            <>
+              <button type="button" className="danger" disabled={busy} onClick={() => remove.mutate()}>{remove.isPending ? <LoaderCircle className="is-spinning" size={16} /> : <X size={16} />}Remove account and database</button>
+              <button type="button" className="secondary" disabled={remove.isPending} onClick={() => setConfirmRemove(false)}>Cancel</button>
+            </>
+          ) : null}
+        </div>
+      </form>
+      {data ? (
+        <dl className="np-geo-database-status">
+          <dt>Database</dt>
+          <dd>{data.database ? `In use, built ${formatDate(data.database.builtAt, timeFormat)}` : data.hasLicenseKey ? "Not downloaded yet" : "Not set up; locations come from plex.tv"}</dd>
+          <dt>Last update</dt>
+          <dd>{data.lastSuccessAt ? formatDate(data.lastSuccessAt, timeFormat) : "Never"}{data.lastCheckedAt && data.lastCheckedAt !== data.lastSuccessAt ? ` (checked ${formatDate(data.lastCheckedAt, timeFormat)})` : ""}</dd>
+          {data.lastError ? (<><dt>Last error</dt><dd className="action-error" role="alert">{data.lastError}</dd></>) : null}
+        </dl>
+      ) : null}
+      {download.data?.result === "current" ? <p className="np-geo-database-note" role="status">The database is already the latest edition.</p> : null}
+      {save.error ? <p className="action-error" role="alert">{errorText(save.error, "The account could not be saved.")}</p> : null}
+      {remove.error ? <p className="action-error" role="alert">{errorText(remove.error, "The account could not be removed.")}</p> : null}
+      {download.error ? <p className="action-error" role="alert">{errorText(download.error, "The download could not be started.")}</p> : null}
+    </section>
   );
 }
 
@@ -438,6 +523,7 @@ function LiveNowPlaying() {
         </div>
       )}
       {canManageSettings ? <GeoSetting /> : null}
+      {canManageSettings ? <GeoDatabaseSetting /> : null}
       <StopDialog key={stopping?.id ?? "none"} stream={stopping} onClose={() => setStopping(null)} />
     </>
   );

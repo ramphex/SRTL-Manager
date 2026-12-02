@@ -8,6 +8,7 @@ export interface EnvSettings {
   SRTL_DATA_DIR?: string;
   SRTL_BACKUP_DIR?: string;
   SRTL_PG_BIN_DIR?: string;
+  SRTL_GEOIP_DIR?: string;
   SRTL_DATABASE_URL?: string;
   SRTL_POSTGRES_HOST?: string;
   SRTL_POSTGRES_PORT?: string;
@@ -50,6 +51,7 @@ const supportedKeys = [
   "SRTL_DATA_DIR",
   "SRTL_BACKUP_DIR",
   "SRTL_PG_BIN_DIR",
+  "SRTL_GEOIP_DIR",
   "SRTL_DATABASE_URL",
   "SRTL_POSTGRES_HOST",
   "SRTL_POSTGRES_PORT",

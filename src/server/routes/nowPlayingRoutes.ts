@@ -5,8 +5,10 @@ import { onAccountChanged } from "../accounts";
 import { assertSessionActive } from "../auth";
 import { defaultNowPlayingStreamLimits, type NowPlayingStreamLimits } from "../config";
 import { getJsonSetting, setSetting, type Db } from "../db/database";
+import { AppError } from "../errors";
 import { recordActionAudit } from "../lib/actionAudit";
 import { loadMediaServers, mediaServerClientIdentifier, mediaServerIdSchema } from "../lib/mediaServers";
+import { GeoDatabaseUpdater, geoDatabaseCredentialsSchema, type GeoDatabaseTiming } from "../lib/nowPlaying/geoDatabase";
 import { NowPlayingHub, type NowPlayingEvent } from "../lib/nowPlaying/hub";
 import { SourceResolver } from "../lib/nowPlaying/sourceResolver";
 import { isRestrictedRequest, loadSensitiveRoots, scrubValue, type RestrictedViewRuntime, type SensitiveRoot } from "../lib/restrictedView";
@@ -29,6 +31,9 @@ export async function loadNowPlayingSettings(db: Db): Promise<NowPlayingSettings
 export interface NowPlayingRouteOptions {
   limits?: Partial<NowPlayingStreamLimits>;
   restrictedView?: RestrictedViewRuntime;
+  // Where the GeoLite2 City database is kept. Without it, locations come from plex.tv alone.
+  geoipDir?: string;
+  geoDatabaseTiming?: Partial<GeoDatabaseTiming>;
 }
 
 // Live sessions over server-sent events. Upstream connections exist only while a browser holds this stream open.
@@ -37,13 +42,26 @@ export interface NowPlayingRouteOptions {
 export function registerNowPlayingRoutes(app: FastifyInstance, db: Db, options: NowPlayingRouteOptions = {}): NowPlayingHub {
   const limits = { ...defaultNowPlayingStreamLimits, ...options.limits };
   const resolver = new SourceResolver(db);
+  let geoDatabase: GeoDatabaseUpdater | null = null;
   const hub = new NowPlayingHub({
     loadServers: () => loadMediaServers(db),
     clientIdentifier: () => mediaServerClientIdentifier(db),
     loadSettings: () => loadNowPlayingSettings(db),
     resolveSource: (serverId, mappings, filePath) => resolver.resolve(serverId, mappings, filePath),
+    geoDatabase: () => geoDatabase?.database.loaded ? geoDatabase.database : null,
     onError: (message) => app.log.warn(message)
   });
+  if (options.geoipDir) {
+    geoDatabase = new GeoDatabaseUpdater({
+      db,
+      directory: options.geoipDir,
+      onChange: () => hub.geoDatabaseChanged(),
+      log: { info: (message) => app.log.info(message), warn: (message) => app.log.warn(message) },
+      timing: options.geoDatabaseTiming
+    });
+    const updater = geoDatabase;
+    app.addHook("onReady", async () => { void updater.start(); });
+  }
   const openStreams = new Map<string, Set<() => void>>();
   const streamsByUser = new Map<number, Set<() => void>>();
   let openStreamCount = 0;
@@ -52,6 +70,7 @@ export function registerNowPlayingRoutes(app: FastifyInstance, db: Db, options: 
     for (const close of [...(streamsByUser.get(userId) ?? [])]) close();
   });
   app.addHook("onClose", async () => {
+    geoDatabase?.stop();
     stopListening();
     for (const streams of [...openStreams.values()]) for (const close of [...streams]) close();
     hub.close();
@@ -162,6 +181,18 @@ export function registerNowPlayingRoutes(app: FastifyInstance, db: Db, options: 
     hub.updateSettings(settings);
     return settings;
   });
+
+  // The MaxMind account and the GeoLite2 City database. The license key is write-only.
+  const requireGeoDatabase = () => {
+    if (!geoDatabase) throw new AppError("Location lookups from a local database are not available here.", 404);
+    return geoDatabase;
+  };
+  app.get("/api/now-playing/geo-database", async () => requireGeoDatabase().status());
+  app.put("/api/now-playing/geo-database", { config: { rateLimit: { max: 20, timeWindow: "1 hour" } } }, async (request) =>
+    requireGeoDatabase().saveCredentials(geoDatabaseCredentialsSchema.parse(request.body)));
+  app.delete("/api/now-playing/geo-database", async () => requireGeoDatabase().removeCredentials());
+  // MaxMind allows a limited number of downloads a day; the button cannot spend them all.
+  app.post("/api/now-playing/geo-database/download", { config: { rateLimit: { max: 6, timeWindow: "1 hour" } } }, async () => requireGeoDatabase().downloadNow());
 
   return hub;
 }

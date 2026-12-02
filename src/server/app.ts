@@ -366,7 +366,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
   registerSonarrRoutes(app, database.db);
   registerMediaServerRoutes(app, database.db);
   registerWatchSyncRoutes(app, database.db, jobs);
-  registerNowPlayingRoutes(app, database.db, { limits: config.nowPlayingStreams, restrictedView: restrictedViewRuntime });
+  registerNowPlayingRoutes(app, database.db, { limits: config.nowPlayingStreams, restrictedView: restrictedViewRuntime, geoipDir: config.geoipDir });
   registerLibraryRoutes(app, database.db, jobs);
   registerAuditRoutes(app, database.db, jobs);
   registerOrphanRoutes(app, database.db, jobs);

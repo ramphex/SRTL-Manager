@@ -4,6 +4,14 @@ All notable changes are documented here. The project follows Semantic Versioning
 
 ## [Unreleased]
 
+### Added
+
+- **Client locations from a local GeoLite2 City database.** Now Playing can place public client addresses with MaxMind's free GeoLite2 City database instead of plex.tv, which often names a provider's data center instead of the client's city. Enter a MaxMind account ID and license key under **GeoLite2 City database** at the bottom of Now Playing; SRTL downloads the database, checks it against MaxMind's checksum, swaps it in atomically, and checks for a new edition once a week, never downloading on its own more than once a day. **Download now** fetches it at once, and the panel shows the last update and any error. Lookups then stay on the SRTL server; plex.tv is asked only for addresses the database has no city for. The license key is encrypted at rest, never shown again, and never logged. Without a key, locations come from plex.tv as before. See [Now Playing](docs/now-playing.md#geolite2-city-database).
+
+### Upgrade notes
+
+There is no database migration. Docker Compose installs that want the GeoLite2 City database to survive restarts need the new `/geoip` mount in the API service from `docker-compose.yml` and a host folder for it owned by `SRTL_UID` (`SRTL_GEOIP_HOST_PATH`, default `./geoip`). Nothing changes until a MaxMind license key is saved.
+
 ## [0.1.6-beta.4] - 2026-12-01
 
 Dupelix streams in Now Playing can show whether the file plays from local or remote storage, and their bandwidth is now what Dupelix actually sends instead of a burst figure. Dependency updates and refreshed image packages clear the open security advisories. There is no database migration.

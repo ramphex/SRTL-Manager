@@ -23,7 +23,7 @@ Each stream shows the title (show, season, and episode for TV), the poster, the 
 
 Below that, the stream's technical details are folded into one line: the play method, the bandwidth, and the quality, such as **Transcode (HW)** `10.5 Mbps · 4K → 1080p`. Quality is a resolution label (4K, 1440p, 1080p, 720p, or SD for anything smaller); the arrow appears when a transcode changes it. The chevron next to the line shows the full details below and hides the line; it works with the keyboard too. Each card remembers whether it is expanded until the browser tab is closed, and new cards start folded.
 
-The bottom row of each card shows the **user**, the **server** with its type icon, and the **location**: LAN or WAN, and the place from plex.tv when the lookup is on: "City, State" for a client in the United States (such as "Austin, Texas") and "City, Country" for everyone else. When a part is unknown it is left out, down to just the state and country, or the country alone. The client address is not printed on the card; hover over, focus, or tap the location to see it.
+The bottom row of each card shows the **user**, the **server** with its type icon, and the **location**: LAN or WAN, and the place when the lookup is on (see [Locations of client addresses](#locations-of-client-addresses)): "City, State" for a client in the United States (such as "Austin, Texas") and "City, Country" for everyone else. When a part is unknown it is left out, down to just the state and country, or the country alone. The client address is not printed on the card; hover over, focus, or tap the location to see it.
 
 In detail:
 
@@ -49,7 +49,37 @@ Owners and admins can stop a stream; moderators can only watch this page. The re
 
 ## Locations of client addresses
 
-When **Look up the location of public client addresses with plex.tv** is on (the default, at the bottom of the page), SRTL asks plex.tv where each public client address is, using the token of a connected Plex server. Private, loopback, link-local, and CGNAT (100.64.0.0/10) addresses are never sent. Each answer is cached in memory for a day (failures for ten minutes) and lookups never delay updates. Without a signed-in Plex server, no lookups happen.
+When **Show the location of public client addresses** is on (the default, at the bottom of the page), SRTL looks up where each public client address is. Private, loopback, link-local, and CGNAT (100.64.0.0/10) addresses are never looked up anywhere. Each answer is cached in memory for a day (failures for ten minutes) and lookups never delay updates.
+
+Where the answer comes from:
+
+1. **The GeoLite2 City database**, when one is set up (below). SRTL reads it on its own server, so the address goes nowhere. It names the city, the first subdivision (the state in the United States), and the country.
+2. **plex.tv**, using the token of a connected Plex server, when there is no database or the database has no city for the address. When the database knows the country but not the city, plex.tv's city is used only if plex.tv places the address in the same country (and the same region, when the database names one); otherwise the card shows the database's answer. Without a signed-in Plex server, plex.tv is never asked.
+
+Without a database, locations come from plex.tv alone, as in earlier versions. plex.tv's answers are often less precise; for example, a home connection can show up at its provider's data center.
+
+### GeoLite2 City database
+
+MaxMind's GeoLite2 City database is free, but downloading it needs a free MaxMind account and a license key:
+
+1. Sign up for GeoLite at maxmind.com and sign in.
+2. Under **Manage license keys**, create a license key. Note the **account ID** shown on that page and the key, which MaxMind shows only once.
+3. In SRTL, open **Now Playing** as an owner or admin. Below the location switch, under **GeoLite2 City database**, enter the account ID and the license key and select **Save**.
+
+SRTL then downloads the database within a few seconds. **Download now** fetches it again at once, and the panel shows when the database was built, the last successful update, and the last error. After that, SRTL checks once a week whether MaxMind has a new edition, asking for the file's details first and downloading only when it changed. Automatic attempts, failed or not, are at least a day apart, so a refused key or MaxMind's daily download limit never causes repeated requests; **Download now** is limited to six requests an hour.
+
+Every download is checked against MaxMind's SHA-256 checksum, unpacked, and opened before it replaces the old file in a single rename, so Now Playing never reads half a file. A failed download leaves the database in use as it was and the panel says why.
+
+The license key is encrypted at rest with `SRTL_SECRET_KEY`, like the other saved credentials. It is never shown again, never sent to the browser, and never written to the logs; to change it, enter a new one. **Remove** deletes the account and the database file, and Now Playing goes back to plex.tv alone.
+
+The database is kept in `SRTL_GEOIP_DIR`:
+
+- **Docker Compose:** `/geoip` in the API container, the host folder `SRTL_GEOIP_HOST_PATH` (default `./geoip` next to `docker-compose.yml`). Create it before starting, owned by `SRTL_UID`, as for backups: `mkdir -p geoip && chown "$SRTL_UID:$SRTL_GID" geoip`. If Docker creates it, it belongs to root and the panel says SRTL cannot write to it. Without this mount, the database lives in the container's temporary folder, uses memory, and is lost at every restart.
+- **Outside Docker:** `geoip` in the data directory (`SRTL_DATA_DIR`) unless `SRTL_GEOIP_DIR` names another absolute path.
+
+The database is about 70 MB on disk and SRTL holds it in memory while it is in use; a download needs about as much again while it is checked.
+
+This product includes GeoLite2 data created by MaxMind, available from [maxmind.com](https://www.maxmind.com). MaxMind's GeoLite license asks that the database be kept up to date, which the weekly check does.
 
 ## How updates arrive
 

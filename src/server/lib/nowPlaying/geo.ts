@@ -38,7 +38,14 @@ export function isPrivateAddress(value: string): boolean {
   return true;
 }
 
+// A local database answers without a network request. Null means it has nothing for the address.
+export interface LocalGeoSource {
+  lookup(ip: string): NowPlayingGeo | null;
+}
+
 export interface GeoLookupOptions {
+  // The local GeoLite2 City database, when one is loaded. It is asked first.
+  database?: () => LocalGeoSource | null;
   // Returns an owner Plex token to call plex.tv with, or null when no Plex server is signed in.
   token: () => string | null;
   clientIdentifier: () => string | null;
@@ -77,8 +84,18 @@ export async function plexTvGeoLookup(ip: string, token: string, clientIdentifie
   return geo.city || geo.region || geo.country ? geo : null;
 }
 
-// Looks up each public address once, lazily, and never makes a caller wait: get() answers from the cache and
-// starts a lookup in the background when there is nothing cached.
+// The local database's answer wins. plex.tv only fills in a city the database does not have, and only when both
+// agree on the country (and on the region, when the database names one), so a card never mixes two places.
+export function mergeGeo(primary: NowPlayingGeo | null, fallback: NowPlayingGeo | null): NowPlayingGeo | null {
+  if (!primary) return fallback;
+  if (!fallback || primary.city || !fallback.city) return primary;
+  const same = (a: string | null, b: string | null) => !a || !b || a.toLowerCase() === b.toLowerCase();
+  if (!same(primary.code, fallback.code) || !same(primary.region, fallback.region)) return primary;
+  return { city: fallback.city, region: primary.region ?? fallback.region, country: primary.country ?? fallback.country, code: primary.code ?? fallback.code };
+}
+
+// Looks up each public address once, lazily, and never makes a caller wait: get() answers from the cache, then from
+// the local database, and starts a plex.tv lookup in the background only when the database has no city for it.
 export class GeoLookup {
   private readonly cache = new Map<string, { value: NowPlayingGeo | null; expiresAt: number }>();
   private readonly inFlight = new Set<string>();
@@ -100,27 +117,54 @@ export class GeoLookup {
     if (!ip || !this.options.enabled() || isPrivateAddress(ip)) return null;
     const cached = this.cache.get(ip);
     if (cached && cached.expiresAt > Date.now()) return cached.value;
-    this.start(ip);
-    return cached?.value ?? null;
+    const local = this.localLookup(ip);
+    if (local?.city) {
+      this.store(ip, local, this.ttlMs);
+      return local;
+    }
+    if (!this.start(ip, local) && local) {
+      // No Plex server to ask: the database's partial answer stands, and plex.tv gets a chance later.
+      this.store(ip, local, this.negativeTtlMs);
+      return local;
+    }
+    return cached?.value ?? local;
+  }
+
+  // Forgets every answer, so a new database applies at once.
+  clear(): void {
+    this.cache.clear();
   }
 
   pending(): number {
     return this.inFlight.size;
   }
 
-  private start(ip: string): void {
-    if (this.inFlight.has(ip)) return;
+  private localLookup(ip: string): NowPlayingGeo | null {
+    try {
+      return this.options.database?.()?.lookup(normalizeAddress(ip)) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  // Starts a plex.tv lookup unless one is running. False when there is no Plex server to ask.
+  private start(ip: string, local: NowPlayingGeo | null): boolean {
+    if (this.inFlight.has(ip)) return true;
     const token = this.options.token();
     const clientIdentifier = this.options.clientIdentifier();
-    if (!token || !clientIdentifier) return;
+    if (!token || !clientIdentifier) return false;
     this.inFlight.add(ip);
     void this.fetcher(ip, token, clientIdentifier, this.timeoutMs)
-      .then((value) => this.store(ip, value, value ? this.ttlMs : this.negativeTtlMs))
-      .catch(() => this.store(ip, null, this.negativeTtlMs))
+      .then((value) => {
+        const merged = mergeGeo(local, value);
+        this.store(ip, merged, merged ? this.ttlMs : this.negativeTtlMs);
+      })
+      .catch(() => this.store(ip, local, this.negativeTtlMs))
       .finally(() => {
         this.inFlight.delete(ip);
         this.options.onResolved();
       });
+    return true;
   }
 
   private store(ip: string, value: NowPlayingGeo | null, ttl: number): void {

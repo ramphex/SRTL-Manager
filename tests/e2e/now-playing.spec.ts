@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { MediaServer } from "../../src/shared/mediaServers";
-import type { NowPlayingHostEvent, NowPlayingMediaInfo, NowPlayingServerState, NowPlayingSnapshot, NowPlayingStream } from "../../src/shared/nowPlaying";
+import type { NowPlayingGeoDatabaseStatus, NowPlayingHostEvent, NowPlayingMediaInfo, NowPlayingServerState, NowPlayingSnapshot, NowPlayingStream } from "../../src/shared/nowPlaying";
 
 const baseUrl = process.env.SRTL_E2E_BASE_URL;
 test.skip(!baseUrl, "Set SRTL_E2E_BASE_URL to run browser checks.");
@@ -88,6 +88,8 @@ function restrictedSnapshot(value: NowPlayingSnapshot): NowPlayingSnapshot {
 
 async function fixture(page: Page, options: { servers?: MediaServer[]; plexPass?: boolean; moderator?: boolean; transform?: (value: NowPlayingSnapshot) => NowPlayingSnapshot } = {}) {
   const stops: unknown[] = [];
+  const geoDatabaseRequests: Array<{ method: string; body: unknown }> = [];
+  let geoDatabase: NowPlayingGeoDatabaseStatus = { accountId: null, hasLicenseKey: false, database: null, lastSuccessAt: null, lastCheckedAt: null, lastAttemptAt: null, lastError: null, downloading: false };
   let preferences: Record<string, unknown> = { timeFormat: "24h", autoOpenTaskStatus: false, recentJobsCompletedWindowMinutes: 1440, nowPlayingHiddenServers: [] };
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -116,13 +118,22 @@ async function fixture(page: Page, options: { servers?: MediaServer[]; plexPass?
       response = { currentVersion: "0.1.4-beta.3", currentChannel: "beta", currentChannelLabel: "Beta", stable: { ...release, channel: "stable" }, beta: { ...release, channel: "beta" }, ...release };
     } else if (url.pathname === "/api/media-servers") response = { servers: options.servers ?? connectedServers, limit: 10 };
     else if (url.pathname === "/api/now-playing/settings") response = { geoLookup: true };
+    else if (url.pathname === "/api/now-playing/geo-database") {
+      geoDatabaseRequests.push({ method: request.method(), body: request.postDataJSON() as unknown });
+      if (request.method() === "PUT") geoDatabase = { ...geoDatabase, accountId: (request.postDataJSON() as { accountId: string }).accountId, hasLicenseKey: true };
+      response = geoDatabase;
+    } else if (url.pathname === "/api/now-playing/geo-database/download") {
+      geoDatabaseRequests.push({ method: request.method(), body: null });
+      geoDatabase = { ...geoDatabase, lastAttemptAt: "2026-12-01T15:00:00.000Z", lastError: "MaxMind refused the account ID or license key. Check them on maxmind.com, under Manage license keys." };
+      response = { result: "failed", status: geoDatabase };
+    }
     else if (url.pathname === "/api/now-playing/stop") {
       stops.push(request.postDataJSON());
       response = { result: "stopped", message: "The stream has stopped." };
     }
     await route.fulfill({ status: 200, json: response });
   });
-  return { stops, preferences: () => preferences };
+  return { stops, geoDatabaseRequests, preferences: () => preferences };
 }
 
 async function openNowPlaying(page: Page) {
@@ -280,6 +291,33 @@ test("shows a moderator the viewer, with no address, location or Stop", async ({
   await expect(page.locator("body")).not.toContainText("Netherlands");
   await expect(page.getByRole("button", { name: "Terminate the stream" })).toHaveCount(0);
   await expect(page.locator("body")).not.toContainText("192.168.1.40");
+});
+
+test("saves a MaxMind account without showing the key again, and shows a failed download", async ({ page }) => {
+  const { geoDatabaseRequests } = await fixture(page);
+  await openNowPlaying(page);
+  const panel = page.getByRole("region", { name: "GeoLite2 City database" });
+  await expect(panel).toContainText("Not set up; locations come from plex.tv");
+  await expect(panel.getByRole("button", { name: "Download now" })).toBeDisabled();
+  await panel.getByLabel("Account ID").fill("123456");
+  await panel.getByLabel("License key").fill("FixtureLicenseKey_0123456789");
+  await panel.getByRole("button", { name: "Save" }).click();
+  await expect(panel.getByLabel("License key")).toHaveValue("");
+  await expect(panel.getByLabel("License key")).toHaveAttribute("placeholder", "Saved; leave blank to keep");
+  await expect(panel).toContainText("Not downloaded yet");
+  await panel.getByRole("button", { name: "Download now" }).click();
+  await expect(panel.getByRole("alert")).toContainText("MaxMind refused the account ID or license key");
+  expect(geoDatabaseRequests.filter((entry) => entry.method !== "GET")).toEqual([
+    { method: "PUT", body: { accountId: "123456", licenseKey: "FixtureLicenseKey_0123456789" } },
+    { method: "POST", body: null }
+  ]);
+});
+
+test("hides the location database panel from a moderator", async ({ page }) => {
+  await fixture(page, { moderator: true });
+  await openNowPlaying(page);
+  await expect(page.getByRole("heading", { name: "Now Playing", level: 1 })).toBeVisible();
+  await expect(page.getByRole("region", { name: "GeoLite2 City database" })).toHaveCount(0);
 });
 
 test("stops a stream after confirming an edited message", async ({ page }) => {

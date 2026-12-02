@@ -202,6 +202,8 @@ const routeTable: readonly RouteEntry[] = [
   { methods: ["GET"], url: "/api/now-playing/poster/:key", permission: "library.view" },
   { methods: ["GET"], url: "/api/now-playing/settings", permission: "library.view" },
   { methods: ["PUT"], url: "/api/now-playing/settings", permission: "settings.manage" },
+  { methods: ["GET", "PUT", "DELETE"], url: "/api/now-playing/geo-database", permission: "settings.manage" },
+  { methods: ["POST"], url: "/api/now-playing/geo-database/download", permission: "settings.manage" },
   { methods: ["POST"], url: "/api/now-playing/stop", permission: "streams.stop" },
 
   // Settings, connections, paths and backups.
