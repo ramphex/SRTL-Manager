@@ -4,6 +4,10 @@ All notable changes are documented here. The project follows Semantic Versioning
 
 ## [Unreleased]
 
+## [0.1.6-beta.4] - 2026-12-01
+
+Dupelix streams in Now Playing can show whether the file plays from local or remote storage, and their bandwidth is now what Dupelix actually sends instead of a burst figure. Dependency updates and refreshed image packages clear the open security advisories. There is no database migration.
+
 ### Added
 
 - **Local or remote on Dupelix streams.** Now Playing labels a Dupelix stream local or remote when the API key has the Dupelix permission **See the file each stream plays** (`activity.paths`, Dupelix API revision 157), which only an administrator's key can carry. SRTL maps the path Dupelix plays through the server's path prefix mappings to its links, the same way as for Plex and Jellyfin. Without the permission, or when Dupelix does not know the path, the card shows no label, as before.
@@ -11,6 +15,19 @@ All notable changes are documented here. The project follows Semantic Versioning
 ### Changed
 
 - **Dupelix bandwidth is the real send rate.** A Dupelix stream's bandwidth is now the rate Dupelix actually sent to the player over about the last 20 seconds (`sendRateKbps`, Dupelix API revision 167), counted in the total like Plex's figure. It reads 0 while the player is buffered ahead and paused streams are still left out of the total. An older Dupelix shows an estimate from the bitrate. SRTL no longer reads Dupelix's burst throughput figure, which ran far above what a stream actually used.
+
+### Security
+
+- **Dependency fixes.** The file matching library used by the static file server moves to a release that fixes a slow pattern match (CVE-2026-137196), and a build tool used only during development is updated to clear an audit finding. SRTL only matches its own fixed patterns, so neither was reachable from outside.
+- **Base image packages refreshed every build day.** The image's Debian package upgrade step now reruns at least once a day instead of being reused from an earlier build, so the image ships the fixed zlib (CVE-2026-85091) and zstd (CVE-2026-124851), and future fixes arrive with the next build.
+
+### Maintenance
+
+- **Dependency updates.** Minor updates to the data fetching library, the icon library and the lint rules. No behaviour changes.
+
+### Upgrade notes
+
+Upgrading from 0.1.6-beta.3 is an image change only: there is no database migration and no settings in `.env` need to change. To get the local or remote label on Dupelix streams, add **See the file each stream plays** to the Dupelix API key SRTL uses; the key must belong to a Dupelix administrator.
 
 ## [0.1.6-beta.3] - 2026-11-26
 
