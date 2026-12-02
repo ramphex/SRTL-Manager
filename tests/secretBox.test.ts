@@ -230,7 +230,7 @@ describe("stored credential migration", () => {
         console.warn = originalWarn;
       }
       try {
-        expect(warnings.join("\n")).toContain("2 media server token(s), 1 watch sync user token(s), 2 Radarr or Sonarr API key(s), 0 MaxMind license key(s)");
+        expect(warnings.join("\n")).toContain("2 media server token(s), 1 watch sync user token(s), 2 Radarr or Sonarr API key(s)");
         const after = await snapshot(discarded.pool);
         expect(after.servers.map((row) => row.token)).toEqual(["", "", ""]);
         expect(after.users.map((row) => row.access_token)).toEqual([null, null]);

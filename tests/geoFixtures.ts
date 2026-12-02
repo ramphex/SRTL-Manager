@@ -1,8 +1,10 @@
-// A tiny MaxMind DB (mmdb) writer, a .tar.gz builder and fake MaxMind responses for the location database tests.
-// Only documentation address ranges (RFC 5737 and RFC 3849) appear in the fixtures.
+// A tiny MaxMind DB (mmdb) writer, compressed copies like the ones SRTL ships, and a fake `geolite2` GitHub release
+// for the location database tests. Only documentation address ranges (RFC 5737 and RFC 3849) appear in the fixtures.
 import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
 import { isIP } from "node:net";
-import { gzipSync } from "node:zlib";
+import path from "node:path";
+import { brotliCompressSync } from "node:zlib";
 
 type MmdbValue = string | number | boolean | MmdbValue[] | { [key: string]: MmdbValue };
 
@@ -51,7 +53,7 @@ interface TreeNode { children: Array<TreeNode | { data: number } | null> }
 export interface MmdbNetwork { network: string; data: MmdbValue }
 
 // Builds an IPv6 tree with 24-bit records, the layout GeoLite2 uses. IPv4 networks live under ::/96.
-export function buildMmdb(networks: MmdbNetwork[], databaseType = "GeoLite2-City"): Buffer {
+export function buildMmdb(networks: MmdbNetwork[], databaseType = "GeoLite2-City", buildEpoch = 1_795_000_000): Buffer {
   const root: TreeNode = { children: [null, null] };
   const dataParts: Buffer[] = [];
   const dataOffsets: number[] = [];
@@ -94,7 +96,7 @@ export function buildMmdb(networks: MmdbNetwork[], databaseType = "GeoLite2-City
     languages: ["en"],
     binary_format_major_version: 2,
     binary_format_minor_version: 0,
-    build_epoch: 1_795_000_000,
+    build_epoch: buildEpoch,
     description: { en: "SRTL test database" }
   });
   return Buffer.concat([tree, Buffer.alloc(16), ...dataParts, Buffer.from([0xab, 0xcd, 0xef]), Buffer.from("MaxMind.com"), metadata]);
@@ -104,78 +106,85 @@ function names(en: string) {
   return { names: { en } };
 }
 
+const dayS = 24 * 60 * 60;
+
+// A build date `days` ago, in seconds, as the database metadata stores it.
+export function daysAgo(days: number, now = Date.now()): number {
+  return Math.floor(now / 1000) - Math.round(days * dayS);
+}
+
 // 203.0.113.0/24 has a city in the United States, 198.51.100.0/24 only a country, 2001:db8::/32 a city in the Netherlands.
-export function cityFixture(cityName = "Example City", databaseType = "GeoLite2-City"): Buffer {
+export function cityFixture(cityName = "Example City", databaseType = "GeoLite2-City", buildEpoch = daysAgo(1)): Buffer {
   return buildMmdb([
     { network: "203.0.113.0/24", data: { city: names(cityName), subdivisions: [{ iso_code: "TX", ...names("Texas") }], country: { iso_code: "US", ...names("United States") } } },
     { network: "198.51.100.0/24", data: { country: { iso_code: "US", ...names("United States") } } },
     { network: "2001:db8::/32", data: { city: names("Example Town"), country: { iso_code: "NL", ...names("Netherlands") } } }
-  ], databaseType);
+  ], databaseType, buildEpoch);
 }
 
-function tarHeader(name: string, size: number): Buffer {
-  const header = Buffer.alloc(512);
-  header.write(name, 0, 100, "utf8");
-  header.write("0000644\0", 100);
-  header.write("0000000\0", 108);
-  header.write("0000000\0", 116);
-  header.write(`${size.toString(8).padStart(11, "0")}\0`, 124);
-  header.write(`${Math.floor(1_795_000_000).toString(8).padStart(11, "0")}\0`, 136);
-  header.write("        ", 148);
-  header.write("0", 156);
-  header.write("ustar\0", 257);
-  header.write("00", 263);
-  let sum = 0;
-  for (const byte of header) sum += byte;
-  header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
-  return header;
+export interface PackedCopy {
+  compressed: Buffer;
+  checksum: string;
+  info: { edition: string; date: string; buildEpoch: number; builtAt: string; file: string; compression: string; sha256: string; size: number };
 }
 
-export function buildTarGz(files: Array<{ name: string; content: Buffer }>): Buffer {
-  const parts: Buffer[] = [];
-  for (const file of files) {
-    parts.push(tarHeader(file.name, file.content.length), file.content, Buffer.alloc((512 - (file.content.length % 512)) % 512));
-  }
-  parts.push(Buffer.alloc(1024));
-  return gzipSync(Buffer.concat(parts));
+// The three release assets for a database, as scripts/geolite2.mjs writes them (with a faster brotli level).
+export function packCopy(database: Buffer, buildEpoch: number): PackedCopy {
+  const compressed = brotliCompressSync(database);
+  const checksum = createHash("sha256").update(compressed).digest("hex");
+  const builtAt = new Date(buildEpoch * 1000).toISOString();
+  return {
+    compressed,
+    checksum: `${checksum}  GeoLite2-City.mmdb.br\n`,
+    info: { edition: "GeoLite2-City", date: builtAt.slice(0, 10), buildEpoch, builtAt, file: "GeoLite2-City.mmdb.br", compression: "br", sha256: checksum, size: compressed.length }
+  };
 }
 
-export function geoliteArchive(database: Buffer, edition = "20261128"): Buffer {
-  return buildTarGz([
-    { name: `GeoLite2-City_${edition}/COPYRIGHT.txt`, content: Buffer.from("test copyright\n") },
-    { name: `GeoLite2-City_${edition}/GeoLite2-City.mmdb`, content: database }
-  ]);
+// A packed City fixture built `days` ago.
+export function cityCopy(cityName: string, days: number, now = Date.now()): PackedCopy {
+  const epoch = daysAgo(days, now);
+  return packCopy(cityFixture(cityName, "GeoLite2-City", epoch), epoch);
 }
 
-export interface FakeMaxmind {
+// Writes a copy the way the image (bundled) or an earlier update (SRTL_GEOIP_DIR) leaves it.
+export async function writeCopy(directory: string, copy: PackedCopy): Promise<void> {
+  await fs.mkdir(directory, { recursive: true });
+  await fs.writeFile(path.join(directory, "GeoLite2-City.mmdb.br"), copy.compressed);
+  await fs.writeFile(path.join(directory, "GeoLite2-City.json"), JSON.stringify(copy.info));
+}
+
+export interface FakeRelease {
   fetch: (url: string, init: RequestInit) => Promise<Response>;
-  requests: Array<{ method: string; suffix: string; authorization: string | null }>;
-  // What the next requests answer with.
-  archive: Buffer;
-  edition: string;
+  requests: string[];
+  // What the release holds now; null is a release (or asset) that does not exist.
+  copy: PackedCopy | null;
   status: number;
+  // Replaces the published .sha256 file.
   checksum: string | null;
+  // Replaces the downloaded database bytes.
+  body: Buffer | null;
 }
 
-// Answers like download.maxmind.com: HEAD and GET for the archive, GET for its checksum.
-export function fakeMaxmind(archive: Buffer, edition = "20261128"): FakeMaxmind {
-  const fake: FakeMaxmind = {
+// Answers like github.com/ramphex/SRTL-Manager/releases/download/geolite2/<asset>.
+export function fakeRelease(copy: PackedCopy | null): FakeRelease {
+  const fake: FakeRelease = {
     requests: [],
-    archive,
-    edition,
+    copy,
     status: 200,
     checksum: null,
-    fetch: async (url, init) => {
-      const suffix = new URL(url).searchParams.get("suffix") ?? "";
-      const method = init.method ?? "GET";
-      fake.requests.push({ method, suffix, authorization: new Headers(init.headers).get("authorization") });
-      if (fake.status !== 200) return new Response("denied", { status: fake.status });
-      const headers = { "content-disposition": `attachment; filename=GeoLite2-City_${fake.edition}.${suffix}` };
-      if (suffix === "tar.gz.sha256") {
-        const checksum = fake.checksum ?? createHash("sha256").update(fake.archive).digest("hex");
-        return new Response(`${checksum}  GeoLite2-City_${fake.edition}.tar.gz\n`, { headers });
+    body: null,
+    fetch: async (url) => {
+      const asset = url.slice(url.lastIndexOf("/") + 1);
+      fake.requests.push(asset);
+      if (fake.status !== 200) return new Response("unavailable", { status: fake.status });
+      if (!fake.copy) return new Response("Not Found", { status: 404 });
+      if (asset === "GeoLite2-City.json") return new Response(JSON.stringify(fake.copy.info), { headers: { "content-type": "application/json" } });
+      if (asset === "GeoLite2-City.mmdb.br.sha256") return new Response(fake.checksum ?? fake.copy.checksum);
+      if (asset === "GeoLite2-City.mmdb.br") {
+        const body = fake.body ?? fake.copy.compressed;
+        return new Response(new Uint8Array(body), { headers: { "content-length": String(body.length) } });
       }
-      return new Response(method === "HEAD" ? null : new Uint8Array(fake.archive), { headers: { ...headers, "content-length": String(fake.archive.length) } });
+      return new Response("Not Found", { status: 404 });
     }
   };
   return fake;

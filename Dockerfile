@@ -9,6 +9,17 @@ COPY scripts/build.mjs ./scripts/build.mjs
 COPY src ./src
 RUN npm run build
 
+# The GeoLite2 City database for Now Playing locations, from SRTL's own `geolite2` GitHub release (no MaxMind account
+# needed). The script checks its sha256 and the build date inside. When nothing is published yet, the image is built
+# without one and SRTL downloads it at runtime. APT_REFRESH changes daily in CI, so a cached layer never keeps an old
+# edition for long.
+FROM node:26-bookworm-slim@sha256:add5c17c14752c54d2f3d519ec46a3815684d41c33f198bcb09fb998f7dcbf68 AS geolite2
+ARG APT_REFRESH=unset
+COPY scripts/geolite2.mjs /build/geolite2.mjs
+RUN echo "GeoLite2 refresh: ${APT_REFRESH}" \
+    && node /build/geolite2.mjs fetch https://github.com/ramphex/SRTL-Manager/releases/download/geolite2 /geolite2
+COPY docker/geolite2/NOTICE /geolite2/NOTICE
+
 FROM node:26-bookworm-slim@sha256:add5c17c14752c54d2f3d519ec46a3815684d41c33f198bcb09fb998f7dcbf68 AS runtime
 
 ENV NODE_ENV=production \
@@ -58,6 +69,7 @@ RUN npm ci --omit=dev \
     && npm cache clean --force \
     && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 COPY --from=build /app/dist ./dist
+COPY --from=geolite2 /geolite2 ./geolite2
 
 USER node
 EXPOSE 3010

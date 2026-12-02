@@ -1,0 +1,150 @@
+name: GeoLite2 City database
+
+# Publishes MaxMind's GeoLite2 City database on the fixed `geolite2` release, which image builds and running SRTL
+# installs download from without a MaxMind account. Runs daily from main (MaxMind publishes about twice a week) and
+# uploads only when MaxMind's edition changed. CI can call it from other branches through its publish_geolite2 input,
+# since a schedule and this workflow's own dispatch button only exist once the file is on main.
+#
+# Needs the repository secrets MAXMIND_ACCOUNT_ID and MAXMIND_LICENSE_KEY. Never runs npm or the project's code: it
+# has a token that can write releases.
+
+on:
+  schedule:
+    - cron: "41 9 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Upload again even when the published edition is current
+        required: false
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      force:
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      MAXMIND_ACCOUNT_ID:
+        required: false
+      MAXMIND_LICENSE_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    # One publisher at a time, whether started by the schedule, by hand or from CI.
+    concurrency:
+      group: geolite2-publish
+      cancel-in-progress: false
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      TAG: geolite2
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      FORCE: ${{ inputs.force == true }}
+    steps:
+      - name: Require the MaxMind secrets
+        env:
+          MAXMIND_ACCOUNT_ID: ${{ secrets.MAXMIND_ACCOUNT_ID }}
+          MAXMIND_LICENSE_KEY: ${{ secrets.MAXMIND_LICENSE_KEY }}
+        run: |
+          if [[ -z "$MAXMIND_ACCOUNT_ID" || -z "$MAXMIND_LICENSE_KEY" ]]; then
+            echo "::error title=MaxMind secrets missing::Add the repository secrets MAXMIND_ACCOUNT_ID and MAXMIND_LICENSE_KEY (Settings > Secrets and variables > Actions) to publish the GeoLite2 City database. Nothing was published."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/geolite2.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      # curl reads the account from a netrc file, so the key is never on a command line, and sends it only to
+      # download.maxmind.com, not to the storage host MaxMind redirects to.
+      - name: Write the MaxMind credentials
+        env:
+          MAXMIND_ACCOUNT_ID: ${{ secrets.MAXMIND_ACCOUNT_ID }}
+          MAXMIND_LICENSE_KEY: ${{ secrets.MAXMIND_LICENSE_KEY }}
+        run: |
+          umask 077
+          printf 'machine download.maxmind.com\nlogin %s\npassword %s\n' "$MAXMIND_ACCOUNT_ID" "$MAXMIND_LICENSE_KEY" > "$RUNNER_TEMP/maxmind.netrc"
+      - id: edition
+        name: Read MaxMind's current edition
+        run: |
+          url="https://download.maxmind.com/geoip/databases/GeoLite2-City/download?suffix=tar.gz.sha256"
+          status="$(curl -sS -L --netrc-file "$RUNNER_TEMP/maxmind.netrc" -o "$RUNNER_TEMP/maxmind.sha256" -w '%{http_code}' "$url")"
+          if [[ "$status" != 200 ]]; then
+            echo "::error::MaxMind answered HTTP $status for the checksum. Check the MAXMIND_ACCOUNT_ID and MAXMIND_LICENSE_KEY secrets."
+            exit 1
+          fi
+          read -r checksum name < "$RUNNER_TEMP/maxmind.sha256"
+          if [[ ! "$checksum" =~ ^[0-9a-f]{64}$ || ! "$name" =~ ^GeoLite2-City_([0-9]{8})\.tar\.gz$ ]]; then
+            echo "::error::MaxMind's checksum file has an unexpected format."
+            exit 1
+          fi
+          date="${BASH_REMATCH[1]}"
+          echo "date=$date" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "MaxMind's current edition: $date"
+      - id: published
+        name: Compare with the published edition
+        env:
+          DATE: ${{ steps.edition.outputs.date }}
+        run: |
+          published=""
+          if gh release download "$TAG" --pattern GeoLite2-City.json --output "$RUNNER_TEMP/published.json" 2>/dev/null; then
+            published="$(node -p 'require(process.argv[1]).date.replaceAll("-", "")' "$RUNNER_TEMP/published.json")"
+          fi
+          echo "Published edition: ${published:-none}"
+          if [[ "$published" == "$DATE" && "$FORCE" != "true" ]]; then
+            echo "The $TAG release already has edition $DATE. Nothing to upload."
+            echo "upload=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "upload=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download and check the database
+        if: steps.published.outputs.upload == 'true'
+        env:
+          NAME: ${{ steps.edition.outputs.name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/maxmind"
+          cd "$RUNNER_TEMP/maxmind"
+          curl -fsS -L --netrc-file "$RUNNER_TEMP/maxmind.netrc" -o "$NAME" "https://download.maxmind.com/geoip/databases/GeoLite2-City/download?suffix=tar.gz"
+          sha256sum -c "$RUNNER_TEMP/maxmind.sha256"
+          tar -xzf "$NAME" --wildcards --no-anchored --strip-components=1 'GeoLite2-City.mmdb'
+          test -s GeoLite2-City.mmdb
+      - name: Remove the MaxMind credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/maxmind.netrc"
+      - name: Compress the database
+        if: steps.published.outputs.upload == 'true'
+        env:
+          DATE: ${{ steps.edition.outputs.date }}
+        run: node scripts/geolite2.mjs pack "$RUNNER_TEMP/maxmind/GeoLite2-City.mmdb" "$RUNNER_TEMP/assets" "$DATE"
+      # The release is a prerelease that is never marked latest, so it never shows as SRTL's newest version, and
+      # SRTL's own update check ignores its tag. The database goes up first and the JSON last: a reader that sees
+      # the new JSON finds the matching database.
+      - name: Publish on the geolite2 release
+        if: steps.published.outputs.upload == 'true'
+        env:
+          DATE: ${{ steps.edition.outputs.date }}
+        run: |
+          notes="GeoLite2 City database, MaxMind edition ${DATE:0:4}-${DATE:4:2}-${DATE:6:2}, compressed with brotli, for SRTL Manager's Now Playing locations. SRTL images and running installs download it from here; there is nothing to install by hand.
+
+          This product includes GeoLite Data created by MaxMind, available from https://www.maxmind.com. The GeoLite data is licensed under the Creative Commons Attribution-ShareAlike 4.0 International License (https://creativecommons.org/licenses/by-sa/4.0/) and MaxMind's GeoLite End User License Agreement (https://www.maxmind.com/en/geolite2/eula). It is replaced whenever MaxMind publishes a new edition; older editions are not kept."
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "GeoLite2 City database" --notes "$notes" --prerelease --latest=false --target "$GITHUB_SHA"
+          fi
+          cd "$RUNNER_TEMP/assets"
+          gh release upload "$TAG" GeoLite2-City.mmdb.br --clobber
+          gh release upload "$TAG" GeoLite2-City.mmdb.br.sha256 --clobber
+          gh release upload "$TAG" GeoLite2-City.json --clobber
+          gh release edit "$TAG" --notes "$notes" --prerelease --latest=false
+          echo "Published edition $DATE on the $TAG release."

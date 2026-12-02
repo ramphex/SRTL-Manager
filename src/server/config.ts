@@ -47,7 +47,7 @@ export interface AppConfig {
   backupDir: string;
   /** Folder holding pg_dump and pg_restore (SRTL_PG_BIN_DIR); null finds them on PATH. */
   pgBinDir: string | null;
-  /** Where the GeoLite2 City database for Now Playing locations is kept (SRTL_GEOIP_DIR). */
+  /** Where downloaded updates of the GeoLite2 City database for Now Playing locations are kept (SRTL_GEOIP_DIR). */
   geoipDir: string;
 }
 

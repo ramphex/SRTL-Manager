@@ -171,31 +171,34 @@ export interface NowPlayingHostEvent {
 }
 
 export interface NowPlayingSettings {
-  // Show the city and country of public client addresses: from the GeoLite2 City database when one is set up,
-  // otherwise (and for addresses it cannot place) from plex.tv.
+  // Show the city and country of public client addresses: from the GeoLite2 City database SRTL ships, and from
+  // plex.tv for addresses it cannot place or when no current copy is available.
   geoLookup: boolean;
 }
 
-// The MaxMind GeoLite2 City database. The license key is never sent back; only whether one is saved.
+// A copy of the GeoLite2 City database: the one that came with SRTL, or one downloaded since from SRTL's GitHub release.
+export interface NowPlayingGeoDatabaseCopy {
+  source: "bundled" | "updated";
+  // MaxMind's edition date, YYYY-MM-DD.
+  edition: string;
+  builtAt: string;
+  type: string;
+}
+
 export interface NowPlayingGeoDatabaseStatus {
-  accountId: string | null;
-  hasLicenseKey: boolean;
-  // The database in use, when one is loaded.
-  database: { builtAt: string; type: string } | null;
-  lastSuccessAt: string | null;
+  // The copy lookups use, when there is one young enough.
+  database: NowPlayingGeoDatabaseCopy | null;
+  // The newest copy SRTL has when it is older than maxAgeDays and therefore not used.
+  expired: NowPlayingGeoDatabaseCopy | null;
+  maxAgeDays: number;
   lastCheckedAt: string | null;
+  lastUpdatedAt: string | null;
   lastAttemptAt: string | null;
   lastError: string | null;
-  downloading: boolean;
+  checking: boolean;
 }
 
-export interface NowPlayingGeoDatabaseCredentials {
-  accountId: string;
-  // Empty keeps the saved key when the account ID is unchanged.
-  licenseKey: string;
-}
-
-export interface NowPlayingGeoDatabaseDownloadResult {
+export interface NowPlayingGeoDatabaseCheckResult {
   result: "updated" | "current" | "failed";
   status: NowPlayingGeoDatabaseStatus;
 }

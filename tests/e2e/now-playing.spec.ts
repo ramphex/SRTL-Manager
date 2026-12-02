@@ -86,10 +86,13 @@ function restrictedSnapshot(value: NowPlayingSnapshot): NowPlayingSnapshot {
   };
 }
 
-async function fixture(page: Page, options: { servers?: MediaServer[]; plexPass?: boolean; moderator?: boolean; transform?: (value: NowPlayingSnapshot) => NowPlayingSnapshot } = {}) {
+async function fixture(page: Page, options: { servers?: MediaServer[]; plexPass?: boolean; moderator?: boolean; transform?: (value: NowPlayingSnapshot) => NowPlayingSnapshot; geoDatabase?: NowPlayingGeoDatabaseStatus } = {}) {
   const stops: unknown[] = [];
   const geoDatabaseRequests: Array<{ method: string; body: unknown }> = [];
-  let geoDatabase: NowPlayingGeoDatabaseStatus = { accountId: null, hasLicenseKey: false, database: null, lastSuccessAt: null, lastCheckedAt: null, lastAttemptAt: null, lastError: null, downloading: false };
+  let geoDatabase: NowPlayingGeoDatabaseStatus = options.geoDatabase ?? {
+    database: { source: "bundled", edition: "2026-11-28", builtAt: "2026-11-27T15:50:30.000Z", type: "GeoLite2-City" },
+    expired: null, maxAgeDays: 35, lastCheckedAt: null, lastUpdatedAt: null, lastAttemptAt: null, lastError: null, checking: false
+  };
   let preferences: Record<string, unknown> = { timeFormat: "24h", autoOpenTaskStatus: false, recentJobsCompletedWindowMinutes: 1440, nowPlayingHiddenServers: [] };
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -119,12 +122,11 @@ async function fixture(page: Page, options: { servers?: MediaServer[]; plexPass?
     } else if (url.pathname === "/api/media-servers") response = { servers: options.servers ?? connectedServers, limit: 10 };
     else if (url.pathname === "/api/now-playing/settings") response = { geoLookup: true };
     else if (url.pathname === "/api/now-playing/geo-database") {
-      geoDatabaseRequests.push({ method: request.method(), body: request.postDataJSON() as unknown });
-      if (request.method() === "PUT") geoDatabase = { ...geoDatabase, accountId: (request.postDataJSON() as { accountId: string }).accountId, hasLicenseKey: true };
-      response = geoDatabase;
-    } else if (url.pathname === "/api/now-playing/geo-database/download") {
       geoDatabaseRequests.push({ method: request.method(), body: null });
-      geoDatabase = { ...geoDatabase, lastAttemptAt: "2026-12-01T15:00:00.000Z", lastError: "MaxMind refused the account ID or license key. Check them on maxmind.com, under Manage license keys." };
+      response = geoDatabase;
+    } else if (url.pathname === "/api/now-playing/geo-database/check") {
+      geoDatabaseRequests.push({ method: request.method(), body: null });
+      geoDatabase = { ...geoDatabase, lastAttemptAt: "2026-12-01T15:00:00.000Z", lastError: "GitHub could not be reached (ENOTFOUND)." };
       response = { result: "failed", status: geoDatabase };
     }
     else if (url.pathname === "/api/now-playing/stop") {
@@ -293,24 +295,34 @@ test("shows a moderator the viewer, with no address, location or Stop", async ({
   await expect(page.locator("body")).not.toContainText("192.168.1.40");
 });
 
-test("saves a MaxMind account without showing the key again, and shows a failed download", async ({ page }) => {
+test("shows the bundled location database with attribution, and a failed check", async ({ page }) => {
   const { geoDatabaseRequests } = await fixture(page);
   await openNowPlaying(page);
   const panel = page.getByRole("region", { name: "GeoLite2 City database" });
-  await expect(panel).toContainText("Not set up; locations come from plex.tv");
-  await expect(panel.getByRole("button", { name: "Download now" })).toBeDisabled();
-  await panel.getByLabel("Account ID").fill("123456");
-  await panel.getByLabel("License key").fill("FixtureLicenseKey_0123456789");
-  await panel.getByRole("button", { name: "Save" }).click();
-  await expect(panel.getByLabel("License key")).toHaveValue("");
-  await expect(panel.getByLabel("License key")).toHaveAttribute("placeholder", "Saved; leave blank to keep");
-  await expect(panel).toContainText("Not downloaded yet");
-  await panel.getByRole("button", { name: "Download now" }).click();
-  await expect(panel.getByRole("alert")).toContainText("MaxMind refused the account ID or license key");
-  expect(geoDatabaseRequests.filter((entry) => entry.method !== "GET")).toEqual([
-    { method: "PUT", body: { accountId: "123456", licenseKey: "FixtureLicenseKey_0123456789" } },
-    { method: "POST", body: null }
-  ]);
+  await expect(panel).toContainText("2026-11-28, bundled with SRTL");
+  await expect(panel).toContainText("This product includes GeoLite Data created by MaxMind");
+  await expect(panel.getByRole("link", { name: "maxmind.com" })).toHaveAttribute("href", "https://www.maxmind.com");
+  await expect(panel.getByRole("textbox")).toHaveCount(0);
+  await expect(panel).not.toContainText("License key");
+  await panel.getByRole("button", { name: "Check now" }).click();
+  await expect(panel.getByRole("alert")).toContainText("GitHub could not be reached (ENOTFOUND).");
+  await expect(panel).toContainText("2026-11-28, bundled with SRTL");
+  expect(geoDatabaseRequests.filter((entry) => entry.method !== "GET")).toEqual([{ method: "POST", body: null }]);
+});
+
+test("warns when the newest location database is past the age limit", async ({ page }) => {
+  await fixture(page, {
+    geoDatabase: {
+      database: null,
+      expired: { source: "bundled", edition: "2026-10-20", builtAt: "2026-10-19T15:00:00.000Z", type: "GeoLite2-City" },
+      maxAgeDays: 35, lastCheckedAt: null, lastUpdatedAt: null, lastAttemptAt: "2026-12-01T15:00:00.000Z", lastError: "GitHub could not be reached.", checking: false
+    }
+  });
+  await openNowPlaying(page);
+  const panel = page.getByRole("region", { name: "GeoLite2 City database" });
+  await expect(panel).toContainText("None in use");
+  await expect(panel).toContainText("The newest copy (edition 2026-10-20) is more than 35 days old, so SRTL stopped using it");
+  await expect(panel).toContainText("Locations come from plex.tv");
 });
 
 test("hides the location database panel from a moderator", async ({ page }) => {

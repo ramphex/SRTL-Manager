@@ -1,35 +1,48 @@
-// The MaxMind GeoLite2 City database: where Now Playing looks up public client addresses before asking plex.tv.
+// The GeoLite2 City database: where Now Playing looks up public client addresses before asking plex.tv.
 //
-// The owner enters a MaxMind account ID and license key. SRTL downloads the database, checks it, and swaps it in
-// atomically; it checks for a new edition once a week and never downloads on its own more than once a day.
-// Lookups then stay on this server. The license key is sealed at rest, never sent back to the browser, and never
-// appears in a log line or an error message.
+// SRTL ships the database. The image carries a brotli-compressed copy (the bundled copy, in `geolite2` next to the
+// app), and SRTL's own GitHub release `geolite2` holds the current edition, which a GitHub Actions job refreshes
+// from MaxMind. No owner needs a MaxMind account. At start SRTL unpacks the newest copy it has into memory. It looks
+// for a newer edition on that release once a week, and daily while its copy is over a week old; a download is
+// checked against the release's sha256 and kept in SRTL_GEOIP_DIR (the updated copy). MaxMind's GeoLite license asks
+// that superseded editions not stay in use, so a copy built more than 35 days ago is never used: locations then come
+// from plex.tv until a newer copy arrives. A failed check keeps the copy in use.
 import { createHash, randomBytes } from "node:crypto";
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { createGunzip } from "node:zlib";
+import { promisify } from "node:util";
+import { brotliDecompress } from "node:zlib";
 import { eq } from "drizzle-orm";
 import { Reader, type CityResponse } from "mmdb-lib";
 import { z } from "zod";
-import type { NowPlayingGeo, NowPlayingGeoDatabaseCredentials, NowPlayingGeoDatabaseDownloadResult, NowPlayingGeoDatabaseStatus } from "../../../shared/nowPlaying";
-import { getJsonSetting, nowIso, setSetting, type Db } from "../../db/database";
-import { maxmindCredentialsSetting } from "../../db/secretMigration";
+import type { NowPlayingGeo, NowPlayingGeoDatabaseCheckResult, NowPlayingGeoDatabaseCopy, NowPlayingGeoDatabaseStatus } from "../../../shared/nowPlaying";
+import { getJsonSetting, setSetting, type Db } from "../../db/database";
 import * as schema from "../../db/schema";
 import { AppError } from "../../errors";
-import { openSecret, sealSecret, secretPurposes } from "../secretBox";
 import type { LocalGeoSource } from "./geo";
 
 export const geoDatabaseEdition = "GeoLite2-City";
-export const geoDatabaseFileName = `${geoDatabaseEdition}.mmdb`;
+export const geoDatabaseAsset = `${geoDatabaseEdition}.mmdb.br`;
+export const geoDatabaseChecksumAsset = `${geoDatabaseAsset}.sha256`;
+export const geoDatabaseInfoAsset = `${geoDatabaseEdition}.json`;
+// A constant, never configurable: the only place SRTL downloads the database from.
+export const geoDatabaseReleaseUrl = "https://github.com/ramphex/SRTL-Manager/releases/download/geolite2";
 export const geoDatabaseStatusSetting = "geoDatabaseStatus";
-const downloadUrl = `https://download.maxmind.com/geoip/databases/${geoDatabaseEdition}/download`;
+// A copy built longer ago than this is never used (MaxMind's GeoLite license, section 6.3, allows 30 days after a
+// newer edition; MaxMind publishes about twice a week).
+export const geoDatabaseMaxAgeDays = 35;
 
-// The archive is about 40 MB and the database about 70 MB; anything far larger is not what SRTL asked for.
-const maxArchiveBytes = 256 * 1024 * 1024;
+// Left by an earlier development build that downloaded the database with the owner's own MaxMind key. Removed at start.
+const legacyCredentialsSetting = "maxmindCredentials";
+const legacyDatabaseFile = `${geoDatabaseEdition}.mmdb`;
+
+// The compressed database is about 20 MB and the database about 50 MB; anything far larger is not what SRTL asked for.
+const maxCompressedBytes = 256 * 1024 * 1024;
 const maxDatabaseBytes = 512 * 1024 * 1024;
 const dayMs = 24 * 60 * 60_000;
+const maxAgeMs = geoDatabaseMaxAgeDays * dayMs;
+const unpack = promisify(brotliDecompress);
 
 // ---------------------------------------------------------------- reading
 
@@ -51,8 +64,7 @@ export function cityRecordToGeo(record: CityResponse | null): NowPlayingGeo | nu
   return geo.city || geo.region || geo.country ? geo : null;
 }
 
-// Opens a database and checks it is a City database that answers lookups, so a damaged or wrong file is never
-// swapped in.
+// Opens a database and checks it is a City database that answers lookups, so a damaged or wrong file is never used.
 export function openGeoDatabase(buffer: Buffer): Reader<CityResponse> {
   let reader: Reader<CityResponse>;
   try {
@@ -61,30 +73,92 @@ export function openGeoDatabase(buffer: Buffer): Reader<CityResponse> {
     reader.get("192.0.2.1");
     reader.get("2001:db8::1");
   } catch (error) {
-    throw new AppError("The downloaded file is not a readable MaxMind database.", 502, { cause: error });
+    throw new AppError("The location database is not a readable MaxMind database.", 502, { cause: error });
   }
   if (!/City/i.test(reader.metadata.databaseType)) {
-    throw new AppError(`The downloaded database is a ${reader.metadata.databaseType.slice(0, 60)} database, not a City database.`, 502);
+    throw new AppError(`The location database is a ${reader.metadata.databaseType.slice(0, 60)} database, not a City database.`, 502);
   }
   return reader;
 }
 
+// GeoLite2-City.json, written by scripts/geolite2.mjs next to each copy and published on the release.
+const copyInfoSchema = z.object({
+  edition: z.literal(geoDatabaseEdition),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  buildEpoch: z.number().int().positive(),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/)
+}).passthrough();
+export type GeoDatabaseCopyInfo = z.infer<typeof copyInfoSchema>;
+export type GeoDatabaseSource = NowPlayingGeoDatabaseCopy["source"];
+
+export function parseCopyInfo(text: string): GeoDatabaseCopyInfo | null {
+  try {
+    const parsed = copyInfoSchema.safeParse(JSON.parse(text));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readCopyInfo(directory: string): Promise<GeoDatabaseCopyInfo | null> {
+  try {
+    return parseCopyInfo(await fsp.readFile(path.join(directory, geoDatabaseInfoAsset), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+// Unpacks a compressed copy and checks it against its JSON: the checksum, then the build date inside.
+export async function unpackGeoDatabase(compressed: Buffer, info: GeoDatabaseCopyInfo): Promise<Reader<CityResponse>> {
+  if (sha256(compressed) !== info.sha256) throw new AppError("The location database does not match its sha256 checksum.", 502);
+  let database: Buffer;
+  try {
+    database = await unpack(compressed, { maxOutputLength: maxDatabaseBytes });
+  } catch (error) {
+    throw new AppError("The location database could not be unpacked.", 502, { cause: error });
+  }
+  const reader = openGeoDatabase(database);
+  if (Math.round(reader.metadata.buildEpoch.getTime() / 1000) !== info.buildEpoch) {
+    throw new AppError("The location database is a different build than its description says.", 502);
+  }
+  return reader;
+}
+
+async function loadCopy(directory: string, info: GeoDatabaseCopyInfo): Promise<Reader<CityResponse>> {
+  return unpackGeoDatabase(await fsp.readFile(path.join(directory, geoDatabaseAsset)), info);
+}
+
+const builtAt = (info: GeoDatabaseCopyInfo) => info.buildEpoch * 1000;
+
 export class GeoDatabase implements LocalGeoSource {
   private reader: Reader<CityResponse> | null = null;
+  private copy: NowPlayingGeoDatabaseCopy | null = null;
+  private builtAtMs = 0;
 
-  constructor(readonly file: string) {}
+  constructor(private readonly now: () => number = Date.now) {}
 
   get loaded(): boolean {
     return this.reader !== null;
   }
 
-  info(): NowPlayingGeoDatabaseStatus["database"] {
-    if (!this.reader) return null;
-    return { builtAt: this.reader.metadata.buildEpoch.toISOString(), type: this.reader.metadata.databaseType };
+  // The copy in memory, even when it has passed the age limit.
+  get current(): NowPlayingGeoDatabaseCopy | null {
+    return this.copy;
+  }
+
+  get buildEpoch(): number {
+    return Math.round(this.builtAtMs / 1000);
+  }
+
+  // Loaded and young enough to use.
+  usable(now = this.now()): boolean {
+    return this.reader !== null && now - this.builtAtMs <= maxAgeMs;
   }
 
   lookup(ip: string): NowPlayingGeo | null {
-    if (!this.reader) return null;
+    if (!this.reader || !this.usable()) return null;
     try {
       return cityRecordToGeo(this.reader.get(ip));
     } catch {
@@ -92,74 +166,40 @@ export class GeoDatabase implements LocalGeoSource {
     }
   }
 
-  // Loads the file in the data directory. False when there is none.
-  async load(): Promise<boolean> {
-    let buffer: Buffer;
-    try {
-      buffer = await fsp.readFile(this.file);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        this.reader = null;
-        return false;
-      }
-      throw error;
-    }
-    this.reader = openGeoDatabase(buffer);
-    return true;
-  }
-
-  install(reader: Reader<CityResponse>): void {
+  install(reader: Reader<CityResponse>, source: GeoDatabaseSource, info: GeoDatabaseCopyInfo): void {
     this.reader = reader;
+    this.builtAtMs = reader.metadata.buildEpoch.getTime();
+    this.copy = { source, edition: info.date, builtAt: reader.metadata.buildEpoch.toISOString(), type: reader.metadata.databaseType };
   }
 
   unload(): void {
     this.reader = null;
+    this.copy = null;
+    this.builtAtMs = 0;
   }
 }
 
-// ---------------------------------------------------------------- settings
-
-const accountIdSchema = z.string().trim().regex(/^\d{1,12}$/, "Enter the numeric MaxMind account ID.");
-const licenseKeySchema = z.string().trim().regex(/^[A-Za-z0-9_]{12,128}$/, "Enter the MaxMind license key as shown on maxmind.com.");
-export const geoDatabaseCredentialsSchema = z.object({
-  accountId: accountIdSchema,
-  licenseKey: z.union([z.literal(""), licenseKeySchema])
-});
-
-interface StoredCredentials { accountId: string; licenseKey: string }
+// ---------------------------------------------------------------- checking for a new edition
 
 interface StoredStatus {
   lastAttemptAt?: string | null;
   lastAutoAttemptAt?: string | null;
-  lastSuccessAt?: string | null;
   lastCheckedAt?: string | null;
+  lastUpdatedAt?: string | null;
   lastError?: string | null;
-  // The edition MaxMind served last, from its file name or Last-Modified header.
-  remoteVersion?: string | null;
 }
 
-interface Credentials { accountId: string; licenseKey: string }
-
-async function loadStoredCredentials(db: Db): Promise<StoredCredentials | null> {
-  const saved = await getJsonSetting<Partial<StoredCredentials> | null>(db, maxmindCredentialsSetting, null);
-  if (!saved || typeof saved.accountId !== "string" || typeof saved.licenseKey !== "string" || !saved.accountId || !saved.licenseKey) return null;
-  return { accountId: saved.accountId, licenseKey: saved.licenseKey };
-}
-
-// ---------------------------------------------------------------- downloading
-
-// Tests replace the request; production uses fetch, which drops the Authorization header when MaxMind redirects
-// to its storage host.
-export const maxmindTransport: { fetch: (url: string, init: RequestInit) => Promise<Response> } = {
+// Tests replace the request.
+export const geoDatabaseTransport: { fetch: (url: string, init: RequestInit) => Promise<Response> } = {
   fetch: (url, init) => fetch(url, init)
 };
 
 export interface GeoDatabaseTiming {
-  // A new edition is looked for this long after the last check.
+  // A new edition is looked for this long after the last check, and whenever the copy in use is older than this.
   refreshMs: number;
-  // Automatic attempts, failed or not, are at least this far apart.
+  // Automatic checks, failed or not, are at least this far apart.
   autoAttemptGapMs: number;
-  // How often the schedule is looked at.
+  // How often the schedule and the age limit are looked at.
   tickMs: number;
   // The first look after startup.
   firstTickMs: number;
@@ -169,180 +209,102 @@ export interface GeoDatabaseTiming {
 
 export const defaultGeoDatabaseTiming: GeoDatabaseTiming = {
   refreshMs: 7 * dayMs,
-  autoAttemptGapMs: dayMs,
+  autoAttemptGapMs: 12 * 60 * 60_000,
   tickMs: 60 * 60_000,
   firstTickMs: 60_000,
   requestTimeoutMs: 30_000,
   downloadTimeoutMs: 10 * 60_000
 };
 
-function authorization(credentials: Credentials): string {
-  return `Basic ${Buffer.from(`${credentials.accountId}:${credentials.licenseKey}`, "utf8").toString("base64")}`;
-}
-
-function statusMessage(status: number): string {
-  if (status === 401 || status === 403) return "MaxMind refused the account ID or license key. Check them on maxmind.com, under Manage license keys.";
-  if (status === 429) return "MaxMind's daily download limit for this account was reached. SRTL tries again tomorrow.";
-  if (status === 404) return "MaxMind has no GeoLite2 City download for this account.";
-  return `MaxMind answered HTTP ${status}.`;
-}
-
-// Error text is SRTL's own: nothing from the response, the request or its headers is ever repeated.
+// Error text is SRTL's own: nothing from the response is ever repeated.
 function failureMessage(error: unknown): string {
   if (error instanceof AppError) return error.message;
   const fileCode = (error as NodeJS.ErrnoException)?.code;
   if (fileCode === "EACCES" || fileCode === "EPERM" || fileCode === "EROFS") return "SRTL cannot write to the location database folder (SRTL_GEOIP_DIR). Make sure SRTL's user owns it.";
   if (fileCode === "ENOSPC") return "The location database folder (SRTL_GEOIP_DIR) is full.";
-  if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) return "MaxMind did not answer in time.";
+  if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) return "GitHub did not answer in time.";
   const code = (error as { cause?: { code?: unknown } })?.cause?.code;
-  return typeof code === "string" && /^[A-Z0-9_]{2,40}$/.test(code) ? `MaxMind could not be reached (${code}).` : "MaxMind could not be reached.";
+  return typeof code === "string" && /^[A-Z0-9_]{2,40}$/.test(code) ? `GitHub could not be reached (${code}).` : "GitHub could not be reached.";
 }
 
-async function request(credentials: Credentials, suffix: string, method: "GET" | "HEAD", timeoutMs: number): Promise<Response> {
-  const response = await maxmindTransport.fetch(`${downloadUrl}?suffix=${encodeURIComponent(suffix)}`, {
-    method,
-    headers: { authorization: authorization(credentials), "user-agent": "SRTL-Manager" },
+async function request(asset: string, timeoutMs: number): Promise<Response> {
+  const response = await geoDatabaseTransport.fetch(`${geoDatabaseReleaseUrl}/${asset}`, {
+    method: "GET",
+    headers: { "user-agent": "SRTL-Manager" },
     redirect: "follow",
     signal: AbortSignal.timeout(timeoutMs)
   });
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);
-    throw new AppError(statusMessage(response.status), 502);
+    if (response.status === 404) {
+      // A database or checksum file is briefly missing while the release replaces it.
+      throw new AppError(asset === geoDatabaseInfoAsset ? "SRTL's GitHub release has no GeoLite2 City database yet." : "The location database on GitHub is being replaced. SRTL tries again later.", 502);
+    }
+    throw new AppError(`GitHub answered HTTP ${response.status} for the location database.`, 502);
   }
   return response;
 }
 
-// "GeoLite2-City_20261128.tar.gz" from Content-Disposition, else the Last-Modified date.
-function remoteVersion(response: Response): string | null {
-  const disposition = response.headers.get("content-disposition") ?? "";
-  const named = /filename="?([A-Za-z0-9_.-]{1,100})"?/.exec(disposition)?.[1];
-  if (named) return named;
-  const modified = response.headers.get("last-modified");
-  return modified && modified.length <= 64 ? modified : null;
-}
-
-async function streamToFile(response: Response, file: string, maxBytes: number): Promise<string> {
-  if (!response.body) throw new AppError("MaxMind sent an empty download.", 502);
+async function readLimited(response: Response, maxBytes: number, file?: string): Promise<Buffer> {
+  if (!response.body) throw new AppError("GitHub sent an empty file for the location database.", 502);
   const declared = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) throw new AppError("MaxMind's download is far larger than a GeoLite2 City archive.", 502);
-  const hash = createHash("sha256");
-  const handle = await fsp.open(file, "wx", 0o600);
+  if (Number.isFinite(declared) && declared > maxBytes) throw new AppError("The location database on GitHub is far larger than expected.", 502);
+  const chunks: Buffer[] = [];
   let size = 0;
-  try {
-    for await (const chunk of Readable.fromWeb(response.body as import("node:stream/web").ReadableStream<Uint8Array>)) {
-      const bytes = chunk as Buffer;
-      size += bytes.length;
-      if (size > maxBytes) throw new AppError("MaxMind's download is far larger than a GeoLite2 City archive.", 502);
-      hash.update(bytes);
-      await handle.write(bytes);
-    }
-    await handle.sync();
-  } finally {
-    await handle.close();
+  for await (const chunk of Readable.fromWeb(response.body as import("node:stream/web").ReadableStream<Uint8Array>)) {
+    const bytes = chunk as Buffer;
+    size += bytes.length;
+    if (size > maxBytes) throw new AppError("The location database on GitHub is far larger than expected.", 502);
+    chunks.push(bytes);
   }
-  if (size === 0) throw new AppError("MaxMind sent an empty download.", 502);
-  return hash.digest("hex");
-}
-
-function tarString(field: Buffer): string {
-  const end = field.indexOf(0);
-  return field.subarray(0, end === -1 ? field.length : end).toString("utf8");
-}
-
-function tarHeaderValid(header: Buffer): boolean {
-  const stored = Number.parseInt(tarString(header.subarray(148, 156)).trim(), 8);
-  let sum = 0;
-  for (let index = 0; index < 512; index += 1) sum += index >= 148 && index < 156 ? 0x20 : header[index]!;
-  return stored === sum;
-}
-
-// Pulls GeoLite2-City.mmdb out of the downloaded .tar.gz without unpacking anything else.
-export async function extractDatabase(archive: string, target: string, maxBytes = maxDatabaseBytes): Promise<void> {
-  const input = fs.createReadStream(archive).pipe(createGunzip());
-  const handle = await fsp.open(target, "wx", 0o600);
-  let pending: Buffer = Buffer.alloc(0);
-  let skip = 0;
-  let write = 0;
-  let found = false;
-  let finished = false;
-  try {
-    for await (const chunk of input) {
-      pending = pending.length ? Buffer.concat([pending, chunk as Buffer]) : chunk as Buffer;
-      while (!finished) {
-        if (skip > 0) {
-          const take = Math.min(skip, pending.length);
-          if (take === 0) break;
-          const keep = Math.min(write, take);
-          if (keep > 0) await handle.write(pending.subarray(0, keep));
-          write -= keep;
-          skip -= take;
-          pending = pending.subarray(take);
-          continue;
-        }
-        if (pending.length < 512) break;
-        const header = pending.subarray(0, 512);
-        pending = pending.subarray(512);
-        if (header.every((byte) => byte === 0)) {
-          finished = true;
-          break;
-        }
-        if (!tarHeaderValid(header)) throw new AppError("MaxMind's archive is damaged.", 502);
-        const name = tarString(header.subarray(0, 100));
-        const prefix = tarString(header.subarray(345, 500));
-        const size = Number.parseInt(tarString(header.subarray(124, 136)).trim() || "0", 8);
-        if (!Number.isSafeInteger(size) || size < 0) throw new AppError("MaxMind's archive is damaged.", 502);
-        const type = header[156];
-        const wanted = !found && (type === 0x30 || type === 0) && path.posix.basename(prefix ? `${prefix}/${name}` : name) === geoDatabaseFileName;
-        if (wanted) {
-          if (size > maxBytes) throw new AppError("The database in MaxMind's archive is far larger than expected.", 502);
-          found = true;
-          write = size;
-        }
-        skip = size + ((512 - (size % 512)) % 512);
-      }
-      if (finished) break;
-    }
-    if (!found || write > 0) throw new AppError("MaxMind's archive has no complete GeoLite2-City.mmdb.", 502);
-    await handle.sync();
-  } finally {
-    await handle.close();
-    input.destroy();
-  }
+  if (size === 0) throw new AppError("GitHub sent an empty file for the location database.", 502);
+  const buffer = Buffer.concat(chunks, size);
+  if (file) await fsp.writeFile(file, buffer, { mode: 0o600, flag: "wx" });
+  return buffer;
 }
 
 export interface GeoDatabaseUpdaterOptions {
   db: Db;
-  // SRTL_GEOIP_DIR, by default `geoip` in the data directory.
+  // SRTL_GEOIP_DIR, by default `geoip` in the data directory: where updated copies are kept.
   directory: string;
+  // The copy that came with SRTL (`geolite2` next to the app in the image). It may not exist.
+  bundledDirectory: string;
   onChange: () => void;
   log: { info: (message: string) => void; warn: (message: string) => void };
+  // False while location lookups are turned off: nothing is downloaded on a schedule then.
+  enabled?: () => Promise<boolean>;
   timing?: Partial<GeoDatabaseTiming>;
+  now?: () => number;
 }
 
-// Owns the database file, its download schedule and the saved MaxMind account.
+// Owns the copy in memory, the updated copy on disk and the update schedule.
 export class GeoDatabaseUpdater {
   readonly database: GeoDatabase;
   readonly directory: string;
   private readonly timing: GeoDatabaseTiming;
-  private running: Promise<NowPlayingGeoDatabaseDownloadResult> | null = null;
+  private readonly now: () => number;
+  private running: Promise<NowPlayingGeoDatabaseCheckResult> | null = null;
   private firstTimer: NodeJS.Timeout | null = null;
   private tickTimer: NodeJS.Timeout | null = null;
   private stopped = false;
+  // The newest copy SRTL has, when it is past the age limit and therefore not used.
+  private expired: NowPlayingGeoDatabaseCopy | null = null;
 
   constructor(private readonly options: GeoDatabaseUpdaterOptions) {
     this.directory = options.directory;
-    this.database = new GeoDatabase(path.join(this.directory, geoDatabaseFileName));
+    this.now = options.now ?? Date.now;
+    this.database = new GeoDatabase(this.now);
     this.timing = { ...defaultGeoDatabaseTiming, ...options.timing };
   }
 
-  // The database is used only while a MaxMind account is saved; without one, Now Playing works as before.
+  // The database lookups use: null when there is none or it is too old.
+  active(): GeoDatabase | null {
+    return this.database.usable() ? this.database : null;
+  }
+
   async start(): Promise<void> {
-    try {
-      if (await loadStoredCredentials(this.options.db) && await this.database.load()) this.options.onChange();
-    } catch (error) {
-      this.options.log.warn(`The GeoLite2 City database in the data directory could not be read: ${failureMessage(error)} It is downloaded again.`);
-      this.database.unload();
-    }
+    await this.removeLegacy();
+    await this.selectCopy();
     if (this.stopped) return;
     this.firstTimer = setTimeout(() => void this.tick(), this.timing.firstTickMs);
     this.firstTimer.unref?.();
@@ -357,135 +319,167 @@ export class GeoDatabaseUpdater {
     this.firstTimer = this.tickTimer = null;
   }
 
-  async status(): Promise<NowPlayingGeoDatabaseStatus> {
-    const credentials = await loadStoredCredentials(this.options.db);
+  // The owner's MaxMind account from an earlier development build, and the plain database it downloaded.
+  private async removeLegacy(): Promise<void> {
+    try {
+      await this.options.db.delete(schema.appSettings).where(eq(schema.appSettings.key, legacyCredentialsSetting));
+      await fsp.rm(path.join(this.directory, legacyDatabaseFile), { force: true });
+    } catch (error) {
+      this.options.log.warn(`Could not remove the old MaxMind account settings: ${failureMessage(error)}`);
+    }
+  }
+
+  // Loads the newest copy that opens and is young enough: the bundled one or the updated one. An updated copy that
+  // is too old, or older than the bundled one, is deleted, so no superseded edition is kept.
+  async selectCopy(): Promise<void> {
+    const candidates: Array<{ source: GeoDatabaseSource; directory: string; info: GeoDatabaseCopyInfo }> = [];
+    for (const [source, directory] of [["updated", this.directory], ["bundled", this.options.bundledDirectory]] as const) {
+      const info = await readCopyInfo(directory);
+      if (info) candidates.push({ source, directory, info });
+    }
+    candidates.sort((left, right) => right.info.buildEpoch - left.info.buildEpoch || (left.source === "updated" ? -1 : 1));
+    const now = this.now();
+    this.expired = null;
+    let chosen = false;
+    for (const candidate of candidates) {
+      if (now - builtAt(candidate.info) > maxAgeMs) {
+        // Only the newest copy matters for the warning; an old one behind a usable copy is simply superseded.
+        if (!chosen) this.expired ??= { source: candidate.source, edition: candidate.info.date, builtAt: new Date(builtAt(candidate.info)).toISOString(), type: geoDatabaseEdition };
+        if (candidate.source === "updated") await this.deleteUpdatedCopy();
+        continue;
+      }
+      if (chosen) {
+        if (candidate.source === "updated") await this.deleteUpdatedCopy();
+        continue;
+      }
+      try {
+        const reader = await loadCopy(candidate.directory, candidate.info);
+        this.database.install(reader, candidate.source, candidate.info);
+        this.expired = null;
+        chosen = true;
+      } catch (error) {
+        this.options.log.warn(`The ${candidate.source} GeoLite2 City database could not be read: ${failureMessage(error)}`);
+        // A damaged download is fetched again at the next check.
+        if (candidate.source === "updated") await this.deleteUpdatedCopy();
+      }
+    }
+    if (!chosen) this.database.unload();
+    if (this.expired) this.warnExpired(this.expired);
+    this.options.onChange();
+  }
+
+  private warnExpired(copy: NowPlayingGeoDatabaseCopy): void {
+    this.options.log.warn(`The newest GeoLite2 City database (built ${copy.builtAt.slice(0, 10)}) is more than ${geoDatabaseMaxAgeDays} days old and is no longer used; locations come from plex.tv until SRTL downloads a newer one from GitHub.`);
+  }
+
+  private async deleteUpdatedCopy(): Promise<void> {
+    for (const file of [geoDatabaseAsset, geoDatabaseInfoAsset]) await fsp.rm(path.join(this.directory, file), { force: true }).catch(() => undefined);
+  }
+
+  // `finished` is for the result of a check, which is still counted as running while it reports.
+  async status(finished = false): Promise<NowPlayingGeoDatabaseStatus> {
     const stored = await this.loadStatus();
+    const now = this.now();
+    const current = this.database.current;
+    const expired = current && !this.database.usable(now) ? current : this.expired;
     return {
-      accountId: credentials?.accountId ?? null,
-      hasLicenseKey: Boolean(credentials?.licenseKey),
-      database: this.database.info(),
-      lastSuccessAt: stored.lastSuccessAt ?? null,
+      database: current && this.database.usable(now) ? current : null,
+      expired,
+      maxAgeDays: geoDatabaseMaxAgeDays,
       lastCheckedAt: stored.lastCheckedAt ?? null,
+      lastUpdatedAt: stored.lastUpdatedAt ?? null,
       lastAttemptAt: stored.lastAttemptAt ?? null,
       lastError: stored.lastError ?? null,
-      downloading: this.running !== null
+      checking: !finished && this.running !== null
     };
   }
 
-  async saveCredentials(input: NowPlayingGeoDatabaseCredentials): Promise<NowPlayingGeoDatabaseStatus> {
-    const parsed = geoDatabaseCredentialsSchema.parse(input);
-    const current = await loadStoredCredentials(this.options.db);
-    let licenseKey: string;
-    if (parsed.licenseKey) licenseKey = sealSecret(parsed.licenseKey, secretPurposes.maxmindLicenseKey);
-    else if (current && current.accountId === parsed.accountId) licenseKey = current.licenseKey;
-    else throw new AppError("Enter the license key for this account.", 400);
-    await setSetting(this.options.db, maxmindCredentialsSetting, { accountId: parsed.accountId, licenseKey });
-    // A changed account may see a different edition, and an earlier failure no longer applies.
-    await this.saveStatus({ ...await this.loadStatus(), lastError: null, lastAutoAttemptAt: null, remoteVersion: null });
-    if (!this.database.loaded) {
-      try {
-        if (await this.database.load()) this.options.onChange();
-      } catch {
-        this.database.unload();
-      }
-    }
-    void this.tick();
-    return this.status();
-  }
-
-  // Forgets the account and deletes the database: Now Playing goes back to plex.tv alone.
-  async removeCredentials(): Promise<NowPlayingGeoDatabaseStatus> {
-    await this.running?.catch(() => undefined);
-    await this.options.db.delete(schema.appSettings).where(eq(schema.appSettings.key, maxmindCredentialsSetting));
-    await this.options.db.delete(schema.appSettings).where(eq(schema.appSettings.key, geoDatabaseStatusSetting));
-    this.database.unload();
-    await fsp.rm(this.database.file, { force: true });
-    this.options.onChange();
-    return this.status();
-  }
-
-  // The Download now button. Joins a download that is already running.
-  async downloadNow(): Promise<NowPlayingGeoDatabaseDownloadResult> {
-    if (!await loadStoredCredentials(this.options.db)) throw new AppError("Save a MaxMind account ID and license key first.", 400);
+  // The Check now button. Joins a check that is already running.
+  async checkNow(): Promise<NowPlayingGeoDatabaseCheckResult> {
     return this.update(false);
   }
 
-  // Looks at the schedule: a missing database, or one not checked for a week, is fetched, at most once a day.
-  async tick(now = Date.now()): Promise<void> {
+  // Retires a copy that passed the age limit while running, then checks GitHub when a check is due: a week after
+  // the last one, or sooner when there is no usable copy or it is over a week old. Automatic checks are at least
+  // twelve hours apart, so an unreachable GitHub is not asked over and over.
+  async tick(now = this.now()): Promise<void> {
     if (this.stopped || this.running) return;
     try {
-      if (!await loadStoredCredentials(this.options.db)) return;
+      if (this.database.loaded && !this.database.usable(now)) {
+        const current = this.database.current!;
+        this.expired = current;
+        this.database.unload();
+        if (current.source === "updated") await this.deleteUpdatedCopy();
+        this.warnExpired(current);
+        this.options.onChange();
+      }
+      if (this.options.enabled && !await this.options.enabled()) return;
       const stored = await this.loadStatus();
       const lastAuto = Date.parse(stored.lastAutoAttemptAt ?? "");
       if (Number.isFinite(lastAuto) && now - lastAuto < this.timing.autoAttemptGapMs) return;
-      const lastChecked = Math.max(Date.parse(stored.lastCheckedAt ?? "") || 0, Date.parse(stored.lastSuccessAt ?? "") || 0);
-      if (this.database.loaded && now - lastChecked < this.timing.refreshMs) return;
+      const lastChecked = Date.parse(stored.lastCheckedAt ?? "") || 0;
+      const copyAge = this.database.loaded ? now - this.database.buildEpoch * 1000 : Infinity;
+      if (now - lastChecked < this.timing.refreshMs && copyAge < this.timing.refreshMs) return;
       await this.update(true, now);
     } catch (error) {
       this.options.log.warn(`GeoLite2 City update check failed: ${failureMessage(error)}`);
     }
   }
 
-  private update(automatic: boolean, now = Date.now()): Promise<NowPlayingGeoDatabaseDownloadResult> {
+  private update(automatic: boolean, now = this.now()): Promise<NowPlayingGeoDatabaseCheckResult> {
     if (!this.running) {
       this.running = this.run(automatic, now).finally(() => { this.running = null; });
     }
     return this.running;
   }
 
-  private async credentials(): Promise<Credentials> {
-    const stored = await loadStoredCredentials(this.options.db);
-    if (!stored) throw new AppError("Save a MaxMind account ID and license key first.", 400);
-    let licenseKey: string;
-    try {
-      licenseKey = openSecret(stored.licenseKey, secretPurposes.maxmindLicenseKey);
-    } catch {
-      throw new AppError("The saved MaxMind license key could not be decrypted. Enter it again.", 400);
-    }
-    return { accountId: stored.accountId, licenseKey };
-  }
-
-  private async run(automatic: boolean, now: number): Promise<NowPlayingGeoDatabaseDownloadResult> {
+  private async run(automatic: boolean, now: number): Promise<NowPlayingGeoDatabaseCheckResult> {
     const startedAt = new Date(now).toISOString();
     await this.saveStatus({ ...await this.loadStatus(), lastAttemptAt: startedAt, ...(automatic ? { lastAutoAttemptAt: startedAt } : {}) });
     const temporary: string[] = [];
     try {
-      const credentials = await this.credentials();
-      await fsp.mkdir(this.directory, { recursive: true, mode: 0o700 });
-      const head = await request(credentials, "tar.gz", "HEAD", this.timing.requestTimeoutMs);
-      const version = remoteVersion(head);
-      const stored = await this.loadStatus();
-      if (this.database.loaded && version && version === stored.remoteVersion) {
-        await this.saveStatus({ ...stored, lastCheckedAt: nowIso(), lastError: null });
-        return { result: "current", status: await this.status() };
+      const infoResponse = await request(geoDatabaseInfoAsset, this.timing.requestTimeoutMs);
+      const info = parseCopyInfo((await readLimited(infoResponse, 64 * 1024)).toString("utf8"));
+      if (!info) throw new AppError("The location database description on GitHub could not be read.", 502);
+      const haveEpoch = this.database.loaded ? this.database.buildEpoch : 0;
+      if (info.buildEpoch <= haveEpoch || this.now() - builtAt(info) > maxAgeMs) {
+        const stale = this.now() - builtAt(info) > maxAgeMs;
+        await this.saveStatus({
+          ...await this.loadStatus(),
+          lastCheckedAt: new Date(this.now()).toISOString(),
+          lastError: stale ? `The newest database on SRTL's GitHub release was built on ${new Date(builtAt(info)).toISOString().slice(0, 10)}, more than ${geoDatabaseMaxAgeDays} days ago, so SRTL does not use it.` : null
+        });
+        return { result: stale ? "failed" : "current", status: await this.status(true) };
       }
-      const checksumText = await (await request(credentials, "tar.gz.sha256", "GET", this.timing.requestTimeoutMs)).text();
-      const checksum = /^([0-9a-f]{64})\b/i.exec(checksumText.trim())?.[1]?.toLowerCase();
-      if (!checksum) throw new AppError("MaxMind's checksum file could not be read.", 502);
+      const checksumText = (await readLimited(await request(geoDatabaseChecksumAsset, this.timing.requestTimeoutMs), 4096)).toString("utf8");
+      const listed = /^([0-9a-f]{64})\b/i.exec(checksumText.trim())?.[1]?.toLowerCase();
+      if (!listed) throw new AppError("The location database checksum on GitHub could not be read.", 502);
+      // The release's files are replaced one after another; a disagreement usually means an upload is under way.
+      if (listed !== info.sha256) throw new AppError("The location database on GitHub is being replaced. SRTL tries again later.", 502);
+      await fsp.mkdir(this.directory, { recursive: true, mode: 0o700 });
       const suffix = `${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-      const archive = path.join(this.directory, `${geoDatabaseEdition}.tar.gz.${suffix}`);
-      const extracted = path.join(this.directory, `${geoDatabaseFileName}.${suffix}`);
-      temporary.push(archive, extracted);
-      const download = await request(credentials, "tar.gz", "GET", this.timing.downloadTimeoutMs);
-      const actual = await streamToFile(download, archive, maxArchiveBytes);
-      if (actual !== checksum) throw new AppError("The downloaded archive does not match MaxMind's checksum.", 502);
-      await extractDatabase(archive, extracted);
-      // The folder may be a small temporary file system: the archive goes before the new database is checked.
-      await fsp.rm(archive, { force: true });
-      const reader = openGeoDatabase(await fsp.readFile(extracted));
-      // rename() replaces the old file in one step, so a reader never sees half a database.
-      await fsp.rename(extracted, this.database.file);
-      this.database.install(reader);
+      const downloaded = path.join(this.directory, `${geoDatabaseAsset}.${suffix}`);
+      const infoTemp = path.join(this.directory, `${geoDatabaseInfoAsset}.${suffix}`);
+      temporary.push(downloaded, infoTemp);
+      const compressed = await readLimited(await request(geoDatabaseAsset, this.timing.downloadTimeoutMs), maxCompressedBytes, downloaded);
+      const reader = await unpackGeoDatabase(compressed, info);
+      await fsp.writeFile(infoTemp, `${JSON.stringify(info, null, 2)}\n`, { mode: 0o600 });
+      // rename() replaces each file in one step. The database goes first: a description that names a database
+      // which is not there yet fails its checksum, and the bundled copy is used instead.
+      await fsp.rename(downloaded, path.join(this.directory, geoDatabaseAsset));
+      await fsp.rename(infoTemp, path.join(this.directory, geoDatabaseInfoAsset));
+      this.database.install(reader, "updated", info);
+      this.expired = null;
       this.options.onChange();
-      const finishedAt = nowIso();
-      await this.saveStatus({ ...await this.loadStatus(), lastSuccessAt: finishedAt, lastCheckedAt: finishedAt, lastError: null, remoteVersion: version ?? remoteVersion(download) });
-      this.options.log.info(`Updated the GeoLite2 City database (built ${reader.metadata.buildEpoch.toISOString().slice(0, 10)}).`);
-      return { result: "updated", status: await this.status() };
+      const finishedAt = new Date(this.now()).toISOString();
+      await this.saveStatus({ ...await this.loadStatus(), lastUpdatedAt: finishedAt, lastCheckedAt: finishedAt, lastError: null });
+      this.options.log.info(`Updated the GeoLite2 City database to edition ${info.date}.`);
+      return { result: "updated", status: await this.status(true) };
     } catch (error) {
       const message = failureMessage(error);
       await this.saveStatus({ ...await this.loadStatus(), lastError: message });
-      this.options.log.warn(`GeoLite2 City download failed; the current database stays in use. ${message}`);
-      return { result: "failed", status: await this.status() };
+      this.options.log.warn(`GeoLite2 City update check failed; the current database stays in use. ${message}`);
+      return { result: "failed", status: await this.status(true) };
     } finally {
       for (const file of temporary) await fsp.rm(file, { force: true }).catch(() => undefined);
     }
