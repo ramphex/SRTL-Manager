@@ -4,6 +4,10 @@ All notable changes are documented here. The project follows Semantic Versioning
 
 ## [Unreleased]
 
+## [0.1.6-beta.5] - 2026-12-02
+
+Now Playing places clients by city far more accurately, using a GeoLite2 City database that comes with SRTL and updates itself weekly. No account or setup is needed. There is no database migration; Docker Compose installs should add the new `/geoip` mount.
+
 ### Added
 
 - **Client locations from a GeoLite2 City database that comes with SRTL.** Now Playing places public client addresses with MaxMind's free GeoLite2 City database instead of plex.tv, which often names a provider's data center instead of the client's city. There is nothing to set up and no MaxMind account to create: the image carries a compressed copy of the current edition, and SRTL looks for a newer one on its GitHub release `geolite2` once a week, checks it against the release's checksum, and keeps it in the new `/geoip` folder. Lookups stay on the SRTL server; plex.tv is asked only for addresses the database has no city for. As MaxMind's license asks, a copy built more than 35 days ago is never used, so an install that cannot reach GitHub falls back to plex.tv until SRTL is updated. The **GeoLite2 City database** panel at the bottom of Now Playing shows the edition in use, whether it was bundled or updated, the last check and any error, and **Check now** checks at once. This product includes GeoLite Data created by MaxMind, available from https://www.maxmind.com. See [Now Playing](docs/now-playing.md#geolite2-city-database).
