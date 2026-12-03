@@ -49,7 +49,7 @@ Owners and admins can stop a stream; moderators can only watch this page. The re
 
 ## Locations of client addresses
 
-When **Show the location of public client addresses** is on (the default, at the bottom of the page), SRTL looks up where each public client address is. Private, loopback, link-local, and CGNAT (100.64.0.0/10) addresses are never looked up anywhere. Each answer is cached in memory for a day (failures for ten minutes) and lookups never delay updates.
+When **Show where clients are** is on (the default, at the bottom of the page), SRTL looks up where each public client address is. Private, loopback, link-local, and CGNAT (100.64.0.0/10) addresses are never looked up anywhere. Each answer is cached in memory for a day (failures for ten minutes) and lookups never delay updates.
 
 Where the answer comes from:
 
@@ -66,16 +66,14 @@ SRTL ships MaxMind's free GeoLite2 City database, so there is nothing to sign up
 
 **Age limit.** MaxMind's GeoLite license asks that an edition stop being used within 30 days of a newer one. SRTL therefore never uses a copy built more than 35 days ago: when the newest copy it has passes that age, SRTL stops using it, deletes it if it was downloaded, logs a warning, and locations come from plex.tv until a newer edition arrives. An install that cannot reach github.com keeps using the bundled copy for at most 35 days after it was built, then falls back to plex.tv; updating SRTL brings a new bundled copy.
 
-Below the location switch, owners and admins see the **GeoLite2 City database** panel: the edition in use and whether it was bundled with SRTL or updated from GitHub, the last check and update, and the last error. **Check now** checks the release at once (at most six times an hour). When the newest copy is past the age limit, the panel says so.
-
 Updated copies are kept in `SRTL_GEOIP_DIR`:
 
-- **Docker Compose:** `/geoip` in the API container, the host folder `SRTL_GEOIP_HOST_PATH` (default `./geoip` next to `docker-compose.yml`). Create it before starting, owned by `SRTL_UID`, as for backups: `mkdir -p geoip && chown "$SRTL_UID:$SRTL_GID" geoip`. If Docker creates it, it belongs to root and the panel says SRTL cannot write to it. Without this mount, updates land in the container's temporary folder and are downloaded again after a restart.
+- **Docker Compose:** `/geoip` in the API container, the host folder `SRTL_GEOIP_HOST_PATH` (default `./geoip` next to `docker-compose.yml`). Create it before starting, owned by `SRTL_UID`, as for backups: `mkdir -p geoip && chown "$SRTL_UID:$SRTL_GID" geoip`. If Docker creates it, it belongs to root and SRTL cannot write to it. Without this mount, updates land in the container's temporary folder and are downloaded again after a restart.
 - **Outside Docker:** `geoip` in the data directory (`SRTL_DATA_DIR`) unless `SRTL_GEOIP_DIR` names another absolute path. A source checkout has no bundled copy, so it downloads the database from the release at its first check.
 
-When location lookups are turned off, SRTL checks for updates only when you select **Check now**.
+When location lookups are turned off, SRTL does not check for updates.
 
-This product includes GeoLite Data created by MaxMind, available from [maxmind.com](https://www.maxmind.com). The GeoLite data is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) and MaxMind's [GeoLite End User License Agreement](https://www.maxmind.com/en/geolite2/eula). The image keeps this notice next to the database, in `/app/geolite2/NOTICE`.
+This product includes GeoLite Data created by MaxMind, available from [maxmind.com](https://www.maxmind.com). The GeoLite data is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) and MaxMind's [GeoLite End User License Agreement](https://www.maxmind.com/en/geolite2/eula). SRTL shows this notice under **Settings > About**, and the image keeps it next to the database, in `/app/geolite2/NOTICE`.
 
 ## How updates arrive
 
