@@ -295,13 +295,12 @@ test("shows a moderator the viewer, with no address, location or Stop", async ({
   await expect(page.locator("body")).not.toContainText("192.168.1.40");
 });
 
-test("credits MaxMind in one line, with no database panel", async ({ page }) => {
+test("keeps the location setting to one line, with no database panel or credit", async ({ page }) => {
   await fixture(page);
   await openNowPlaying(page);
   const setting = page.locator(".np-setting");
-  await expect(setting).toContainText("Show where clients are. LAN addresses are never looked up.");
-  await expect(setting.getByRole("link", { name: "MaxMind" })).toHaveAttribute("href", "https://www.maxmind.com");
-  await expect(setting.getByRole("link", { name: "CC BY-SA 4.0" })).toBeVisible();
+  await expect(setting).toHaveText("Show where clients are. LAN addresses are never looked up.");
+  await expect(page.getByRole("link", { name: /maxmind/i })).toHaveCount(0);
   await expect(page.getByRole("region", { name: "GeoLite2 City database" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Check now" })).toHaveCount(0);
 });

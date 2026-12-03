@@ -132,6 +132,11 @@ test.describe("roles in the browser", () => {
     await expect(page.getByRole("link", { name: "User settings" }).first()).toBeVisible();
     moderatorCookies = await page.context().cookies();
 
+    // The About page, with the GeoLite2 credit, is open to every signed-in account.
+    await page.goto(`${baseUrl}/settings/about`);
+    await expect(page.getByRole("heading", { name: "About SRTL Manager" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "maxmind.com" })).toHaveAttribute("href", "https://www.maxmind.com");
+
     await page.goto(`${baseUrl}/library`);
     await expect(page.getByRole("button", { name: "Symlinks" }).first()).toBeVisible();
     await expect(page.getByRole("button", { name: /orphans/i })).toHaveCount(0);

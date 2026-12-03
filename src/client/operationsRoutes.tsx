@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { AboutSettingsPanel } from "./aboutSettings";
 import { getRouteApi } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, ArrowUp, CheckCircle2, FileText, FolderCog, ListChecks, Plus, Search, ServerCog, Settings, Trash2, TriangleAlert, UserCog, X } from "lucide-react";
@@ -510,8 +511,8 @@ function AllowedSettingsPage({ activeView }: { activeView: SettingsView }) {
           ? "Scheduled database backups, checked after every run."
         : activeView === "media-servers"
           ? "Plex, Jellyfin, and Dupelix connections shared by watch sync, Now Playing, and other features."
-          : activeView === "integrations" ? "External connections and synchronization." : activeView === "accounts" ? "Who can help run this instance, and what they can do." : "Manage display preferences, account access, and signed-in sessions.";
-  const activeTitle = activeView === "library" ? "Library" : activeView === "accounts" ? "Accounts" : activeView === "advanced" ? "Advanced" : activeView === "backups" ? "Backups" : activeView === "media-servers" ? "Media servers" : activeView === "integrations" ? "Integrations" : "User settings";
+          : activeView === "integrations" ? "External connections and synchronization." : activeView === "accounts" ? "Who can help run this instance, and what they can do." : activeView === "about" ? "License and credits." : "Manage display preferences, account access, and signed-in sessions.";
+  const activeTitle = activeView === "library" ? "Library" : activeView === "accounts" ? "Accounts" : activeView === "advanced" ? "Advanced" : activeView === "backups" ? "Backups" : activeView === "media-servers" ? "Media servers" : activeView === "integrations" ? "Integrations" : activeView === "about" ? "About" : "User settings";
   return (
     <Page title={`Settings > ${activeTitle}`} subtitle={subtitle}>
       {activeView === "library" ? (
@@ -546,6 +547,7 @@ function AllowedSettingsPage({ activeView }: { activeView: SettingsView }) {
       {activeView === "integrations" ? <IntegrationSettings /> : null}
       {activeView === "accounts" ? <AccountSettingsPanel /> : null}
       {activeView === "user" ? <UserSettingsPanel /> : null}
+      {activeView === "about" ? <AboutSettingsPanel /> : null}
     </Page>
   );
 }

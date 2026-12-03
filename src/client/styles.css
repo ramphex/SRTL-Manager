@@ -8475,7 +8475,9 @@ button.danger-button:hover:not(:disabled) {
 .np-setting { align-items: start; color: var(--muted); display: flex; flex-wrap: wrap; font-size: 12px; gap: 8px; }
 .np-setting input { margin-top: 1px; }
 .np-setting span { flex: 1 1 260px; }
-.np-setting .np-credit { opacity: 0.75; white-space: nowrap; }
+.about-settings { color: var(--muted); display: grid; font-size: 13px; gap: 8px; }
+.about-settings h3 { color: var(--text); font-size: 13px; margin: 8px 0 0; }
+.about-settings p { margin: 0; max-width: 72ch; }
 .np-stop-message { display: grid; gap: 6px; font-size: 13px; }
 .np-stop-message textarea { font: inherit; min-height: 72px; resize: vertical; width: 100%; box-sizing: border-box; }
 .np-stop-done { color: var(--good); }

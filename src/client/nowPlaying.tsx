@@ -400,7 +400,7 @@ function GeoSetting() {
   return (
     <label className="np-setting">
       <input type="checkbox" checked={settings.data?.geoLookup ?? true} disabled={!settings.data || update.isPending} onChange={(event) => update.mutate({ geoLookup: event.target.checked })} />
-      <span>Show where clients are. LAN addresses are never looked up. <span className="np-credit">Location data: GeoLite2 by <a href="https://www.maxmind.com" target="_blank" rel="noreferrer">MaxMind</a>, <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noreferrer">CC BY-SA 4.0</a>.</span></span>
+      <span>Show where clients are. LAN addresses are never looked up.</span>
       {update.error ? <span className="action-error">{update.error instanceof Error ? update.error.message : "Could not save."}</span> : null}
     </label>
   );

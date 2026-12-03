@@ -299,6 +299,8 @@ function RootLayout() {
                     ? "Accounts"
                   : pathname === "/settings/user"
                     ? "User settings"
+                  : pathname === "/settings/about"
+                    ? "About"
                     : "Library settings";
 
   const nav = [
@@ -1683,6 +1685,7 @@ const settingsMediaServersRoute = createRoute({ getParentRoute: () => rootRoute,
 const settingsIntegrationsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/integrations", component: () => <SettingsPage activeView="integrations" /> });
 const settingsAccountsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/accounts", component: () => <SettingsPage activeView="accounts" /> });
 const settingsUserRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/user", component: () => <SettingsPage activeView="user" /> });
+const settingsAboutRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/about", component: () => <SettingsPage activeView="about" /> });
 const logsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/logs", validateSearch: parseLogsRouteSearch, component: LogsPage });
 // Signed-in browsers have no setup to do, including the one that just finished it here.
 const setupRoute = createRoute({
@@ -1706,6 +1709,7 @@ const routeTree = rootRoute.addChildren([
   settingsBackupsRoute,
   settingsAccountsRoute,
   settingsUserRoute,
+  settingsAboutRoute,
   logsRoute,
   setupRoute
 ]);
