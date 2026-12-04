@@ -848,7 +848,7 @@ export function parseDupelixSession(raw: unknown, now: Date = new Date()): Parse
         device: text(session.deviceName),
         platform: text(session.platform) ?? text(client?.platform),
         product: text(client?.product) ?? text(client?.appName) ?? text(session.clientName) ?? text(session.appName),
-        version: text(client?.version) ?? text(client?.appVersion) ?? text(session.clientVersion) ?? text(session.appVersion)
+        version: dupelixClientVersion(client, session)
       },
       state,
       positionMs,
@@ -866,6 +866,13 @@ export function parseDupelixSession(raw: unknown, now: Date = new Date()): Parse
       network: { location, ip, relayed: bool(session.relayed) === true, secure: bool(network?.secure) ?? bool(session.secure), geo: null }
     }
   };
+}
+
+// Dupelix sends the plain version and, from newer apps, the app's own build number (1-99).
+function dupelixClientVersion(client: Json | null, session: Json): string | null {
+  const version = text(client?.version) ?? text(client?.appVersion) ?? text(session.clientVersion) ?? text(session.appVersion);
+  const build = num(client?.build);
+  return version && build !== null && Number.isInteger(build) && build >= 1 && build <= 99 ? `${version} b${build}` : version;
 }
 
 // Shared with the browser, which sums only the servers a person has chosen to show.

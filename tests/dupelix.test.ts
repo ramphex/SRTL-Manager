@@ -125,6 +125,13 @@ describe("Dupelix session mapping", () => {
     // A track decision of "none" means no such track; unknown decisions and tone mapping read as empty.
     expect(parseDupelixSession(dupelixSession({ route: "transcode", subtitle: { decision: "none", codec: null, language: null } }), now)!.stream.subtitle).toBeNull();
     expect(parseDupelixSession(dupelixSession({ route: "transcode", encoder: "libx264", video: { decision: "future" }, transcoder: { toneMapping: "future" } }), now)!.stream).toMatchObject({ videoDecision: "transcode", transcode: { reasons: ["This device plays the file as it is."] } });
+    // The app's build follows the plain version; an out-of-range or missing build is left off.
+    expect(parseDupelixSession(dupelixSession({ client: { product: "Dupelix for Fire TV", version: "0.1.0", build: 6 } }), now)!.stream.player.version).toBe("0.1.0 b6");
+    expect(parseDupelixSession(dupelixSession({ client: { version: "0.1.0 Dev", build: 2 } }), now)!.stream.player.version).toBe("0.1.0 Dev b2");
+    expect(parseDupelixSession(dupelixSession({ client: { version: "0.1.0", build: 0 } }), now)!.stream.player.version).toBe("0.1.0");
+    expect(parseDupelixSession(dupelixSession({ client: { version: "0.1.0", build: 100 } }), now)!.stream.player.version).toBe("0.1.0");
+    expect(parseDupelixSession(dupelixSession({ client: { version: "0.1.0" } }), now)!.stream.player.version).toBe("0.1.0");
+    expect(parseDupelixSession(dupelixSession({ client: { build: 4 } }), now)!.stream.player.version).toBeNull();
     // The same account signed in and watching shows no second name.
     expect(parseDupelixSession(dupelixSession(), now)!.stream.user).toEqual({ id: dupelixIds.account, name: "Alex" });
     expect(parseDupelixSession(dupelixSession({ network: { local: true } }), now)!.stream.network.location).toBe("lan");
