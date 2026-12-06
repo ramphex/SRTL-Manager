@@ -4,6 +4,10 @@ All notable changes are documented here. The project follows Semantic Versioning
 
 ## [Unreleased]
 
+### Changed
+
+- **Staying signed in.** A browser is now signed out after 7 days without activity instead of 12 hours, and 30 days after sign-in instead of 14. Installs that set `SRTL_SESSION_IDLE_HOURS` or `SRTL_SESSION_MAX_AGE_DAYS` keep their own values.
+
 ## [0.1.6-beta.5] - 2026-12-02
 
 Now Playing places clients by city far more accurately, using a GeoLite2 City database that comes with SRTL and updates itself weekly. No account or setup is needed. There is no database migration; Docker Compose installs should add the new `/geoip` mount.

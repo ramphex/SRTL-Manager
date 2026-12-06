@@ -342,14 +342,14 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     sessionCookieSecure,
     sessionIdleTimeoutHours: boundedIntegerSetting(
       overrides.sessionIdleTimeoutHours ?? process.env.SRTL_SESSION_IDLE_HOURS ?? envFile.SRTL_SESSION_IDLE_HOURS,
-      12,
+      7 * 24,
       "SRTL_SESSION_IDLE_HOURS",
       1,
       24 * 30
     ),
     sessionMaxAgeDays: boundedIntegerSetting(
       overrides.sessionMaxAgeDays ?? process.env.SRTL_SESSION_MAX_AGE_DAYS ?? envFile.SRTL_SESSION_MAX_AGE_DAYS,
-      14,
+      30,
       "SRTL_SESSION_MAX_AGE_DAYS",
       1,
       365

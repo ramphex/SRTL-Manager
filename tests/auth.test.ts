@@ -710,7 +710,7 @@ describe("authentication and sessions", () => {
       const list = await app.app.inject({ method: "GET", url: "/api/auth/sessions", headers: { cookie: current } });
       expect(list.statusCode).toBe(200);
       const body = list.json() as { sessions: Array<{ id: number; current: boolean; ip: string | null; device: string; lastSeenAt: string | null; expiresAt: string }>; idleTimeoutHours: number; maxAgeDays: number };
-      expect(body).toMatchObject({ idleTimeoutHours: 12, maxAgeDays: 14 });
+      expect(body).toMatchObject({ idleTimeoutHours: 168, maxAgeDays: 30 });
       expect(body.sessions).toHaveLength(3);
       expect(body.sessions.filter((session) => session.current)).toHaveLength(1);
       const laptopSession = body.sessions.find((session) => session.ip === "192.168.1.50");

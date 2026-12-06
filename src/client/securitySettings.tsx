@@ -68,7 +68,7 @@ export function SessionsPanel() {
         <p className="section-settings-help">
           Browsers signed in to this account.
           {typeof sessions.data?.idleTimeoutHours === "number" && typeof sessions.data.maxAgeDays === "number"
-            ? ` A session ends after ${plural(sessions.data.idleTimeoutHours, "hour")} without activity and ${plural(sessions.data.maxAgeDays, "day")} after sign-in.`
+            ? ` A session ends after ${sessions.data.idleTimeoutHours % 24 === 0 ? plural(sessions.data.idleTimeoutHours / 24, "day") : plural(sessions.data.idleTimeoutHours, "hour")} without activity and ${plural(sessions.data.maxAgeDays, "day")} after sign-in.`
             : null}{" "}
           Changing the password signs out every session.
         </p>

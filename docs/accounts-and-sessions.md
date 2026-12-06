@@ -90,7 +90,7 @@ The owner cannot be disabled, deleted or demoted any other way. The database enf
 
 Each browser you sign in with has its own session.
 
-- A session ends after 12 hours without activity (`SRTL_SESSION_IDLE_HOURS`) and 14 days after sign-in however active it is (`SRTL_SESSION_MAX_AGE_DAYS`).
+- A session ends after 7 days without activity (`SRTL_SESSION_IDLE_HOURS`, default 168 hours) and 30 days after sign-in however active it is (`SRTL_SESSION_MAX_AGE_DAYS`).
 - **Settings > User settings > Sessions** lists every session with its device, address, sign-in time, last activity, and when it ends. **Sign out** ends one session; **Sign out all other sessions** ends every session except the one you are using.
 - Changing the password signs out every session and signs this browser in again. Changing the username starts a new session for this browser.
 - Disabling or deleting an account, or resetting its password, ends all of that person's sessions immediately.

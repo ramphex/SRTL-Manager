@@ -258,7 +258,7 @@ describe("config", () => {
   it("loads session lifetimes and an optional fixed setup token", async () => {
     await fs.writeFile(path.join(tmpDir, ".env"), "SRTL_DATABASE_URL=postgres://test:test@db:5432/test\n");
     const defaults = loadConfig({ rootDir: tmpDir });
-    expect(defaults).toMatchObject({ sessionIdleTimeoutHours: 12, sessionMaxAgeDays: 14, setupToken: null });
+    expect(defaults).toMatchObject({ sessionIdleTimeoutHours: 168, sessionMaxAgeDays: 30, setupToken: null });
 
     await fs.writeFile(
       path.join(tmpDir, ".env"),
