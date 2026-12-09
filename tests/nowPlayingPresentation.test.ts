@@ -58,6 +58,13 @@ describe("Now Playing presentation", () => {
     expect(playerLabels({ name: "Chrome", device: "Chrome", platform: "chrome", product: "Plex Web", version: null })).toEqual({ short: "Plex Web · Chrome", full: "Plex Web · Chrome" });
     expect(playerLabels({ name: null, device: "Roku Ultra", platform: "Roku", product: "Plex for Roku", version: null })).toEqual({ short: "Plex for Roku · Roku Ultra", full: "Plex for Roku · Roku Ultra · Roku" });
     expect(playerLabels({ name: null, device: null, platform: null, product: null, version: "1" })).toBeNull();
+    // A name that only repeats the app, or the system the app is named for, is left off the card but kept in the hover.
+    expect(playerLabels({ name: "Apple TV", device: "AppleTV14,1", platform: "tvOS", product: "Plex for Apple TV", version: null })).toEqual({ short: "Plex for Apple TV · AppleTV14,1", full: "Plex for Apple TV · Apple TV · AppleTV14,1 · tvOS" });
+    expect(playerLabels({ name: "Apple TV", device: null, platform: "tvOS", product: "Plex for Apple TV", version: null })).toEqual({ short: "Plex for Apple TV", full: "Plex for Apple TV · Apple TV · tvOS" });
+    expect(playerLabels({ name: null, device: null, platform: "ios", product: "Dupelix for iPhone", version: "0.1.0" })).toEqual({ short: "Dupelix for iPhone", full: "Dupelix for iPhone · ios" });
+    expect(playerLabels({ name: "Living room", device: "Apple TV", platform: "tvOS", product: "Plex for Apple TV", version: null })).toEqual({ short: "Plex for Apple TV · Living room", full: "Plex for Apple TV · Living room · Apple TV · tvOS" });
+    expect(playerLabels({ name: "Pixel 9", device: null, platform: "Android", product: "Plex for Android", version: null })).toEqual({ short: "Plex for Android · Pixel 9", full: "Plex for Android · Pixel 9 · Android" });
+    expect(playerLabels({ name: "ios", device: null, platform: null, product: null, version: null })).toEqual({ short: "ios", full: "ios" });
   });
 
   it("orders the pills and shows a count only when it is not 0", () => {

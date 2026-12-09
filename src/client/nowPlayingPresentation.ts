@@ -180,7 +180,35 @@ export function streamTitle(stream: Pick<NowPlayingStream, "mediaType" | "title"
   return { primary: stream.title, secondary: stream.year ? String(stream.year) : null };
 }
 
-// The card shows the app and the player's name; the hover adds the device and platform when they say something new.
+// The device names an app's own name implies, so "Plex for Apple TV · Apple TV" or "Dupelix for iPhone · ios" reads as just the app.
+const platformNames: Record<string, string[]> = {
+  ios: ["iphone", "ipad", "ios"],
+  ipados: ["ipad"],
+  tvos: ["appletv", "tvos"],
+  macos: ["mac"],
+  osx: ["mac"],
+  android: ["android"],
+  androidtv: ["androidtv"],
+  fireos: ["firetv", "fire"],
+  windows: ["windows"],
+  linux: ["linux"],
+  roku: ["roku"],
+  webos: ["lg", "webos"],
+  tizen: ["samsung", "tizen"]
+};
+
+function squash(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function repeatsApp(part: string, app: string): boolean {
+  const name = squash(part);
+  const appName = squash(app);
+  return name.length > 0 && (appName.includes(name) || (platformNames[name] ?? []).some((alias) => appName.includes(alias)));
+}
+
+// The card shows the app and the player's name, leaving the name off when it only repeats the app;
+// the hover adds the device and platform when they say something new.
 export function playerLabels(player: NowPlayingStream["player"]): { short: string; full: string } | null {
   const parts: string[] = [];
   for (const part of [player.product, player.name, player.device, player.platform]) {
@@ -188,7 +216,9 @@ export function playerLabels(player: NowPlayingStream["player"]): { short: strin
     if (text && !parts.some((seen) => seen.toLowerCase() === text.toLowerCase())) parts.push(text);
   }
   if (!parts.length) return null;
-  return { short: parts.slice(0, 2).join(" · "), full: parts.join(" · ") };
+  const [first, ...rest] = parts;
+  const shown = player.product?.trim() ? [first, ...rest.filter((part) => !repeatsApp(part, first))] : parts;
+  return { short: shown.slice(0, 2).join(" · "), full: parts.join(" · ") };
 }
 
 type PillTone = "total" | "hw" | "cpu" | "unknown" | "stream" | "play" | "paused" | "bandwidth";
