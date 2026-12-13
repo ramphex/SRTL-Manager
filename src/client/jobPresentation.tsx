@@ -11,7 +11,7 @@ import { auditOptionsFromJob, copyOptionsFromJob, scanOptionsFromJob } from "./j
 import { jobEventCountLabel } from "./jobEvents";
 import { groupAdjacentJobs } from "./jobGrouping";
 import { normalizeRecentJobsCompletedWindowMinutes, recentJobsCompletedWindowOptions } from "./recentJobs";
-import { jobPageSize, maxJobSearchLength } from "../shared/jobLabels";
+import { maxJobSearchLength, recentJobsFetchSize, recentJobsRowsPerStep } from "../shared/jobLabels";
 import { roughDuration } from "../shared/auditEstimate";
 import { type AuditEstimate, type AuditMode, type AuditResultRecord, type AuditRunRecord, type CopyConflictPreview, type CopyFailureItem, type CopyRetryPlan, type CopyRetryStarted, type JobEventRecord, type JobPage, type JobRecord, type JobSelectionSummary, type CopyLocalConflictStrategy, type MediaLinkRow, type OrphanPurgeItem, type OrphanPurgeItemOutcome, type TimeFormatPreference } from "../shared/types";
 import { JobStatusTerminateAction, LogChipList, Panel, ScanProgressPanel, StatusPill, TerminateJobDialog } from "./App";
@@ -2411,17 +2411,24 @@ export function JobsTable({
     setSearchInput("");
     setSearch("");
   };
+  // Rows, not jobs: a folded run of repeats counts once, so Show more always adds rows you can see.
+  // A search keeps its own count, so closing it goes back to the list as it was left.
+  const [recentRowLimit, setRecentRowLimit] = useState(recentJobsRowsPerStep);
+  const [searchRowLimit, setSearchRowLimit] = useState(recentJobsRowsPerStep);
+  useEffect(() => setSearchRowLimit(recentJobsRowsPerStep), [search]);
+  const rowLimit = search ? searchRowLimit : recentRowLimit;
+  const setRowLimit = search ? setSearchRowLimit : setRecentRowLimit;
   // Each refetch reloads every page shown, so new jobs and status changes reach the whole folded list.
   const jobPages = useInfiniteQuery({
     queryKey: ["jobs", "recent-page", search ? null : completedWindowMinutes, search],
     queryFn: ({ pageParam }) =>
-      api.jobPage({ offset: pageParam, limit: jobPageSize, search: search || undefined, completedWithinMinutes: search ? undefined : completedWindowMinutes }),
+      api.jobPage({ offset: pageParam, limit: recentJobsFetchSize, search: search || undefined, completedWithinMinutes: search ? undefined : completedWindowMinutes }),
     initialPageParam: 0,
     getNextPageParam: (lastPage) => (lastPage?.hasMore ? lastPage.nextOffset : undefined),
     placeholderData: keepPreviousData,
     refetchInterval: 3000
   });
-  // Coming back to the Dashboard starts folded again, at the newest ten. A refetch still running would put the
+  // Coming back to the page starts folded again, at the first rows. A refetch still running would put the
   // other pages back when it lands, so it is cancelled first; the cancel restores the data at once, so the fold
   // is in place before the list can mount again.
   useEffect(
@@ -2443,7 +2450,18 @@ export function JobsTable({
       return true;
     });
   }, [jobPages.data]);
-  const jobEntries = useMemo(() => groupAdjacentJobs(visibleJobs), [visibleJobs]);
+  const allJobEntries = useMemo(() => groupAdjacentJobs(visibleJobs), [visibleJobs]);
+  const jobEntries = useMemo(() => allJobEntries.slice(0, rowLimit), [allJobEntries, rowLimit]);
+  // Loads further pages until there are enough rows to show; a long folded run can fill several pages.
+  // The page count is a dependency too: a fetch can start and finish between two renders.
+  const { hasNextPage, isFetching, isError, isFetchingNextPage, fetchNextPage } = jobPages;
+  const loadedPages = jobPages.data?.pages.length ?? 0;
+  const needsMoreRows = allJobEntries.length <= rowLimit && hasNextPage;
+  useEffect(() => {
+    if (needsMoreRows && loadedPages > 0 && !isFetching && !isError) void fetchNextPage();
+  }, [needsMoreRows, loadedPages, isFetching, isError, fetchNextPage]);
+  const canShowMore = allJobEntries.length > rowLimit || hasNextPage;
+  const loadingMore = needsMoreRows && isFetchingNextPage;
   const selectedJobLinkIds = useMemo(() => selectedLinkIdsFromJobs(visibleJobs), [visibleJobs]);
   const selectedJobLinkRows = useQuery({
     queryKey: ["media-links-by-ids", selectedJobLinkIds],
@@ -2646,10 +2664,10 @@ export function JobsTable({
           </tbody>
         </table>
       ) : null}
-      {jobPages.hasNextPage && visibleJobs.length > 0 ? (
+      {canShowMore && visibleJobs.length > 0 ? (
         <div className="recent-jobs-more">
-          <button className="secondary" type="button" disabled={jobPages.isFetchingNextPage} onClick={() => void jobPages.fetchNextPage()}>
-            {jobPages.isFetchingNextPage ? "Loading..." : "Show more"}
+          <button className="secondary" type="button" disabled={loadingMore} onClick={() => setRowLimit((current) => current + recentJobsRowsPerStep)}>
+            {loadingMore ? "Loading..." : "Show more"}
           </button>
         </div>
       ) : null}

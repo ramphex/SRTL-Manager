@@ -10,8 +10,8 @@ function job(id: number): JobRecord {
   return { id, type, status: "completed", createdAt: at, startedAt: at, finishedAt: at, options: {}, progress: {} };
 }
 
-// 25 jobs, newest first; every fifth one is an audit.
-const jobs = Array.from({ length: 25 }, (_, index) => job(25 - index));
+// 60 jobs, newest first; every fifth one is an audit.
+const jobs = Array.from({ length: 60 }, (_, index) => job(60 - index));
 
 async function mockApi(page: Page) {
   const pageRequests: URLSearchParams[] = [];
@@ -47,23 +47,23 @@ async function mockApi(page: Page) {
   return pageRequests;
 }
 
-test("the library overview shows ten jobs, loads ten more per Show more, and searches on the server", async ({ page }) => {
+test("the library overview shows 25 jobs, loads 25 more per Show more, and searches on the server", async ({ page }) => {
   const pageRequests = await mockApi(page);
   await page.goto(`${baseUrl}/library`);
   const table = page.getByRole("table", { name: "Recent jobs" });
-  await expect(table.locator("tbody tr")).toHaveCount(10);
+  await expect(table.locator("tbody tr")).toHaveCount(25);
   const showMore = page.getByRole("button", { name: "Show more" });
   await showMore.click();
-  await expect(table.locator("tbody tr")).toHaveCount(20);
+  await expect(table.locator("tbody tr")).toHaveCount(50);
   await showMore.click();
-  await expect(table.locator("tbody tr")).toHaveCount(25);
+  await expect(table.locator("tbody tr")).toHaveCount(60);
   await expect(showMore).toHaveCount(0);
 
   await page.getByRole("button", { name: "Search jobs" }).click();
   const search = page.getByRole("searchbox", { name: "Search jobs" });
   await expect(search).toBeFocused();
   await search.pressSequentially("audit", { delay: 30 });
-  await expect(table.locator("tbody tr")).toHaveCount(5);
+  await expect(table.locator("tbody tr")).toHaveCount(12);
   expect(pageRequests.filter((params) => params.get("q")).map((params) => params.get("q"))).toEqual(["audit"]);
 
   await search.fill("nothing-like-this");
@@ -72,12 +72,12 @@ test("the library overview shows ten jobs, loads ten more per Show more, and sea
   // Closing the search goes back to the list as it was left.
   await search.press("Escape");
   await expect(search).toHaveCount(0);
-  await expect(table.locator("tbody tr")).toHaveCount(25);
+  await expect(table.locator("tbody tr")).toHaveCount(60);
 
   // Leaving the Library overview and coming back starts folded again.
   await page.getByRole("link", { name: "Logs", exact: true }).click();
   // Wait for the Logs page itself: until its code loads, the Library is only hidden, not closed.
   await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
   await page.getByRole("link", { name: "Library", exact: true }).click();
-  await expect(table.locator("tbody tr")).toHaveCount(10);
+  await expect(table.locator("tbody tr")).toHaveCount(25);
 });
