@@ -204,7 +204,8 @@ const approvedTable: Array<{ row: string; allowed: readonly AccountRole[]; reque
       ["POST", "/api/stacks/example/restart", { password: "wrong" }],
       ["PUT", "/api/stacks/boot", { password: "wrong", autostart: true }],
       ["GET", "/api/stacks/list"],
-      ["PUT", "/api/stacks/list", { password: "wrong", revision: "0000000000000001", stacks: [] }]
+      ["PUT", "/api/stacks/list", { password: "wrong", revision: "0000000000000001", stacks: [] }],
+      ["POST", "/api/stacks/helper-update", { password: "wrong" }]
     ]
   },
   {

@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, Boxes, CheckCircle2, CircleAlert, LoaderCircle, Plus, RotateCcw, Trash2, TriangleAlert, X } from "lucide-react";
-import { stackListLimits, stackNamePattern, type StackCandidate, type StackDefinition, type StackDefinitionInput, type StackHelperCompatibility, type StackList, type StackListSettings } from "../shared/stacks";
+import { ArrowDown, ArrowUp, ArrowUpCircle, Boxes, CheckCircle2, CircleAlert, LoaderCircle, Plus, RotateCcw, Trash2, TriangleAlert, X } from "lucide-react";
+import { stackListLimits, stackNamePattern, type StackCandidate, type StackDefinition, type StackDefinitionInput, type StackHelperCompatibility, type StackHelperUpdateResult, type StackList, type StackListSettings } from "../shared/stacks";
 import { api, request } from "./api";
 import { Panel } from "./App";
 import { useModalLifecycle } from "./appShared";
@@ -11,18 +11,99 @@ const stackListKey = ["stack-list"] as const;
 
 type Draft = StackDefinition & { key: string };
 
-/** The helper is older than this SRTL needs: its version and the one line that updates it. */
+/** The helper is older than this SRTL needs: its version, the Update button when it can update itself, and the command. */
 export function HelperUpdateNotice({ helper }: { helper: StackHelperCompatibility }) {
+  const queryClient = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const [updatedTo, setUpdatedTo] = useState<string | null>(null);
   return (
-    <div className="stack-helper-update" role="status">
-      <p className="verification-disabled-warning backup-alert">
-        <CircleAlert size={15} aria-hidden="true" />
-        <span>The stack helper needs updating: version {helper.version} is installed, {helper.requiredVersion} or newer is needed.</span>
-      </p>
-      <div className="stack-helper-command">
-        <code aria-label="Update command">{helper.updateCommand}</code>
-        <CopyButton text={helper.updateCommand} label="Copy command" />
+    <>
+      <div className="stack-helper-update" role="status">
+        <p className="verification-disabled-warning backup-alert">
+          <CircleAlert size={15} aria-hidden="true" />
+          <span>
+            {updatedTo
+              ? `The stack helper was updated to ${updatedTo} and is restarting.`
+              : `The stack helper needs updating: version ${helper.version} is installed, ${helper.requiredVersion} or newer is needed.`}
+          </span>
+        </p>
+        {updatedTo ? null : (
+          <div className="stack-helper-command">
+            {helper.canUpdate ? (
+              <button type="button" onClick={() => setOpen(true)}>
+                <ArrowUpCircle size={16} />Update helper
+              </button>
+            ) : null}
+            <code aria-label="Update command">{helper.updateCommand}</code>
+            <CopyButton text={helper.updateCommand} label="Copy command" />
+          </div>
+        )}
       </div>
+      <HelperUpdateDialog
+        open={open}
+        onClose={() => setOpen(false)}
+        onUpdated={(result) => {
+          setOpen(false);
+          setUpdatedTo(result.to);
+          // The helper restarts through systemd a moment after it answers.
+          window.setTimeout(() => {
+            void queryClient.invalidateQueries({ queryKey: ["stacks"] });
+            void queryClient.invalidateQueries({ queryKey: stackListKey });
+          }, 4_000);
+        }}
+      />
+    </>
+  );
+}
+
+function HelperUpdateDialog({ open, onClose, onUpdated }: { open: boolean; onClose: () => void; onUpdated: (result: StackHelperUpdateResult) => void }) {
+  const [password, setPassword] = useState("");
+  const update = useMutation({
+    mutationFn: () => request<{ result: StackHelperUpdateResult }>("/api/stacks/helper-update", { method: "POST", body: JSON.stringify({ password }) }),
+    onSuccess: (body) => {
+      setPassword("");
+      onUpdated(body.result);
+    }
+  });
+  const close = () => {
+    if (update.isPending) return;
+    setPassword("");
+    update.reset();
+    onClose();
+  };
+  const dialogRef = useModalLifecycle(open, close);
+  if (!open) return null;
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && close()}>
+      <section ref={dialogRef} className="audit-dialog terminate-dialog stack-dialog" role="dialog" aria-modal="true" aria-labelledby="stack-helper-update-title" tabIndex={-1}>
+        <div className="audit-dialog-header">
+          <div className="audit-dialog-title-block">
+            <span className="audit-dialog-eyebrow">Stacks</span>
+            <h2 id="stack-helper-update-title">Update the stack helper?</h2>
+          </div>
+          <button type="button" className="icon-button" onClick={close} aria-label="Close" disabled={update.isPending}><X size={18} /></button>
+        </div>
+        <form
+          className="stack-password"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (password) update.mutate();
+          }}
+        >
+          <label>
+            <span>Your password</span>
+            <input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} disabled={update.isPending} autoFocus />
+          </label>
+          {update.error ? <p className="panel-message action-error" role="alert">{update.error instanceof Error ? update.error.message : "That did not work."}</p> : null}
+          <div className="terminate-dialog-actions">
+            <button type="button" className="secondary" onClick={close} disabled={update.isPending}>Cancel</button>
+            <button type="submit" disabled={!password || update.isPending}>
+              {update.isPending ? <LoaderCircle className="is-spinning" size={16} /> : <ArrowUpCircle size={16} />}
+              {update.isPending ? "Updating…" : "Update"}
+            </button>
+          </div>
+        </form>
+      </section>
     </div>
   );
 }

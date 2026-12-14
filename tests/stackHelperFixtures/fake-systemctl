@@ -35,10 +35,38 @@ def main(argv):
                 blocks.append("\n".join([f"Id={unit}", f"CPUUsageNSec={usage.get('cpu', '[not set]')}", f"MemoryCurrent={usage.get('memory', '[not set]')}", f"MemoryMax={usage.get('max', 'infinity')}"]))
             print("\n\n".join(blocks))
             return 0
+        if args[:2] == ["show", "docker.service"] and "FragmentPath" in args:
+            # The docker.service files the test wrote, plus any drop-in in the scratch root's unit folder.
+            docker = state.get("docker", {})
+            dropins = list(docker.get("dropins", []))
+            folder = docker.get("dropinDir")
+            if folder and os.path.isdir(folder):
+                dropins += [os.path.join(folder, name) for name in sorted(os.listdir(folder)) if name.endswith(".conf")]
+            print(f"FragmentPath={docker.get('fragment', '')}")
+            print(f"DropInPaths={' '.join(sorted(dropins, key=os.path.basename))}")
+            return 0
         if args[:1] == ["show"]:
             print("ExecStart={ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// --restart=false }")
             return 0
-        if args[:1] in (["start"], ["restart"]):
+        enabled = state.setdefault("enabled", {})
+        now = "--now" in args
+        args = [arg for arg in args if arg != "--now"]
+        if args[:1] == ["daemon-reload"]:
+            state["reloads"] = state.get("reloads", 0) + 1
+        elif args[:1] == ["is-enabled"]:
+            print("enabled" if enabled.get(args[1]) else "disabled")
+            return 0 if enabled.get(args[1]) else 1
+        elif args[:1] == ["enable"]:
+            for unit in args[1:]:
+                enabled[unit] = True
+                if now:
+                    units[unit] = "active"
+        elif args[:1] == ["disable"]:
+            for unit in args[1:]:
+                enabled[unit] = False
+                if now:
+                    units[unit] = "inactive"
+        elif args[:1] in (["start"], ["restart"]):
             units[args[1]] = "active"
         elif args[:1] == ["stop"]:
             units[args[1]] = "inactive"

@@ -39,6 +39,7 @@ export type ActionAuditAction =
   | "stack.action"
   | "stack.boot_settings"
   | "stack.list_saved"
+  | "stack.helper_updated"
   | "invite.create"
   | "invite.revoke"
   | "invite.remove_access"

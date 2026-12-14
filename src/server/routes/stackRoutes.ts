@@ -24,6 +24,7 @@ import {
   type StackDefinition,
   type StackDefinitionInput,
   type StackHelperStatus,
+  type StackHelperUpdateResult,
   type StackImpact,
   type StackListSettings,
   type StackOperationSummary,
@@ -123,8 +124,10 @@ export function nowPlayingStreamCount(hub: NowPlayingHub, timeoutMs = 8_000): Pr
 function helperFailure(error: unknown): never {
   if (error instanceof StackHelperError) {
     const status =
-      error.code === "busy" || error.code === "conflict"
+      error.code === "busy" || error.code === "conflict" || error.code === "downgrade"
         ? 409
+        : error.code === "not_published" || error.code === "download_failed" || error.code === "verify_failed"
+          ? 502
         : error.code === "unknown_stack" || error.code === "unknown_container" || error.code === "not_found"
           ? 404
           : error.code === "not_allowed" || error.code === "bad_request" || error.code === "unknown_source"
@@ -329,6 +332,31 @@ export function registerStackRoutes(app: FastifyInstance, db: Db, options: Stack
     } catch (error) {
       return helperFailure(error);
     }
+  });
+
+  // The helper replaces itself with the helper of this SRTL's release. SRTL sends only its own version; the
+  // helper downloads from its fixed release location and checks the sha256 before it swaps the file.
+  app.post(`${stacksRoutePrefix}/helper-update`, { config: actionRateLimit }, async (request, reply) => {
+    const { password } = passwordBody.parse(request.body ?? {});
+    if (!(await confirmPassword(request, reply, password, "stacks.helper_update"))) return reply;
+    const compatibility = stackHelperCompatibility(await loadStatus(), options.appVersion);
+    if (!compatibility.canUpdate) throw new AppError(`Stack helper ${compatibility.version} cannot update itself. Run the update command on the host.`, 409, { code: "helper_outdated" });
+    if (compatibility.upToDate) throw new AppError(`The stack helper is already ${compatibility.version}.`, 409, { code: "up_to_date" });
+    // The helper restarts after the update. While it does, the worker cannot tell whether storage is up and
+    // would requeue running file work, so the update waits for that work to finish.
+    if ((await runningHeldJobs(db)).length > 0) throw new AppError("A scan, copy or purge is running. Update the helper after it finishes.", 409, { code: "file_work_running" });
+    let result: StackHelperUpdateResult;
+    try {
+      result = await helper.updateHelper(options.appVersion);
+    } catch (error) {
+      return helperFailure(error);
+    }
+    await recordActionAudit(db, request, {
+      action: "stack.helper_updated",
+      summary: result.updated ? `Updated the stack helper from ${result.from} to ${result.to}` : `The stack helper was already the one of SRTL ${options.appVersion}`,
+      targets: { from: result.from, to: result.to, release: options.appVersion, updated: result.updated }
+    });
+    return { result };
   });
 
   app.get(`${stacksRoutePrefix}/impact`, async (_request, reply): Promise<StackImpact> => {

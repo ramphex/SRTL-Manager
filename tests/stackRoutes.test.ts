@@ -15,6 +15,8 @@ import { FakeStackHelper, fakeDefinition, fakeStack } from "./stackFakes";
 import { stackListChange } from "../src/server/routes/stackRoutes";
 import type { StackDefinitionInput, StackListSettings } from "../src/shared/stacks";
 
+const packageVersion = (JSON.parse(await fs.readFile(path.join(import.meta.dirname, "..", "package.json"), "utf8")) as { version: string }).version;
+
 const password = "fixture-password-123";
 
 interface Harness {
@@ -101,7 +103,7 @@ describe("stack routes", () => {
 
   it("need a signed-in admin", async () => {
     const h = await setup();
-    for (const [method, url] of [["GET", "/api/stacks"], ["GET", "/api/stacks/impact"], ["GET", "/api/stacks/stats"], ["GET", "/api/stacks/media/logs"], ["POST", "/api/stacks/media/restart"], ["POST", "/api/stacks/ordered-stop"], ["PUT", "/api/stacks/boot"], ["GET", "/api/stacks/list"], ["PUT", "/api/stacks/list"]] as const) {
+    for (const [method, url] of [["GET", "/api/stacks"], ["GET", "/api/stacks/impact"], ["GET", "/api/stacks/stats"], ["GET", "/api/stacks/media/logs"], ["POST", "/api/stacks/media/restart"], ["POST", "/api/stacks/ordered-stop"], ["PUT", "/api/stacks/boot"], ["GET", "/api/stacks/list"], ["PUT", "/api/stacks/list"], ["POST", "/api/stacks/helper-update"]] as const) {
       expect((await h.app.app.inject({ method, url, payload: method === "GET" ? undefined : { password } })).statusCode, `${method} ${url}`).toBe(401);
     }
     expect(h.helper.changes()).toEqual([]);
@@ -458,7 +460,9 @@ describe("the stack list in Settings", () => {
     h.helper.protocol = 1;
     const body = (await call(h, "GET", "/api/stacks/list")).json() as StackListSettings;
     expect(body).toMatchObject({ configured: true, list: null, candidates: null, helper: { upToDate: false, version: "1.2.0", requiredVersion: "2.0.0" } });
-    expect(body.helper!.updateCommand).toMatch(/^sudo curl -fsSL -o \/usr\/local\/sbin\/srtl-stack-helper https:\/\/raw\.githubusercontent\.com\/.+\/v\d+\.\d+\.\d+[^/]*\/host\/stack-helper\/srtl-stack-helper && sudo systemctl restart srtl-stack-helper$/);
+    // A 1.x helper cannot update itself: the installer of this release, run again, does it.
+    expect(body.helper!.canUpdate).toBe(false);
+    expect(body.helper!.updateCommand).toBe(`curl -fsSL https://github.com/ramphex/SRTL-Manager/releases/download/v${packageVersion}/install-stack-helper.sh | sudo sh`);
     expect(h.helper.calls.map((item) => item.action)).toEqual(["status"]);
     // The Stacks page keeps working and says the same.
     const stacksPage = (await call(h, "GET", "/api/stacks")).json();
@@ -467,6 +471,53 @@ describe("the stack list in Settings", () => {
     expect(save.statusCode).toBe(409);
     expect(save.json()).toMatchObject({ code: "helper_outdated" });
     expect(h.helper.changes()).toEqual([]);
+  });
+
+  it("updates a helper that is behind to the helper of this release, with the password and an audit entry", async () => {
+    const h = await setup();
+    h.helper.helperVersion = "1.9.0";
+    const body = (await call(h, "GET", "/api/stacks/list")).json() as StackListSettings;
+    expect(body.helper).toMatchObject({ upToDate: false, canUpdate: true, updateCommand: `sudo srtl-stack-helper self-update ${packageVersion}` });
+    const wrong = await call(h, "POST", "/api/stacks/helper-update", { password: "not-it" });
+    expect(wrong.statusCode).toBe(401);
+    expect(h.helper.changes()).toEqual([]);
+    // Only the password goes in; anything else is refused before the helper is asked.
+    const extra = await call(h, "POST", "/api/stacks/helper-update", { password, url: "https://example.invalid/helper" });
+    expect(extra.statusCode).toBe(400);
+    expect(h.helper.changes()).toEqual([]);
+    const response = await call(h, "POST", "/api/stacks/helper-update", { password });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ result: { from: "1.9.0", to: "9.0.0", updated: true, restarting: true } });
+    // SRTL names its own version, nothing else.
+    expect(h.helper.changes()).toEqual([{ action: "helper-update", version: packageVersion }]);
+    const audits = await listActionAudit(h.app.database.db);
+    expect(audits.find((audit) => audit.action === "stack.helper_updated")?.summary).toBe("Updated the stack helper from 1.9.0 to 9.0.0");
+    // Up to date now: nothing more to do.
+    const again = await call(h, "POST", "/api/stacks/helper-update", { password });
+    expect(again.statusCode).toBe(409);
+    expect(again.json()).toMatchObject({ code: "up_to_date" });
+  });
+
+  it("refuses the update for a helper that cannot update itself, and passes on what the helper says", async () => {
+    const h = await setup();
+    h.helper.helperVersion = "1.2.0";
+    h.helper.protocol = 1;
+    const old = await call(h, "POST", "/api/stacks/helper-update", { password });
+    expect(old.statusCode).toBe(409);
+    expect(old.json()).toMatchObject({ code: "helper_outdated" });
+    expect(h.helper.changes()).toEqual([]);
+    h.helper.protocol = 2;
+    // A restart would requeue running file work: the update waits for it.
+    const job = await insertRunningJob(h, "scan");
+    const running = await call(h, "POST", "/api/stacks/helper-update", { password });
+    expect(running.statusCode).toBe(409);
+    expect(running.json()).toMatchObject({ code: "file_work_running" });
+    expect(h.helper.changes()).toEqual([]);
+    await h.app.database.db.update(schema.jobs).set({ status: "completed" }).where(eq(schema.jobs.id, job));
+    h.helper.releaseHelperVersion = null;
+    const missing = await call(h, "POST", "/api/stacks/helper-update", { password });
+    expect(missing.statusCode).toBe(502);
+    expect(missing.json()).toMatchObject({ code: "not_published" });
   });
 
   it("says when the helper is not set up or not answering", async () => {

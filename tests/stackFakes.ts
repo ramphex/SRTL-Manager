@@ -1,5 +1,5 @@
 import { StackHelperError, type StackHelper } from "../src/server/lib/stackHelper";
-import type { StackAction, StackCandidate, StackCandidates, StackDefinition, StackDefinitionInput, StackHelperStatus, StackList, StackLogs, StackOperationSummary, StackRecord, StackState, StackStats } from "../src/shared/stacks";
+import type { StackAction, StackCandidate, StackCandidates, StackDefinition, StackDefinitionInput, StackHelperStatus, StackHelperUpdateResult, StackList, StackLogs, StackOperationSummary, StackRecord, StackState, StackStats } from "../src/shared/stacks";
 
 export function fakeStack(name: string, overrides: Partial<StackRecord> = {}): StackRecord {
   return {
@@ -25,6 +25,7 @@ export interface FakeHelperCall {
   lines?: number;
   stacks?: StackDefinitionInput[];
   revision?: string;
+  version?: string;
 }
 
 /** The ID the fake helper gives a stack's project or unit: the real helper hashes the Compose folder. */
@@ -208,6 +209,18 @@ export class FakeStackHelper implements StackHelper {
     this.definitions = saved;
     this.revision += 1;
     return this.listStacks();
+  }
+
+  /** The helper version a helper-update installs; null answers "not published". */
+  releaseHelperVersion: string | null = "9.0.0";
+
+  async updateHelper(appVersion: string): Promise<StackHelperUpdateResult> {
+    this.calls.push({ action: "helper-update", version: appVersion });
+    if (this.failWith) throw this.failWith;
+    if (this.releaseHelperVersion === null) throw new StackHelperError("rejected", `https://example.invalid/download/v${appVersion}/SHA256SUMS is not published.`, "not_published");
+    const from = this.helperVersion;
+    this.helperVersion = this.releaseHelperVersion;
+    return { from, to: this.releaseHelperVersion, protocol: 2, updated: from !== this.releaseHelperVersion, restarting: from !== this.releaseHelperVersion };
   }
 
   /** Calls that change something on the host. */

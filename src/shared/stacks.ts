@@ -93,7 +93,10 @@ export interface StacksState {
   helper: StackHelperCompatibility | null;
 }
 
-/** The oldest helper this SRTL works with in full: protocol 2 brought the stack list in Settings. */
+/**
+ * The helper this SRTL needs: the one published with the same release. Protocol 2 brought the stack list in
+ * Settings and the helper's own update. A test keeps the version equal to the helper's HELPER_VERSION.
+ */
 export const stackHelperRequirement = { protocol: 2, version: "2.0.0" } as const;
 
 export interface StackHelperCompatibility {
@@ -102,8 +105,24 @@ export interface StackHelperCompatibility {
   requiredVersion: string;
   requiredProtocol: number;
   upToDate: boolean;
-  /** One line, run as root on the host, that installs the helper from this SRTL's release and restarts it. */
+  /** The helper can fetch the helper of this SRTL's release itself (protocol 2 or newer). */
+  canUpdate: boolean;
+  /** One line, run as root on the host, that updates the helper to the one of this SRTL's release. */
   updateCommand: string;
+}
+
+/** What the helper answered to helper-update. */
+export interface StackHelperUpdateResult {
+  from: string;
+  to: string;
+  protocol: number;
+  updated: boolean;
+  restarting: boolean;
+}
+
+/** The installer attached to this SRTL's release. Safe to run again: it changes only what differs. */
+export function stackHelperInstallCommand(appVersion: string): string {
+  return `curl -fsSL https://github.com/ramphex/SRTL-Manager/releases/download/v${appVersion}/install-stack-helper.sh | sudo sh`;
 }
 
 /** Compares dotted version numbers (2.0.0, 1.12.1). Anything after a dash or plus is ignored. */
@@ -118,10 +137,6 @@ export function compareHelperVersions(left: string, right: string): number {
   return 0;
 }
 
-export function stackHelperUpdateCommand(appVersion: string): string {
-  const source = `https://raw.githubusercontent.com/ramphex/SRTL-Manager/v${appVersion}/host/stack-helper/srtl-stack-helper`;
-  return `sudo curl -fsSL -o /usr/local/sbin/srtl-stack-helper ${source} && sudo systemctl restart srtl-stack-helper`;
-}
 
 export function stackHelperCompatibility(status: Pick<StackHelperStatus, "helperVersion" | "protocol">, appVersion: string): StackHelperCompatibility {
   const protocol = typeof status.protocol === "number" ? status.protocol : 1;
@@ -132,7 +147,8 @@ export function stackHelperCompatibility(status: Pick<StackHelperStatus, "helper
     requiredVersion: stackHelperRequirement.version,
     requiredProtocol: stackHelperRequirement.protocol,
     upToDate: protocol >= stackHelperRequirement.protocol && compareHelperVersions(version, stackHelperRequirement.version) >= 0,
-    updateCommand: stackHelperUpdateCommand(appVersion)
+    canUpdate: protocol >= 2,
+    updateCommand: protocol >= 2 ? `sudo srtl-stack-helper self-update ${appVersion}` : stackHelperInstallCommand(appVersion)
   };
 }
 

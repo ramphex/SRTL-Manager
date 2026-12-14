@@ -10,7 +10,8 @@
 # A config from helper 1.x may still have [[stack]] tables. The helper copies them
 # into stacks.json once, on its first start, and ignores them after that.
 #
-# See docs/stack-management.md for installation and every setting.
+# The installer (`srtl-stack-helper setup`) writes a short copy of this file with
+# socket_group set from SRTL's .env. See docs/stack-management.md for every setting.
 
 [helper]
 socket = "/run/srtl-stack-helper/helper.sock"

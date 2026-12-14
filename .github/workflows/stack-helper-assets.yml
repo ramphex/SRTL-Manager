@@ -1,0 +1,63 @@
+name: Stack Helper Release Assets
+
+# Attaches the stack helper, its installer and their SHA256SUMS to every published SRTL
+# release, beta and stable. The installer and `srtl-stack-helper self-update` download
+# from these assets and check the sha256 before they install anything.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  assets:
+    if: startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+      - id: version
+        name: Match the release tag to the package version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[1-9][0-9]*)?$ ]]; then
+            echo "Unexpected package version $version."
+            exit 1
+          fi
+          if [[ "$RELEASE_TAG" != "v$version" ]]; then
+            echo "Release tag $RELEASE_TAG does not match package version v$version."
+            exit 1
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+      - name: Check the helper and the installer
+        run: |
+          python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'
+          python3 -m py_compile host/stack-helper/srtl-stack-helper
+          python3 host/stack-helper/srtl-stack-helper version
+          sh -n host/stack-helper/install.sh
+          grep -q '^RELEASE="__SRTL_RELEASE__"$' host/stack-helper/install.sh
+      - name: Build the assets
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          mkdir dist
+          install -m 0755 host/stack-helper/srtl-stack-helper dist/srtl-stack-helper
+          sed "s/^RELEASE=\"__SRTL_RELEASE__\"$/RELEASE=\"$VERSION\"/" host/stack-helper/install.sh > dist/install-stack-helper.sh
+          grep -q "^RELEASE=\"$VERSION\"$" dist/install-stack-helper.sh
+          (cd dist && sha256sum srtl-stack-helper install-stack-helper.sh > SHA256SUMS)
+          cat dist/SHA256SUMS
+      # TODO(signature): sign SHA256SUMS here and check the signature in the helper and the installer.
+      # It needs a signing key the owner creates and stores as a repository secret.
+      - name: Attach them to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" dist/srtl-stack-helper dist/install-stack-helper.sh dist/SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"

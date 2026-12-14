@@ -250,6 +250,7 @@ const routeTable: readonly RouteEntry[] = [
   // The stack list in Settings. A save sends the whole list, so it keeps the default body limit.
   { methods: ["GET"], url: "/api/stacks/list", permission: "stacks.manage" },
   { methods: ["PUT"], url: "/api/stacks/list", permission: "stacks.manage", libraryLock: "exempt" },
+  { methods: ["POST"], url: "/api/stacks/helper-update", permission: "stacks.manage", libraryLock: "exempt", bodyLimit: publicBodyLimitBytes },
   { methods: ["POST"], url: "/api/stacks/:stack/:action", permission: "stacks.manage", libraryLock: "exempt", bodyLimit: publicBodyLimitBytes },
 
   // Invitations, only when SRTL_INVITES is on. The join page and its API are the only public part, all under /join and

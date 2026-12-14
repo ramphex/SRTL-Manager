@@ -172,131 +172,157 @@ and how many streams are playing in Now Playing.
 
 ## Install
 
-Linux host, root, Python 3.11 or newer, Docker with Compose v2, systemd. The files
-are in [`host/stack-helper/`](../host/stack-helper/) in this repository.
+Linux host, Python 3.11 or newer, Docker with Compose v2, systemd. From SRTL's
+folder (the one with `docker-compose.yml` and `.env`), replace `VERSION` with
+SRTL's version (Settings > About) and run:
 
-1. Install the helper and its config:
+```bash
+curl -fsSL https://github.com/ramphex/SRTL-Manager/releases/download/vVERSION/install-stack-helper.sh | sudo sh
+```
 
-   ```bash
-   install -m 0755 host/stack-helper/srtl-stack-helper /usr/local/sbin/srtl-stack-helper
-   install -d -m 0750 /etc/srtl-stack-helper
-   install -m 0640 host/stack-helper/config.example.toml /etc/srtl-stack-helper/config.toml
-   ```
+To read the installer first, download it, read it, then run it:
 
-   In `/etc/srtl-stack-helper/config.toml`, set `socket_group` to your
-   `SRTL_GID`, and `allowed_roots` if SRTL should only see the projects in
-   certain folders. The stacks come later, from SRTL.
+```bash
+curl -fsSLO https://github.com/ramphex/SRTL-Manager/releases/download/vVERSION/install-stack-helper.sh
+sudo sh install-stack-helper.sh
+```
 
-2. Create the shared secret, readable by root and `SRTL_GID` only:
+It asks for SRTL's folder, with the current folder as the default. To answer up
+front, add `-s -- --srtl-dir /path/to/srtl` after `sudo sh`.
 
-   ```bash
-   ( umask 027; openssl rand -base64 48 | tr -d '\n' > /etc/srtl-stack-helper/secret )
-   chown root:"$SRTL_GID" /etc/srtl-stack-helper/secret
-   chmod 0640 /etc/srtl-stack-helper/secret
-   srtl-stack-helper validate-config
-   srtl-stack-helper check
-   ```
+The installer:
 
-   `check` is read-only. It runs every check once and reports each one.
-   `srtl-stack-helper candidates` lists what SRTL will be able to add.
+1. downloads `srtl-stack-helper` from the same release and checks it against the
+   release's `SHA256SUMS`. If they differ it stops and installs nothing;
+2. installs the helper as `/usr/local/sbin/srtl-stack-helper`, its config in
+   `/etc/srtl-stack-helper/config.toml` with `socket_group` set to `SRTL_GID` from
+   SRTL's `.env`, a new shared secret, and `srtl-stack-helper.service`, which it
+   starts;
+3. adds `docker-compose.stacks.yml` to SRTL's folder. It gives SRTL's `api` and
+   `worker` the socket and the secret. SRTL's own compose files are not touched;
+4. sets three lines in SRTL's `.env`: `COMPOSE_FILE` (your compose files plus
+   `docker-compose.stacks.yml`), `SRTL_STACKS=true` and
+   `SRTL_STACK_HELPER_SECRET_FILE`;
+5. runs `docker compose up -d` in SRTL's folder.
 
-3. Start the helper:
+It prints each change. Before it changes a file, it backs that file up:
+`.env.pre-stack-helper-<time>` sits next to `.env`, and system files go in
+`/var/lib/srtl-stack-helper/backups`. You can run it again at any time: it changes
+only what differs, and it keeps the config and the secret it finds. It never turns
+on the ordered start at boot (see [Ordered start at boot](#ordered-start-at-boot)).
 
-   ```bash
-   install -m 0644 host/stack-helper/srtl-stack-helper.service /etc/systemd/system/
-   systemctl daemon-reload
-   systemctl enable --now srtl-stack-helper.service
-   ```
+Then, in **Settings > Stacks**, add your stacks in start order, and mark the one
+SRTL runs in as **Runs SRTL**. `sudo srtl-stack-helper candidates` lists what SRTL
+can add. To allow only the projects in certain folders, set `allowed_roots` in
+the config, then run `sudo systemctl restart srtl-stack-helper`.
 
-4. Give SRTL's `api` and `worker` services the socket folder and the secret.
-   Add these to both in `docker-compose.override.yml`:
-
-   ```yaml
-   services:
-     api:
-       volumes:
-         - /run/srtl-stack-helper:/run/srtl-stack-helper:ro
-         - /etc/srtl-stack-helper/secret:/run/secrets/srtl-stack-helper:ro
-     worker:
-       volumes:
-         - /run/srtl-stack-helper:/run/srtl-stack-helper:ro
-         - /etc/srtl-stack-helper/secret:/run/secrets/srtl-stack-helper:ro
-   ```
-
-   Then, in `.env`:
-
-   ```
-   SRTL_STACKS=true
-   SRTL_STACK_HELPER_SECRET_FILE=/run/secrets/srtl-stack-helper
-   ```
-
-   Apply it with `docker compose up -d`. **Stacks** appears in the sidebar for
-   owners and admins, and under Settings.
-
-   In **Settings > Stacks**, add your stacks in start order, and mark the one
-   SRTL runs in as **Runs SRTL**.
-
-   The worker needs the socket too: it pauses file work while a stack is down.
-   Set [`SRTL_REQUIRED_MOUNTS`](required-mounts.md) as well, so SRTL checks the
-   mounts themselves.
-
-5. Optional: let the helper start the stacks at boot. Docker must then stop
-   starting containers by itself, or it starts them all at once before the
-   helper can order them:
-
-   ```bash
-   install -D -m 0644 host/stack-helper/docker-no-autostart.conf /etc/systemd/system/docker.service.d/no-autostart.conf
-   install -m 0644 host/stack-helper/srtl-stack-boot.service /etc/systemd/system/
-   systemctl daemon-reload
-   systemctl enable srtl-stack-boot.service
-   ```
-
-   Read `docker-no-autostart.conf` before installing it. Its `ExecStart` line must
-   match your distribution's `docker.service`, with `--restart=false` added.
-   A container that crashes is still restarted by its restart policy.
-
-   SRTL starts first, before its mounts, so its containers must see a mount
-   that appears later, and neither `api` nor `worker` may wait for the mounts
-   in its `command`. See
-   [Mounts that come up after SRTL](required-mounts.md#mounts-that-come-up-after-srtl).
+The worker needs the socket too: it pauses file work while a stack is down. Set
+[`SRTL_REQUIRED_MOUNTS`](required-mounts.md) as well, so SRTL checks the mounts
+themselves.
 
 ### Update
 
-SRTL compares the helper's version with the one it needs. When the helper is too
-old, the Stacks page and Settings > Stacks show the installed and the needed
-version, and one line that updates it from this SRTL release. Run it as root on
-the host:
+SRTL compares the helper's version with the one in its own release. When the
+helper is behind, the Stacks page and Settings > Stacks say so. If the helper can
+update itself, they also show an **Update helper** button. It asks for the password
+again and is recorded in the action audit. On the host, the same is:
 
 ```bash
-sudo curl -fsSL -o /usr/local/sbin/srtl-stack-helper https://raw.githubusercontent.com/ramphex/SRTL-Manager/vVERSION/host/stack-helper/srtl-stack-helper && sudo systemctl restart srtl-stack-helper
+sudo srtl-stack-helper self-update VERSION
 ```
 
-`VERSION` is SRTL's own version (Settings > About). From a copy of this
-repository, the same is:
+`VERSION` is SRTL's version. Without it, `self-update` takes the latest stable
+release. Either way, the helper downloads only from this repository's releases,
+checks the file against that release's `SHA256SUMS`, and keeps the old file in
+`/var/lib/srtl-stack-helper/backups`. Then it restarts through systemd. SRTL sends
+only its version, never an address or a file. The helper refuses a release
+that is not published, a file that does not match, and an older helper. The
+button waits while a scan, copy or purge runs, because SRTL holds file work while
+the helper restarts.
+
+A helper from before 2.0.0 cannot update itself: run the installer of SRTL's
+release again. SRTL shows that line. Everything else in SRTL keeps working with
+an old helper; only Settings > Stacks waits for the update.
+
+`srtl-stack-helper version` prints the helper's version and protocol.
+
+### Ordered start at boot
+
+Optional. The helper can start the stacks in order at boot. For that, Docker must
+stop starting containers by itself, or it starts them all at once before the
+helper can order them:
 
 ```bash
-install -m 0755 host/stack-helper/srtl-stack-helper /usr/local/sbin/srtl-stack-helper
-systemctl restart srtl-stack-helper
+sudo srtl-stack-helper boot enable
 ```
 
-`srtl-stack-helper version` prints the helper's version and protocol. Everything
-else in SRTL keeps working with an old helper; only Settings > Stacks waits for
-the update. Helper 2 still answers an older SRTL.
+It reads `docker.service`, finds the line that starts `dockerd`, checks that this
+Docker still has the `--restart` flag, and writes a drop-in that adds
+`--restart=false` to that line
+(`/etc/systemd/system/docker.service.d/zz-srtl-no-autostart.conf`). It also
+installs and enables `srtl-stack-boot.service`. Nothing restarts now: the change
+takes effect at the next boot. A container that crashes is still restarted by its
+restart policy.
+
+```bash
+sudo srtl-stack-helper boot status     # on or off, and whether the drop-in still matches docker.service
+sudo srtl-stack-helper boot disable    # removes the drop-in and the boot service
+```
+
+Run `boot enable` again after a Docker upgrade changes `docker.service`;
+`boot status` says when that is needed.
+
+SRTL starts first, before its mounts, so its containers must see a mount that
+appears later, and neither `api` nor `worker` may wait for the mounts in its
+`command`. See
+[Mounts that come up after SRTL](required-mounts.md#mounts-that-come-up-after-srtl).
 
 ### Uninstall
 
 ```bash
-systemctl disable --now srtl-stack-boot.service srtl-stack-helper.service
-rm /etc/systemd/system/srtl-stack-boot.service /etc/systemd/system/srtl-stack-helper.service
-rm /etc/systemd/system/docker.service.d/no-autostart.conf   # only if you installed it
-systemctl daemon-reload
-rm -r /usr/local/sbin/srtl-stack-helper /etc/srtl-stack-helper /var/lib/srtl-stack-helper
+sudo srtl-stack-helper uninstall
 ```
 
-Remove `SRTL_STACKS` and the two volume lines from SRTL, then run
-`docker compose up -d`. If you used another tool for the boot order before, enable it
-again. With `SRTL_STACKS` off, SRTL has no Stacks page, no `/api/stacks` routes,
-and no pause tied to the helper.
+It undoes the installer and `boot enable`:
+
+- it takes the three lines out of SRTL's `.env` (or puts back what they were
+  before), removes `docker-compose.stacks.yml` and runs `docker compose up -d`;
+- it removes the boot drop-in, both services, the config, the secret, the state
+  folder and the helper itself.
+
+`--keep-settings` keeps the config and the stack list. `--srtl-dir` names SRTL's
+folder when the installer did not record it. The backups in SRTL's folder stay.
+If you used another tool for the boot order before, enable it again.
+
+### Manual install
+
+The same steps without the installer. The files are in
+[`host/stack-helper/`](../host/stack-helper/):
+
+```bash
+install -m 0755 host/stack-helper/srtl-stack-helper /usr/local/sbin/srtl-stack-helper
+install -d -m 0750 /etc/srtl-stack-helper
+install -m 0640 host/stack-helper/config.example.toml /etc/srtl-stack-helper/config.toml   # set socket_group to SRTL_GID
+( umask 027; openssl rand -base64 48 | tr -d '\n' > /etc/srtl-stack-helper/secret )
+chown root:"$SRTL_GID" /etc/srtl-stack-helper/secret
+install -m 0644 host/stack-helper/srtl-stack-helper.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now srtl-stack-helper.service
+srtl-stack-helper validate-config
+```
+
+Give SRTL's `api` and `worker` services
+`/run/srtl-stack-helper:/run/srtl-stack-helper:ro` and
+`/etc/srtl-stack-helper/secret:/run/secrets/srtl-stack-helper:ro`, set
+`SRTL_STACKS=true` and
+`SRTL_STACK_HELPER_SECRET_FILE=/run/secrets/srtl-stack-helper` in `.env`, then
+run `docker compose up -d`. `srtl-stack-helper setup --srtl-dir /path/to/srtl` does
+the same from an installed helper.
+
+For the ordered start at boot by hand, install
+[`srtl-stack-boot.service`](../host/stack-helper/srtl-stack-boot.service) and a
+drop-in like [`docker-no-autostart.conf`](../host/stack-helper/docker-no-autostart.conf),
+whose `ExecStart` must be your `docker.service` line with `--restart=false` added.
 
 ## Config
 
@@ -334,6 +360,8 @@ srtl-stack-helper start|stop|restart|update STACK
 srtl-stack-helper up-all                   ordered start
 srtl-stack-helper down-all                 ordered stop
 srtl-stack-helper boot                     what srtl-stack-boot.service runs
+srtl-stack-helper boot enable|disable|status
+                                           the ordered start at boot and Docker's drop-in
 srtl-stack-helper autostart [on|off]
 srtl-stack-helper hold-next-boot [on|off]
 srtl-stack-helper check-updates
@@ -344,6 +372,9 @@ srtl-stack-helper stacks [--json]          the stack list, in start order
 srtl-stack-helper candidates [--json]      read-only; what the stack list may hold
 srtl-stack-helper validate-config          the config, the secret, the stack list
 srtl-stack-helper version
+srtl-stack-helper setup --srtl-dir DIR     what the installer runs; safe to run again
+srtl-stack-helper self-update [VERSION]    the helper of an SRTL release, sha256 checked
+srtl-stack-helper uninstall [--keep-settings]
 ```
 
 `logs` prints times in the host's time zone.
@@ -384,6 +415,12 @@ actions from SRTL, and `journalctl -u srtl-stack-boot` for the boot.
   - Actions are rate limited and recorded in the action audit.
 - **Updates.** The newer-image check asks each image's registry anonymously for
   the tag's digest. It sends no credentials. Private images show as unknown.
+- **The helper's own updates.** The address is fixed in the helper: this
+  repository's GitHub releases, over https. SRTL can only name a release version.
+  The helper checks the download against the release's `SHA256SUMS` and that it
+  compiles, refuses an older helper, keeps the old file, and only then replaces
+  itself. The release workflow builds those files from the tagged commit. Signing
+  them is not done yet.
 - **Behind a reverse proxy,** block `/api/stacks` from the internet. See
   [Reverse proxy](reverse-proxy.md).
 
@@ -401,6 +438,10 @@ answers: `systemctl status srtl-stack-helper`. SRTL pauses file work until it
 answers again.
 
 **Settings > Stacks says the helper needs updating.** See [Update](#update).
+
+**The update or the installer says the release is not published.** Releases before
+the one that brought the installer have no helper attached. Use a newer release,
+or the [manual install](#manual-install).
 
 **A project is missing from the list SRTL offers.** It has no containers yet, or
 its folder is outside `allowed_roots`. `srtl-stack-helper candidates` shows what

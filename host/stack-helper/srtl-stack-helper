@@ -23,6 +23,7 @@ Standard library only. Python 3.11 or later (tomllib).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import grp
 import hashlib
@@ -30,6 +31,8 @@ import hmac
 import json
 import os
 import re
+import secrets
+import shutil
 import signal
 import socket
 import socketserver
@@ -102,10 +105,13 @@ SOCKET_ACTIONS: dict[str, tuple[str, ...]] = {
     "list-stacks": (),
     "stack-candidates": (),
     "save-stacks": ("stacks", "revision"),
+    # SRTL names only its own release version. The helper fetches that release's helper from the
+    # fixed release location and checks its sha256 before replacing itself.
+    "helper-update": ("version",),
 }
-PROTOCOL_1_ACTIONS = frozenset(SOCKET_ACTIONS) - {"list-stacks", "stack-candidates", "save-stacks"}
+PROTOCOL_1_ACTIONS = frozenset(SOCKET_ACTIONS) - {"list-stacks", "stack-candidates", "save-stacks", "helper-update"}
 ENVELOPE_FIELDS = ("v", "secret", "action")
-REQUEST_FIELDS = frozenset(ENVELOPE_FIELDS + ("stack", "value", "operation", "since", "container", "lines", "stacks", "revision"))
+REQUEST_FIELDS = frozenset(ENVELOPE_FIELDS + ("stack", "value", "operation", "since", "container", "lines", "stacks", "revision", "version"))
 
 
 def now_iso() -> str:
@@ -1835,6 +1841,11 @@ def validate_request(cfg: Config, request: Any, secret: str) -> tuple[str, dict[
             raise RequestError("bad_request", "The list revision is not valid.")
         fields["stacks"] = request["stacks"]
         fields["revision"] = revision
+    if "version" in allowed:
+        version = request.get("version")
+        if not isinstance(version, str) or not RELEASE_VERSION_RE.fullmatch(version):
+            raise RequestError("bad_request", "The version is not a release version.")
+        fields["version"] = version
     return action, fields
 
 
@@ -1856,6 +1867,7 @@ class Helper:
         self.stack_meta: dict[str, str | None] = dict(stack_meta or {})
         self.stacks_signature = self.store.signature()
         self.stacks_lock = threading.Lock()
+        self.update_lock = threading.Lock()
 
     # The stack list ----------------------------------------------------------
 
@@ -1923,6 +1935,27 @@ class Helper:
         return self.stack_list()
 
     # Status ------------------------------------------------------------------
+
+    def update_helper(self, release: str, peer: str = "") -> dict[str, Any]:
+        if self.busy() or not self.update_lock.acquire(blocking=False):
+            raise RequestError("busy", "A stack action or another update is running. Wait for it to finish.")
+        try:
+            log_line(f"accepted helper-update to the helper of release {release}{peer}")
+            result = self_update(release, self.cfg.state_dir)
+        finally:
+            self.update_lock.release()
+        result["restarting"] = result["updated"]
+        if result["updated"]:
+
+            def restart() -> None:
+                # After the reply is out: systemd stops this process and starts the new file.
+                time.sleep(1.0)
+                code, output = run_command([self.cfg.systemctl, "restart", "--no-block", HELPER_UNIT], timeout=30)
+                if code != 0:
+                    log_line(f"could not restart {HELPER_UNIT}: {output.strip()[:300]}")
+
+            threading.Thread(target=restart, name="helper-restart", daemon=True).start()
+        return result
 
     def container_names(self) -> dict[str, list[str]]:
         """Each compose stack's container names, from the cached status, so stats add no docker calls of their own."""
@@ -2058,6 +2091,8 @@ class Helper:
             return self.candidates()
         if action == "save-stacks":
             return self.save_stacks(fields["stacks"], fields["revision"], peer)
+        if action == "helper-update":
+            return self.update_helper(fields["version"], peer)
         if action == "operation":
             operation = self.operations.get(fields["operation"])
             if operation is None:
@@ -2239,6 +2274,852 @@ def serve(cfg: Config, stack_meta: dict[str, str | None]) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- install, update, boot, uninstall
+#
+# `setup` (what the installer runs), `self-update`, `boot enable|disable|status` and `uninstall`.
+# They write only fixed places: the files below, and in SRTL's folder its .env and
+# docker-compose.stacks.yml. Every file they change is backed up first, and state_dir/install.json
+# records what they did so `uninstall` can undo it.
+
+# Releases are only ever fetched from here. Nothing a request carries can change it.
+RELEASE_PAGE = "https://github.com/ramphex/SRTL-Manager/releases"
+RELEASE_VERSION_RE = re.compile(r"^(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})(?:-beta\.[1-9][0-9]{0,3})?$")
+HELPER_ASSET = "srtl-stack-helper"
+SUMS_ASSET = "SHA256SUMS"
+MAX_HELPER_BYTES = 4 * 1024 * 1024
+HELPER_PATH = "/usr/local/sbin/srtl-stack-helper"
+CONFIG_DIR = "/etc/srtl-stack-helper"
+UNIT_DIR = "/etc/systemd/system"
+HELPER_UNIT = "srtl-stack-helper.service"
+BOOT_UNIT = "srtl-stack-boot.service"
+# Sorts after the usual drop-in names, so its ExecStart is the one systemd uses.
+DOCKER_DROPIN = "zz-srtl-no-autostart.conf"
+STACKS_COMPOSE = "docker-compose.stacks.yml"
+COMPOSE_NAMES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
+OVERRIDE_NAMES = ("compose.override.yaml", "compose.override.yml", "docker-compose.override.yaml", "docker-compose.override.yml")
+CONTAINER_SOCKET_DIR = "/run/srtl-stack-helper"
+CONTAINER_SECRET = "/run/secrets/srtl-stack-helper"
+ENV_HEADER = "# Stack helper: set by srtl-stack-helper setup, removed by srtl-stack-helper uninstall"
+
+HELPER_UNIT_TEXT = """\
+# /etc/systemd/system/srtl-stack-helper.service
+# Listens on the socket SRTL Manager uses for stack actions.
+[Unit]
+Description=SRTL Manager stack helper
+Documentation=https://github.com/ramphex/SRTL-Manager/blob/main/docs/stack-management.md
+After=docker.service
+Wants=docker.service
+Before=srtl-stack-boot.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/srtl-stack-helper serve
+Restart=always
+RestartSec=5
+Environment=HOME=/root
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=srtl-stack-helper
+# The socket folder is bind-mounted into SRTL's containers, so the helper creates
+# it once and never removes it. Do not add RuntimeDirectory= here.
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+BOOT_UNIT_TEXT = """\
+# /etc/systemd/system/srtl-stack-boot.service
+# Starts the stacks after a boot: SRTL's own stack first, then the gates in
+# order, then the rest. Only SRTL's own stack when auto-start is off or the
+# boot is held. `srtl-stack-helper boot enable` installs it together with the
+# Docker drop-in, without which Docker starts every container itself first.
+[Unit]
+Description=Ordered stack start (srtl-stack-helper)
+Documentation=https://github.com/ramphex/SRTL-Manager/blob/main/docs/stack-management.md
+# DefaultDependencies=no keeps multi-user.target from waiting on this unit,
+# which can take many minutes. Logins never wait for it.
+DefaultDependencies=no
+After=sysinit.target basic.target network-online.target remote-fs.target docker.service
+Wants=network-online.target docker.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/srtl-stack-helper boot
+# Each stack has its own limit (step_limit in the config).
+TimeoutStartSec=infinity
+Environment=HOME=/root
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=srtl-stack-boot
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+class SetupError(Exception):
+    """Stops setup, boot enable or uninstall with a message for the person running it."""
+
+
+def system_path(path: str) -> str:
+    """A system path. Tests set SRTL_STACK_HELPER_ROOT to put every one of them under a scratch folder."""
+    root = os.environ.get("SRTL_STACK_HELPER_ROOT", "")
+    if not root:
+        return path
+    if not os.path.isabs(root):
+        raise SetupError("SRTL_STACK_HELPER_ROOT must be an absolute path")
+    return root.rstrip("/") + path
+
+
+def release_page() -> str:
+    # Tests serve releases from a loopback port. Nothing else may replace the fixed location.
+    override = os.environ.get("SRTL_STACK_HELPER_TEST_RELEASES", "")
+    if override:
+        if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", override):
+            raise RequestError("bad_request", "SRTL_STACK_HELPER_TEST_RELEASES must be http://127.0.0.1:PORT")
+        return override
+    return RELEASE_PAGE
+
+
+def release_asset_url(release: str, asset: str) -> str:
+    if release == "latest":
+        return f"{release_page()}/latest/download/{asset}"
+    return f"{release_page()}/download/v{release}/{asset}"
+
+
+def download(url: str, limit: int) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": f"srtl-stack-helper/{HELPER_VERSION}"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - fixed https location
+            final = response.geturl()
+            if not (final.startswith("https://") or final.startswith(release_page() + "/")):
+                raise RequestError("download_failed", "The release download was redirected away from https.")
+            data = response.read(limit + 1)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            raise RequestError("not_published", f"{url} is not published.") from error
+        raise RequestError("download_failed", f"{url} answered HTTP {error.code}.") from error
+    except (urllib.error.URLError, OSError, TimeoutError) as error:
+        raise RequestError("download_failed", f"Could not download {url}: {getattr(error, 'reason', error)}") from error
+    if len(data) > limit:
+        raise RequestError("verify_failed", f"{url} is larger than expected.")
+    return data
+
+
+def parse_sums(text: str) -> dict[str, str]:
+    sums: dict[str, str] = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *]([A-Za-z0-9._-]{1,100})", line.strip())
+        if match:
+            sums[match.group(2)] = match.group(1).lower()
+    return sums
+
+
+def helper_version_of(data: bytes) -> tuple[str, int]:
+    """Reads the version of a downloaded helper without running it, and checks that it compiles."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise RequestError("verify_failed", "The downloaded helper is not text.") from error
+    version = re.search(r'^HELPER_VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"$', text, re.M)
+    protocol = re.search(r"^PROTOCOL_VERSION = ([0-9]+)$", text, re.M)
+    if not text.startswith("#!/usr/bin/env python3\n") or version is None or protocol is None:
+        raise RequestError("verify_failed", "The download is not srtl-stack-helper.")
+    try:
+        compile(text, HELPER_ASSET, "exec")
+    except (SyntaxError, ValueError) as error:
+        raise RequestError("verify_failed", f"The downloaded helper does not compile: {error}") from error
+    return version.group(1), int(protocol.group(1))
+
+
+def version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("-")[0].split("."))
+
+
+def fetch_release_helper(release: str) -> tuple[bytes, str, int]:
+    """The helper published with one SRTL release, checked against that release's SHA256SUMS."""
+    if release != "latest" and not RELEASE_VERSION_RE.fullmatch(release):
+        raise RequestError("bad_request", "The version is not a release version such as 0.1.7 or 0.1.7-beta.1.")
+    sums = parse_sums(download(release_asset_url(release, SUMS_ASSET), 64 * 1024).decode("utf-8", "replace"))
+    expected = sums.get(HELPER_ASSET)
+    if expected is None:
+        raise RequestError("verify_failed", f"{SUMS_ASSET} of that release has no line for {HELPER_ASSET}.")
+    data = download(release_asset_url(release, HELPER_ASSET), MAX_HELPER_BYTES)
+    if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), expected):
+        raise RequestError("verify_failed", f"The downloaded helper does not match the sha256 in {SUMS_ASSET}.")
+    # TODO(signature): also check a signature made by the release workflow, with a public key
+    # embedded here. Needs a signing key the owner creates and stores as a repository secret.
+    version, protocol = helper_version_of(data)
+    return data, version, protocol
+
+
+def write_executable(path: str, data: bytes) -> None:
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o755, exist_ok=True)
+    temporary = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.new")
+    with open(temporary, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(temporary, 0o755)
+    if os.geteuid() == 0:
+        os.chown(temporary, 0, 0)
+    os.replace(temporary, path)
+
+
+def stamp() -> str:
+    return time.strftime("%Y%m%d-%H%M%S")
+
+
+def backups_dir(state_dir: str) -> str:
+    path = os.path.join(state_dir, "backups")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def self_update(release: str, state_dir: str, *, allow_downgrade: bool = False) -> dict[str, Any]:
+    """Replaces this helper's own file with the one from an SRTL release. The caller restarts the service."""
+    data, version, protocol = fetch_release_helper(release)
+    if version == HELPER_VERSION:
+        return {"from": HELPER_VERSION, "to": version, "protocol": protocol, "updated": False}
+    if version_key(version) < version_key(HELPER_VERSION) and not allow_downgrade:
+        raise RequestError("downgrade", f"That release has helper {version}, older than the installed {HELPER_VERSION}.")
+    target = os.path.realpath(__file__)
+    backup = os.path.join(backups_dir(state_dir), f"srtl-stack-helper-{HELPER_VERSION}")
+    shutil.copy2(target, backup)
+    write_executable(target, data)
+    log_line(f"helper replaced: {HELPER_VERSION} -> {version} from release {release}; the old one is {backup}")
+    return {"from": HELPER_VERSION, "to": version, "protocol": protocol, "updated": True}
+
+
+# The record of what setup and boot enable did -----------------------------------
+
+
+def manifest_path(state_dir: str) -> str:
+    return os.path.join(state_dir, "install.json")
+
+
+def read_manifest(state_dir: str) -> dict[str, Any]:
+    try:
+        with open(manifest_path(state_dir), encoding="utf-8") as handle:
+            value = json.load(handle)
+        return value if isinstance(value, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:
+        raise SetupError(f"cannot read {manifest_path(state_dir)}: {error}") from error
+
+
+def write_manifest(state_dir: str, manifest: dict[str, Any]) -> None:
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    write_json_atomic(manifest_path(state_dir), manifest, indent=2)
+
+
+class Changes:
+    """Prints each change as it happens and keeps backups of what it replaces."""
+
+    def __init__(self, backup_dir: Callable[[], str]) -> None:
+        self.backup_dir = backup_dir
+        self.changed = 0
+
+    def note(self, text: str) -> None:
+        print(text, flush=True)
+
+    def write(self, path: str, content: str, mode: int, gid: int | None = None, backup_beside: bool = False) -> str:
+        """created, changed or unchanged. A changed file is backed up first."""
+        try:
+            with open(path, encoding="utf-8") as handle:
+                before: str | None = handle.read()
+        except FileNotFoundError:
+            before = None
+        if before == content:
+            self.fix_mode(path, mode, gid)
+            self.note(f"  ok       {path}")
+            return "unchanged"
+        backup = None
+        if before is not None:
+            backup = f"{path}.pre-stack-helper-{stamp()}" if backup_beside else os.path.join(self.backup_dir(), f"{os.path.basename(path)}.{stamp()}")
+            shutil.copy2(path, backup)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary = f"{path}.{os.getpid()}.tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        if os.geteuid() == 0:
+            os.chown(temporary, 0, gid if gid is not None else 0)
+        os.replace(temporary, path)
+        self.changed += 1
+        self.note(f"  created  {path}" if before is None else f"  changed  {path} (backup: {backup})")
+        return "created" if before is None else "changed"
+
+    def fix_mode(self, path: str, mode: int, gid: int | None) -> None:
+        info = os.stat(path)
+        wanted_gid = gid if gid is not None else 0
+        if stat.S_IMODE(info.st_mode) != mode:
+            os.chmod(path, mode)
+            self.changed += 1
+            self.note(f"  changed  {path}: mode {mode:o}")
+        if os.geteuid() == 0 and (info.st_uid != 0 or info.st_gid != wanted_gid):
+            os.chown(path, 0, wanted_gid)
+            self.changed += 1
+            self.note(f"  changed  {path}: owner root:{wanted_gid}")
+
+    def remove(self, path: str) -> bool:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            return False
+        self.changed += 1
+        self.note(f"  removed  {path}")
+        return True
+
+
+def find_tool(name: str, default: str) -> str:
+    if os.path.isfile(default) and os.access(default, os.X_OK) and not os.environ.get("SRTL_STACK_HELPER_ROOT"):
+        return default
+    found = shutil.which(name)
+    return found or default
+
+
+def systemctl_run(systemctl: str, *args: str, check: bool = True) -> tuple[int, str]:
+    code, output = run_command([systemctl, *args], timeout=120)
+    if check and code != 0:
+        raise SetupError(f"systemctl {' '.join(args)} failed: {output.strip()[-400:]}")
+    return code, output
+
+
+# SRTL's folder: .env and docker-compose.stacks.yml -------------------------------
+
+ENV_LINE_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
+
+
+def env_unquote(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return value[1:-1]
+    return re.sub(r"\s+#.*$", "", value)
+
+
+def env_values(text: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        match = ENV_LINE_RE.match(line)
+        if match:
+            values[match.group(1)] = env_unquote(match.group(2))
+    return values
+
+
+def env_set(text: str, key: str, value: str | None) -> str:
+    """Sets, or with None removes, every assignment of key. New keys go at the end, under one header line."""
+    lines = text.splitlines()
+    out: list[str] = []
+    placed = False
+    for line in lines:
+        match = ENV_LINE_RE.match(line)
+        if match and match.group(1) == key:
+            if value is not None and not placed:
+                out.append(f"{key}={value}")
+                placed = True
+            continue
+        out.append(line)
+    if value is not None and not placed:
+        if ENV_HEADER not in out:
+            if out and out[-1].strip():
+                out.append("")
+            out.append(ENV_HEADER)
+        out.append(f"{key}={value}")
+    if value is None and ENV_HEADER in out:
+        index = out.index(ENV_HEADER)
+        following = out[index + 1] if index + 1 < len(out) else ""
+        if not ENV_LINE_RE.match(following):
+            del out[index]
+            # The blank line setup put before the header, when nothing follows any more.
+            if index == len(out) and index > 0 and not out[index - 1].strip():
+                del out[index - 1]
+    return "\n".join(out) + ("\n" if out else "")
+
+
+def compose_file_list(srtl_dir: str, env: dict[str, str]) -> tuple[list[str], str]:
+    separator = env.get("COMPOSE_PATH_SEPARATOR") or ":"
+    current = env.get("COMPOSE_FILE")
+    if current:
+        return [item for item in current.split(separator) if item], separator
+    base = next((name for name in COMPOSE_NAMES if os.path.isfile(os.path.join(srtl_dir, name))), None)
+    if base is None:
+        raise SetupError(f"{srtl_dir} has no compose file ({', '.join(COMPOSE_NAMES)})")
+    files = [base]
+    override = next((name for name in OVERRIDE_NAMES if os.path.isfile(os.path.join(srtl_dir, name))), None)
+    if override:
+        files.append(override)
+    return files, separator
+
+
+def is_stacks_compose(item: str, srtl_dir: str) -> bool:
+    return os.path.normpath(os.path.join(srtl_dir, item)) == os.path.join(srtl_dir, STACKS_COMPOSE)
+
+
+def stacks_compose_text(cfg: Config) -> str:
+    socket_dir = os.path.dirname(cfg.socket)
+    mounts = f"""      - {socket_dir}:{CONTAINER_SOCKET_DIR}:ro
+      - {cfg.secret_file}:{CONTAINER_SECRET}:ro
+"""
+    return (
+        "# Written by srtl-stack-helper setup; removed by srtl-stack-helper uninstall.\n"
+        "# Gives SRTL's api and worker the stack helper's socket and its shared secret.\n"
+        "# Loaded through COMPOSE_FILE in .env. Edits here are replaced by the next setup.\n"
+        "services:\n"
+        f"  api:\n    volumes:\n{mounts}"
+        f"  worker:\n    volumes:\n{mounts}"
+    )
+
+
+def check_srtl_dir(srtl_dir: str) -> tuple[str, int]:
+    if not os.path.isabs(srtl_dir):
+        raise SetupError(f"SRTL's folder must be an absolute path, not {srtl_dir}")
+    srtl_dir = os.path.normpath(srtl_dir)
+    if not os.path.isdir(srtl_dir):
+        raise SetupError(f"{srtl_dir} is not a folder")
+    env_path = os.path.join(srtl_dir, ".env")
+    try:
+        with open(env_path, encoding="utf-8") as handle:
+            env = env_values(handle.read())
+    except FileNotFoundError as error:
+        raise SetupError(f"{env_path} does not exist. Pick the folder with SRTL's docker-compose.yml and .env.") from error
+    compose_file_list(srtl_dir, env)
+    gid = env.get("SRTL_GID", "")
+    if not re.fullmatch(r"[0-9]{1,10}", gid):
+        raise SetupError(f"{env_path} has no numeric SRTL_GID")
+    return srtl_dir, int(gid)
+
+
+def wire_srtl(srtl_dir: str, cfg: Config, manifest: dict[str, Any], changes: Changes) -> bool:
+    """Adds docker-compose.stacks.yml and the .env lines. True when anything changed."""
+    before = changes.changed
+    changes.write(os.path.join(srtl_dir, STACKS_COMPOSE), stacks_compose_text(cfg), 0o644, backup_beside=True)
+    env_path = os.path.join(srtl_dir, ".env")
+    with open(env_path, encoding="utf-8") as handle:
+        text = handle.read()
+    env = env_values(text)
+    files, separator = compose_file_list(srtl_dir, env)
+    if not any(is_stacks_compose(item, srtl_dir) for item in files):
+        files.append(STACKS_COMPOSE)
+    wanted = {"COMPOSE_FILE": separator.join(files), "SRTL_STACKS": "true", "SRTL_STACK_HELPER_SECRET_FILE": CONTAINER_SECRET}
+    socket_name = os.path.basename(cfg.socket)
+    if socket_name != "helper.sock":
+        wanted["SRTL_STACK_HELPER_SOCKET"] = f"{CONTAINER_SOCKET_DIR}/{socket_name}"
+    recorded: dict[str, Any] = manifest.setdefault("env", {})
+    updated = text
+    for key, value in wanted.items():
+        if key not in recorded:
+            recorded[key] = {"before": env.get(key)}
+        recorded[key]["set"] = value
+        if env.get(key) != value:
+            updated = env_set(updated, key, value)
+    if updated != text:
+        mode = stat.S_IMODE(os.stat(env_path).st_mode)
+        gid = os.stat(env_path).st_gid
+        backup = f"{env_path}.pre-stack-helper-{stamp()}"
+        shutil.copy2(env_path, backup)
+        temporary = f"{env_path}.{os.getpid()}.tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(updated)
+        os.chmod(temporary, mode)
+        if os.geteuid() == 0:
+            info = os.stat(env_path)
+            os.chown(temporary, info.st_uid, gid)
+        os.replace(temporary, env_path)
+        changes.changed += 1
+        changes.note(f"  changed  {env_path}: {', '.join(key for key, value in wanted.items() if env.get(key) != value)} (backup: {backup})")
+    else:
+        changes.note(f"  ok       {env_path}")
+    return changes.changed > before
+
+
+def unwire_srtl(srtl_dir: str, manifest: dict[str, Any], changes: Changes) -> bool:
+    before = changes.changed
+    changes.remove(os.path.join(srtl_dir, STACKS_COMPOSE))
+    env_path = os.path.join(srtl_dir, ".env")
+    try:
+        with open(env_path, encoding="utf-8") as handle:
+            text = handle.read()
+    except FileNotFoundError:
+        return changes.changed > before
+    env = env_values(text)
+    recorded: dict[str, Any] = manifest.get("env") or {
+        "COMPOSE_FILE": {"before": None, "set": None},
+        "SRTL_STACKS": {"before": None, "set": "true"},
+        "SRTL_STACK_HELPER_SECRET_FILE": {"before": None, "set": CONTAINER_SECRET},
+    }
+    updated = text
+    restored: list[str] = []
+    for key, record in recorded.items():
+        current = env.get(key)
+        if current is None:
+            continue
+        previous = record.get("before")
+        if key == "COMPOSE_FILE":
+            if current == record.get("set"):
+                value = previous
+            else:
+                separator = env.get("COMPOSE_PATH_SEPARATOR") or ":"
+                items = [item for item in current.split(separator) if item]
+                remaining = [item for item in items if not is_stacks_compose(item, srtl_dir)]
+                value = separator.join(remaining) if len(remaining) != len(items) else current
+            if value != current:
+                updated = env_set(updated, key, value)
+                restored.append(key)
+        elif current == record.get("set"):
+            updated = env_set(updated, key, previous)
+            restored.append(key)
+        else:
+            changes.note(f"  left     {key} in {env_path}: it was changed after setup")
+    if updated != text:
+        backup = f"{env_path}.pre-stack-helper-uninstall-{stamp()}"
+        shutil.copy2(env_path, backup)
+        with open(env_path, "r+", encoding="utf-8") as handle:
+            handle.seek(0)
+            handle.write(updated)
+            handle.truncate()
+        changes.changed += 1
+        changes.note(f"  changed  {env_path}: restored {', '.join(restored)} (backup: {backup})")
+    return changes.changed > before
+
+
+def compose_up(docker: str, srtl_dir: str) -> None:
+    print(f"Applying it: docker compose up -d in {srtl_dir}", flush=True)
+    code = run_streaming([docker, "compose", "up", "-d"], timeout=900, cwd=srtl_dir, log=lambda line: print(f"  {line}", flush=True))
+    if code != 0:
+        raise SetupError(f"docker compose up -d failed in {srtl_dir} (exit {code}). Fix it there and run it again.")
+
+
+# setup ----------------------------------------------------------------------------
+
+
+def config_text(gid: int, tools: dict[str, str]) -> str:
+    lines = [
+        "# srtl-stack-helper settings, written by `srtl-stack-helper setup`. Every key is in",
+        "# config.example.toml and docs/stack-management.md. Check it with: srtl-stack-helper validate-config",
+        "#",
+        "# The stacks are not listed here: manage them in SRTL under Settings > Stacks.",
+        "",
+        "[helper]",
+        "# SRTL_GID: only this group and root can open the socket.",
+        f"socket_group = {gid}",
+        "",
+        "# Compose projects SRTL may add: only those inside these folders. Empty: any project Docker knows.",
+        "allowed_roots = []",
+        "# systemd units SRTL may add besides the .mount and .automount units systemd lists.",
+        "extra_units = []",
+    ]
+    defaults = {
+        "socket": "/run/srtl-stack-helper/helper.sock",
+        "secret_file": "/etc/srtl-stack-helper/secret",
+        "state_dir": "/var/lib/srtl-stack-helper",
+        "docker": "/usr/bin/docker",
+        "systemctl": "/usr/bin/systemctl",
+        "find": "/usr/bin/find",
+        "journalctl": "/usr/bin/journalctl",
+    }
+    extra = [f'{key} = "{value}"' for key, value in tools.items() if defaults.get(key) != value]
+    if extra:
+        lines += ["", *extra]
+    return "\n".join(lines) + "\n"
+
+
+def setup(srtl_dir_arg: str, source: str, restart_srtl: bool) -> int:
+    srtl_dir, gid = check_srtl_dir(srtl_dir_arg)
+    config_path = system_path(DEFAULT_CONFIG)
+    tools = {
+        "socket": system_path("/run/srtl-stack-helper/helper.sock"),
+        "secret_file": system_path(CONFIG_DIR + "/secret"),
+        "state_dir": system_path("/var/lib/srtl-stack-helper"),
+        "docker": find_tool("docker", "/usr/bin/docker"),
+        "systemctl": find_tool("systemctl", "/usr/bin/systemctl"),
+        "find": find_tool("find", "/usr/bin/find"),
+        "journalctl": find_tool("journalctl", "/usr/bin/journalctl"),
+    }
+    code, output = run_command([tools["docker"], "compose", "version"], timeout=30)
+    if code != 0:
+        raise SetupError(f"docker compose does not answer ({output.strip()[:200]}). Install Docker with Compose v2 first.")
+    if not os.path.isfile(tools["systemctl"]):
+        raise SetupError("systemctl was not found: the helper needs systemd")
+
+    try:
+        with open(source, "rb") as handle:
+            data = handle.read()
+    except OSError as error:
+        raise SetupError(f"cannot read {source}: {error.strerror}") from error
+    version, _protocol = helper_version_of(data)
+
+    print(f"Installing srtl-stack-helper {version} for SRTL in {srtl_dir}", flush=True)
+    state_dir_default = tools["state_dir"]
+    changes = Changes(lambda: backups_dir(state_dir_default))
+
+    # The helper itself.
+    helper_path = system_path(HELPER_PATH)
+    try:
+        with open(helper_path, "rb") as handle:
+            installed: bytes | None = handle.read()
+    except FileNotFoundError:
+        installed = None
+    helper_changed = installed != data
+    if helper_changed:
+        if installed is not None:
+            backup = os.path.join(backups_dir(state_dir_default), f"srtl-stack-helper.{stamp()}")
+            with open(backup, "wb") as handle:
+                handle.write(installed)
+            changes.note(f"  changed  {helper_path} (backup: {backup})")
+        else:
+            changes.note(f"  created  {helper_path}")
+        write_executable(helper_path, data)
+        changes.changed += 1
+    else:
+        changes.note(f"  ok       {helper_path}")
+
+    # Config, secret, state.
+    config_dir = os.path.dirname(config_path)
+    os.makedirs(config_dir, mode=0o750, exist_ok=True)
+    if os.path.exists(config_path):
+        changes.note(f"  kept     {config_path}")
+    else:
+        changes.write(config_path, config_text(gid, tools), 0o640)
+    cfg = load_config(config_path)
+    if cfg.socket_group != gid:
+        changes.note(f"  note     socket_group in {config_path} is {cfg.socket_group}, but SRTL_GID is {gid}. SRTL cannot open the socket until they match.")
+    os.makedirs(cfg.state_dir, mode=0o700, exist_ok=True)
+    if os.path.exists(cfg.secret_file):
+        changes.fix_mode(cfg.secret_file, 0o640, gid)
+        changes.note(f"  kept     {cfg.secret_file}")
+    else:
+        changes.write(cfg.secret_file, secrets.token_urlsafe(48) + "\n", 0o640, gid=gid)
+    read_secret(cfg)
+    manifest = read_manifest(cfg.state_dir)
+    manifest["srtlDir"] = srtl_dir
+    manifest["helperVersion"] = version
+
+    # The service.
+    unit_path = system_path(f"{UNIT_DIR}/{HELPER_UNIT}")
+    unit_changed = changes.write(unit_path, HELPER_UNIT_TEXT, 0o644) != "unchanged"
+    if unit_changed:
+        systemctl_run(cfg.systemctl, "daemon-reload")
+    active = run_command([cfg.systemctl, "is-active", HELPER_UNIT], timeout=30)[0] == 0
+    if not active:
+        systemctl_run(cfg.systemctl, "enable", "--now", HELPER_UNIT)
+        changes.note(f"  started  {HELPER_UNIT}")
+    else:
+        systemctl_run(cfg.systemctl, "enable", HELPER_UNIT)
+        if helper_changed or unit_changed:
+            systemctl_run(cfg.systemctl, "restart", HELPER_UNIT)
+            changes.note(f"  restarted {HELPER_UNIT}")
+
+    # SRTL.
+    wired = wire_srtl(srtl_dir, cfg, manifest, changes)
+    write_manifest(cfg.state_dir, manifest)
+    if wired and restart_srtl:
+        compose_up(cfg.docker, srtl_dir)
+    elif wired:
+        print(f"SRTL picks this up at its next `docker compose up -d` in {srtl_dir}.", flush=True)
+
+    print("")
+    print("Done. In SRTL, Stacks is in the sidebar, and Settings > Stacks holds the stack list." if changes.changed else "Nothing to change: the helper and SRTL were already set up.")
+    print("The ordered start at boot stays off. Turn it on with:  srtl-stack-helper boot enable")
+    return 0
+
+
+# boot enable | disable | status --------------------------------------------------
+
+EXEC_PREFIX_RE = re.compile(r"^[-@:+!]*")
+
+
+def unit_exec_starts(text: str) -> list[str | None]:
+    """ExecStart assignments in a unit file's [Service] section, in order. None is a reset (ExecStart=)."""
+    found: list[str | None] = []
+    section = ""
+    pending = ""
+    for raw in text.splitlines():
+        line = pending + raw.strip()
+        if line.endswith("\\"):
+            pending = line[:-1].rstrip() + " "
+            continue
+        pending = ""
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+            continue
+        if section == "Service":
+            key, _, value = line.partition("=")
+            if key.strip() == "ExecStart":
+                value = value.strip()
+                found.append(value or None)
+    return found
+
+
+def docker_exec_start(systemctl: str) -> tuple[str, list[str]]:
+    """Docker's ExecStart as systemd would use it without our drop-in, and the files it came from."""
+    code, output = run_command([systemctl, "show", "docker.service", "-p", "FragmentPath", "-p", "DropInPaths"], timeout=30)
+    if code != 0:
+        raise SetupError(f"systemctl show docker.service failed: {output.strip()[:200]}")
+    props = dict(line.partition("=")[::2] for line in output.splitlines() if "=" in line)
+    fragment = props.get("FragmentPath", "").strip()
+    if not fragment:
+        raise SetupError("docker.service is not installed as a systemd unit")
+    files = [fragment] + [path for path in props.get("DropInPaths", "").split() if os.path.basename(path) != DOCKER_DROPIN]
+    commands: list[str] = []
+    sources: list[str] = []
+    for path in files:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError as error:
+            raise SetupError(f"cannot read {path}: {error.strerror}") from error
+        for value in unit_exec_starts(text):
+            if value is None:
+                commands = []
+            else:
+                commands.append(value)
+            sources.append(path)
+    if len(commands) != 1:
+        raise SetupError(f"docker.service has {len(commands)} ExecStart lines; expected one that runs dockerd")
+    return commands[0], sorted(set(sources))
+
+
+def dockerd_of(exec_start: str) -> str:
+    program = EXEC_PREFIX_RE.sub("", exec_start.split()[0]) if exec_start.split() else ""
+    if os.path.basename(program) != "dockerd" or not os.path.isabs(program):
+        raise SetupError(f"docker.service does not start dockerd directly ({exec_start[:200]}); add --restart=false to it by hand")
+    return program
+
+
+def dropin_text(exec_start: str) -> str:
+    return (
+        "# Written by `srtl-stack-helper boot enable`; removed by `srtl-stack-helper boot disable`.\n"
+        "# Docker starts no containers by itself when it comes up, so srtl-stack-boot.service can\n"
+        "# start them in order. A container that crashes is still restarted by its restart policy.\n"
+        "# Run `srtl-stack-helper boot enable` again if a Docker upgrade changes docker.service.\n"
+        "[Service]\n"
+        "ExecStart=\n"
+        f"ExecStart={exec_start} --restart=false\n"
+    )
+
+
+def boot_command(cfg: Config, action: str) -> int:
+    dropin_path = system_path(f"{UNIT_DIR}/docker.service.d/{DOCKER_DROPIN}")
+    unit_path = system_path(f"{UNIT_DIR}/{BOOT_UNIT}")
+    changes = Changes(lambda: backups_dir(cfg.state_dir))
+    manifest = read_manifest(cfg.state_dir)
+    if action == "status":
+        enabled = run_command([cfg.systemctl, "is-enabled", BOOT_UNIT], timeout=30)
+        print(f"ordered start at boot: {'on' if enabled[0] == 0 else 'off'} ({BOOT_UNIT} {enabled[1].strip() or 'not installed'})")
+        try:
+            exec_start, _sources = docker_exec_start(cfg.systemctl)
+        except SetupError as error:
+            print(f"docker.service: {error}")
+            return 1
+        if "--restart=false" in exec_start.split():
+            print("docker.service starts dockerd with --restart=false without the helper's drop-in")
+        elif os.path.exists(dropin_path):
+            with open(dropin_path, encoding="utf-8") as handle:
+                current = handle.read() == dropin_text(exec_start)
+            print(f"{dropin_path}: {'matches docker.service' if current else 'out of date: run srtl-stack-helper boot enable again'}")
+        else:
+            print("Docker starts containers by itself at boot (no --restart=false)")
+        print(f"auto-start of the stacks: {'on' if StateStore(cfg.state_dir).read()['autostart'] else 'off'}")
+        return 0
+
+    if action == "enable":
+        exec_start, sources = docker_exec_start(cfg.systemctl)
+        if "--restart=false" in exec_start.split():
+            changes.note(f"  ok       docker.service already runs dockerd with --restart=false ({', '.join(sources)})")
+            changes.remove(dropin_path)
+        else:
+            dockerd = dockerd_of(exec_start)
+            code, output = run_command([dockerd, "--help"], timeout=30)
+            if "--restart" not in output:
+                raise SetupError(f"{dockerd} has no --restart flag (exit {code}). This Docker version cannot hold its containers at boot, so the ordered start stays off.")
+            changes.write(dropin_path, dropin_text(exec_start), 0o644)
+        changes.write(unit_path, BOOT_UNIT_TEXT, 0o644)
+        systemctl_run(cfg.systemctl, "daemon-reload")
+        systemctl_run(cfg.systemctl, "enable", BOOT_UNIT)
+        manifest["boot"] = True
+        write_manifest(cfg.state_dir, manifest)
+        print("")
+        print("The ordered start at boot is on. It takes effect at the next boot; nothing was restarted now.")
+        print("Undo it with:  srtl-stack-helper boot disable")
+        return 0
+
+    # disable
+    systemctl_run(cfg.systemctl, "disable", BOOT_UNIT, check=False)
+    removed = changes.remove(unit_path)
+    removed = changes.remove(dropin_path) or removed
+    with contextlib.suppress(OSError):
+        os.rmdir(os.path.dirname(dropin_path))  # only when nothing else is in it
+    if removed:
+        systemctl_run(cfg.systemctl, "daemon-reload")
+    manifest.pop("boot", None)
+    if os.path.isdir(cfg.state_dir):
+        write_manifest(cfg.state_dir, manifest)
+    print("")
+    print("The ordered start at boot is off. Docker starts containers by itself again from the next time it starts." if removed else "The ordered start at boot was already off.")
+    return 0
+
+
+# uninstall ---------------------------------------------------------------------
+
+
+def uninstall(config_path: str, srtl_dir_arg: str | None, keep_settings: bool, restart_srtl: bool) -> int:
+    try:
+        cfg: Config | None = load_config(config_path)
+    except ConfigError:
+        cfg = None
+    state_dir = cfg.state_dir if cfg else system_path("/var/lib/srtl-stack-helper")
+    systemctl = cfg.systemctl if cfg else find_tool("systemctl", "/usr/bin/systemctl")
+    docker = cfg.docker if cfg else find_tool("docker", "/usr/bin/docker")
+    manifest = read_manifest(state_dir) if os.path.isdir(state_dir) else {}
+    srtl_dir = srtl_dir_arg or manifest.get("srtlDir")
+    changes = Changes(lambda: backups_dir(state_dir))
+    print("Removing srtl-stack-helper", flush=True)
+
+    if srtl_dir:
+        srtl_dir = os.path.normpath(srtl_dir)
+        if unwire_srtl(srtl_dir, manifest, changes) and restart_srtl:
+            compose_up(docker, srtl_dir)
+    else:
+        print("  skipped  SRTL's folder is not known: pass --srtl-dir to take the helper out of SRTL's .env too")
+
+    systemctl_run(systemctl, "disable", "--now", BOOT_UNIT, check=False)
+    systemctl_run(systemctl, "disable", "--now", HELPER_UNIT, check=False)
+    changes.remove(system_path(f"{UNIT_DIR}/{BOOT_UNIT}"))
+    changes.remove(system_path(f"{UNIT_DIR}/docker.service.d/{DOCKER_DROPIN}"))
+    with contextlib.suppress(OSError):
+        os.rmdir(system_path(f"{UNIT_DIR}/docker.service.d"))  # only when nothing else is in it
+    changes.remove(system_path(f"{UNIT_DIR}/{HELPER_UNIT}"))
+    systemctl_run(systemctl, "daemon-reload", check=False)
+
+    socket = cfg.socket if cfg else system_path("/run/srtl-stack-helper/helper.sock")
+    changes.remove(socket)
+    with contextlib.suppress(OSError):
+        os.rmdir(os.path.dirname(socket))
+    if keep_settings:
+        print(f"  kept     {system_path(CONFIG_DIR)} and {state_dir}")
+    else:
+        for path in (system_path(CONFIG_DIR), state_dir):
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+                print(f"  removed  {path}")
+    changes.remove(system_path(HELPER_PATH))
+    print("")
+    print("srtl-stack-helper is removed. If another tool ordered the stacks at boot before, enable it again.")
+    return 0
+
+
 # --------------------------------------------------------------------------- command line
 
 
@@ -2394,9 +3275,46 @@ def print_candidates(cfg: Config, as_json: bool) -> int:
     return 0
 
 
+def install_command(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0 and not os.environ.get("SRTL_STACK_HELPER_ROOT"):
+        print(f"{args.command} must run as root (sudo)", file=sys.stderr)
+        return 77
+    try:
+        if args.command == "setup":
+            return setup(args.srtl_dir, args.source or os.path.realpath(__file__), not args.no_restart)
+        if args.command == "uninstall":
+            if not args.yes:
+                if not sys.stdin.isatty():
+                    print("uninstall asks first; pass --yes to run it without a terminal", file=sys.stderr)
+                    return 64
+                answer = input("Remove srtl-stack-helper, its services and SRTL's wiring to it? [y/N] ")
+                if answer.strip().lower() not in ("y", "yes"):
+                    print("nothing removed")
+                    return 1
+            return uninstall(args.config, args.srtl_dir, args.keep_settings, not args.no_restart)
+        cfg = load_config(args.config)
+        if args.command == "boot":
+            return boot_command(cfg, args.change)
+        result = self_update(args.release, cfg.state_dir, allow_downgrade=args.allow_downgrade)
+        if not result["updated"]:
+            print(f"srtl-stack-helper {HELPER_VERSION} is already the helper of that release")
+            return 0
+        print(f"srtl-stack-helper updated: {result['from']} -> {result['to']}")
+        if run_command([cfg.systemctl, "is-active", HELPER_UNIT], timeout=30)[0] == 0:
+            systemctl_run(cfg.systemctl, "restart", HELPER_UNIT)
+            print(f"restarted {HELPER_UNIT}")
+        return 0
+    except RequestError as error:
+        print(error.message, file=sys.stderr)
+        return 1
+    except (SetupError, ConfigError) as error:
+        print(f"{args.command}: {error}", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="srtl-stack-helper", description="Fixed stack actions for the stacks in the helper's stack list.")
-    parser.add_argument("--config", default=os.environ.get("SRTL_STACK_HELPER_CONFIG", DEFAULT_CONFIG), help=f"config file (default {DEFAULT_CONFIG})")
+    parser.add_argument("--config", default=os.environ.get("SRTL_STACK_HELPER_CONFIG") or system_path(DEFAULT_CONFIG), help=f"config file (default {DEFAULT_CONFIG})")
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
     commands.add_parser("serve", help="listen on the socket for SRTL (what srtl-stack-helper.service runs)")
     status = commands.add_parser("status", help="every stack, its containers and health")
@@ -2407,7 +3325,8 @@ def main(argv: list[str] | None = None) -> int:
         sub.add_argument("stack")
     commands.add_parser("up-all", help="start every stack in order")
     commands.add_parser("down-all", help="stop every stack in reverse order (SRTL's own stack stays up)")
-    commands.add_parser("boot", help="the boot start: ordered, or SRTL only when auto-start is off or the boot is held")
+    boot = commands.add_parser("boot", help="the boot start (what srtl-stack-boot.service runs); 'enable', 'disable' or 'status' manage the ordered start at boot")
+    boot.add_argument("change", nargs="?", choices=("enable", "disable", "status"))
     autostart = commands.add_parser("autostart", help="show or set auto-start at boot")
     autostart.add_argument("value", nargs="?", choices=("on", "off"))
     hold = commands.add_parser("hold-next-boot", help="show, or hold the next boot with 'on' (only SRTL starts); 'off' cancels the hold")
@@ -2425,12 +3344,26 @@ def main(argv: list[str] | None = None) -> int:
     candidates.add_argument("--json", action="store_true")
     commands.add_parser("validate-config", help="check the config file, the secret file and the stack list")
     commands.add_parser("version", help="the helper's version and protocol")
+    setup_parser = commands.add_parser("setup", help="install or repair the helper and connect SRTL to it (the installer runs this)")
+    setup_parser.add_argument("--srtl-dir", required=True, help="the folder with SRTL's docker-compose.yml and .env")
+    setup_parser.add_argument("--source", default=None, help="the helper file to install (default: this one)")
+    setup_parser.add_argument("--no-restart", action="store_true", help="do not run docker compose up -d for SRTL")
+    self_update_parser = commands.add_parser("self-update", help="replace the helper with the one from an SRTL release, checked against its sha256")
+    self_update_parser.add_argument("release", nargs="?", default="latest", help="SRTL's version, such as 0.1.7 or 0.1.7-beta.1 (default: the latest stable release)")
+    self_update_parser.add_argument("--allow-downgrade", action="store_true")
+    uninstall_parser = commands.add_parser("uninstall", help="remove the helper, its services, the boot drop-in and SRTL's wiring")
+    uninstall_parser.add_argument("--srtl-dir", default=None, help="SRTL's folder, when setup did not record it")
+    uninstall_parser.add_argument("--keep-settings", action="store_true", help=f"keep {CONFIG_DIR} and the state folder (the stack list)")
+    uninstall_parser.add_argument("--no-restart", action="store_true", help="do not run docker compose up -d for SRTL")
+    uninstall_parser.add_argument("--yes", action="store_true", help="do not ask first")
     args = parser.parse_args(argv)
 
     command = args.command
     if command == "version":
         print(f"srtl-stack-helper {HELPER_VERSION} (protocol {PROTOCOL_VERSION})")
         return 0
+    if command in ("setup", "uninstall", "self-update") or (command == "boot" and args.change):
+        return install_command(args)
     try:
         cfg = load_config(args.config)
     except ConfigError as error:

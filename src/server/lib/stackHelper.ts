@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import net from "node:net";
 import type { StackSettings } from "../config";
-import type { StackAction, StackBootSettings, StackCandidates, StackDefinitionInput, StackHelperProblem, StackHelperStatus, StackList, StackLogs, StackOperationPage, StackOperationSummary, StackStats } from "../../shared/stacks";
+import type { StackAction, StackBootSettings, StackCandidates, StackDefinitionInput, StackHelperProblem, StackHelperStatus, StackHelperUpdateResult, StackList, StackLogs, StackOperationPage, StackOperationSummary, StackStats } from "../../shared/stacks";
 
 /** One line of JSON each way; the helper refuses a request larger than 256 KiB. */
 const maxResponseBytes = 8 * 1024 * 1024;
@@ -10,7 +10,7 @@ const minimumSecretLength = 32;
  * The actions every helper knows go out as protocol 1, so an older helper still answers them and its
  * status says which version it is. Only the stack list actions need protocol 2.
  */
-const protocol2Actions = new Set(["list-stacks", "stack-candidates", "save-stacks"]);
+const protocol2Actions = new Set(["list-stacks", "stack-candidates", "save-stacks", "helper-update"]);
 
 /** Why a call to the helper did not get an answer, in words fit for the Stacks page. */
 export class StackHelperError extends Error {
@@ -33,7 +33,8 @@ type HelperRequest =
   | { action: "logs"; stack: string; container?: string; lines: number }
   | { action: "stats" }
   | { action: "list-stacks" | "stack-candidates" }
-  | { action: "save-stacks"; stacks: StackDefinitionInput[]; revision: string };
+  | { action: "save-stacks"; stacks: StackDefinitionInput[]; revision: string }
+  | { action: "helper-update"; version: string };
 
 export interface StackHelper {
   status(): Promise<StackHelperStatus>;
@@ -54,6 +55,11 @@ export interface StackHelper {
   stackCandidates(): Promise<StackCandidates>;
   /** Replaces the stack list. The helper checks every stack against what it found on the host. */
   saveStacks(stacks: StackDefinitionInput[], revision: string): Promise<StackList>;
+  /**
+   * Asks the helper to replace itself with the helper of SRTL's own release. Only the version goes: the helper
+   * downloads from its fixed release location, checks the sha256 and restarts through systemd.
+   */
+  updateHelper(appVersion: string): Promise<StackHelperUpdateResult>;
 }
 
 /**
@@ -120,6 +126,11 @@ export class SocketStackHelper implements StackHelper {
 
   saveStacks(stacks: StackDefinitionInput[], revision: string): Promise<StackList> {
     return this.call<StackList>({ action: "save-stacks", stacks, revision }, 60_000);
+  }
+
+  updateHelper(appVersion: string): Promise<StackHelperUpdateResult> {
+    // Downloads from the release page: allow for a slow link.
+    return this.call<StackHelperUpdateResult>({ action: "helper-update", version: appVersion }, 120_000);
   }
 
   private async secret(): Promise<string> {

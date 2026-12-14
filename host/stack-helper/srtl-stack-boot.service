@@ -1,8 +1,8 @@
 # /etc/systemd/system/srtl-stack-boot.service
 # Starts the stacks after a boot: SRTL's own stack first, then the gates in
 # order, then the rest. Only SRTL's own stack when auto-start is off or the
-# boot is held. Pair it with the Docker drop-in in
-# docker-no-autostart.conf, or Docker starts every container itself first.
+# boot is held. `srtl-stack-helper boot enable` installs it together with the
+# Docker drop-in, without which Docker starts every container itself first.
 [Unit]
 Description=Ordered stack start (srtl-stack-helper)
 Documentation=https://github.com/ramphex/SRTL-Manager/blob/main/docs/stack-management.md
