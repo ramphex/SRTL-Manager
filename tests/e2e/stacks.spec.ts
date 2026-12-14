@@ -1,8 +1,9 @@
 import { expect, test, type Page } from "@playwright/test";
-import type { StackOperationPage, StackRecord, StacksState } from "../../src/shared/stacks";
+import type { StackLogs, StackOperationPage, StackRecord, StacksState, StackStats } from "../../src/shared/stacks";
 
 const baseUrl = process.env.SRTL_E2E_BASE_URL;
 test.skip(!baseUrl, "Set SRTL_E2E_BASE_URL to run browser checks.");
+test.use({ timezoneId: "America/New_York", locale: "en-US" });
 
 function stack(name: string, label: string, overrides: Partial<StackRecord> = {}): StackRecord {
   return {
@@ -46,14 +47,31 @@ function state(overrides: Partial<StacksState> = {}): StacksState {
   };
 }
 
+const gib = 1024 ** 3;
+
+function stats(): StackStats {
+  return {
+    checkedAt: now,
+    docker: true,
+    host: { memoryTotalBytes: 16 * gib, memoryUsedBytes: 6 * gib, swapTotalBytes: 4 * gib, swapUsedBytes: gib },
+    stacks: [
+      { name: "remote", cpuPercent: 0.4, memoryBytes: 64 * 1024 ** 2, memoryLimitBytes: null, containers: [{ name: "remote-1", cpuPercent: 0.4, memoryBytes: 64 * 1024 ** 2, memoryLimitBytes: null }] },
+      { name: "media", cpuPercent: 12.4, memoryBytes: 256 * 1024 ** 2, memoryLimitBytes: 2 * gib, containers: [{ name: "media-1", cpuPercent: 12.4, memoryBytes: 256 * 1024 ** 2, memoryLimitBytes: 2 * gib }] },
+      { name: "srtl", cpuPercent: null, memoryBytes: null, memoryLimitBytes: null, containers: [] }
+    ]
+  };
+}
+
 interface MockOptions {
   stacks?: StacksState;
+  stats?: StackStats;
   features?: boolean;
   impact?: { runningCopies: number; pausedJobs: Array<{ id: number; type: string }>; activeStreams: number | null };
 }
 
 async function mockApi(page: Page, options: MockOptions = {}) {
   const posts: Array<{ path: string; body: unknown }> = [];
+  const logReads: string[] = [];
   let operationPolls = 0;
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
@@ -71,7 +89,26 @@ async function mockApi(page: Page, options: MockOptions = {}) {
       const release = { latestVersion: "0.1.5-beta.7", updateAvailable: false, status: "up_to_date", releaseUrl: null };
       body = { currentVersion: "0.1.5-beta.7", currentChannel: "beta", currentChannelLabel: "Beta", stable: { ...release, channel: "stable" }, beta: { ...release, channel: "beta" }, ...release };
     } else if (url.pathname === "/api/stacks") body = options.stacks ?? state();
-    else if (url.pathname === "/api/stacks/impact") body = options.impact ?? { runningCopies: 0, pausedJobs: [], activeStreams: 0 };
+    else if (url.pathname === "/api/stacks/stats") body = options.stats ?? stats();
+    else if (method === "GET" && /^\/api\/stacks\/[a-z0-9-]+\/logs$/.test(url.pathname)) {
+      const name = url.pathname.split("/")[3]!;
+      const containers = (options.stacks ?? state()).status!.stacks.find((item) => item.name === name)!.containers.map((item) => item.name);
+      const chosen = url.searchParams.get("container") ?? containers[0]!;
+      logReads.push(`${name} ${chosen} ${url.searchParams.get("lines")}`);
+      const logs: StackLogs = {
+        stack: name,
+        container: chosen,
+        containers,
+        lines: [
+          { at: "2026-12-14T16:00:00.000Z", text: `${chosen} started` },
+          { at: "2026-12-14T16:00:05.000Z", text: `read ${logReads.length}` },
+          { at: null, text: `a very long line without a time ${"x".repeat(300)}` }
+        ],
+        truncated: false,
+        checkedAt: now
+      };
+      body = logs;
+    } else if (url.pathname === "/api/stacks/impact") body = options.impact ?? { runningCopies: 0, pausedJobs: [], activeStreams: 0 };
     else if (url.pathname.startsWith("/api/stacks/operations/")) {
       operationPolls = Number(url.searchParams.get("since") ?? 0) + 1;
       const page: StackOperationPage = {
@@ -96,7 +133,7 @@ async function mockApi(page: Page, options: MockOptions = {}) {
     } else if (method === "GET") body = [];
     await route.fulfill({ status, json: body });
   });
-  return posts;
+  return Object.assign(posts, { logReads });
 }
 
 test("lists stacks with their containers, images and boot settings", async ({ page }) => {
@@ -201,4 +238,80 @@ test("fits a phone screen without horizontal scrolling", async ({ page }) => {
   await expect(page.getByRole("table", { name: "Stacks" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Stop all" })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});
+
+function withTwoSrtlContainers(): StacksState {
+  const base = state();
+  const srtl = base.status!.stacks.find((item) => item.name === "srtl")!;
+  srtl.containers = [
+    { service: "api", name: "srtl-api-1", status: "running", health: "healthy", exitCode: null, image: "example/srtl:latest", startedAt: null, newerImage: false, updateNote: null },
+    { service: "worker", name: "srtl-worker-1", status: "running", health: null, exitCode: null, image: "example/srtl:latest", startedAt: null, newerImage: false, updateNote: null }
+  ];
+  return base;
+}
+
+test("shows CPU and memory per stack and container, and the host's memory and swap", async ({ page }) => {
+  await mockApi(page);
+  await page.goto(`${baseUrl}/stacks`);
+  const host = page.getByLabel("Host memory");
+  await expect(host).toContainText("Memory 6.00 GB of 16.0 GB");
+  await expect(host).toContainText("Swap 1.00 GB of 4.00 GB");
+  const mediaRow = page.getByRole("table", { name: "Stacks" }).locator("tbody tr").filter({ hasText: "Media server" });
+  await expect(mediaRow.locator(".stack-usage")).toHaveCount(2);
+  await expect(mediaRow.locator(".stack-usage").first()).toHaveText("12%256.0 MB of 2.00 GB");
+  const srtlRow = page.getByRole("table", { name: "Stacks" }).locator("tbody tr").filter({ hasText: "Runs SRTL" });
+  await expect(srtlRow.locator("td").nth(2)).toHaveText("-");
+});
+
+test("warns when the host is short of memory", async ({ page }) => {
+  const tight = stats();
+  tight.host = { memoryTotalBytes: 16 * gib, memoryUsedBytes: 15 * gib, swapTotalBytes: 4 * gib, swapUsedBytes: 3 * gib };
+  await mockApi(page, { stats: tight });
+  await page.goto(`${baseUrl}/stacks`);
+  await expect(page.getByLabel("Host memory")).toHaveClass(/is-tight/);
+});
+
+test("opens a stack's logs without a password, switches containers, refreshes and auto-refreshes", async ({ page }) => {
+  const mock = await mockApi(page, { stacks: withTwoSrtlContainers() });
+  await page.goto(`${baseUrl}/stacks`);
+  const srtlRow = page.getByRole("table", { name: "Stacks" }).locator("tbody tr").filter({ hasText: "Runs SRTL" });
+  await srtlRow.getByRole("button", { name: "Logs" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  const view = page.getByRole("region", { name: "Logs · SRTL" });
+  const log = view.getByLabel("Logs of srtl-api-1");
+  // 16:00 UTC is 11:00 in US Eastern.
+  await expect(log).toContainText("12/14, 11:00:00  srtl-api-1 started");
+  await expect(log).toContainText("a very long line without a time");
+  await view.getByLabel("Container").selectOption("srtl-worker-1");
+  await expect(view.getByLabel("Logs of srtl-worker-1")).toContainText("srtl-worker-1 started");
+  await view.getByLabel("Lines").selectOption("2000");
+  await expect.poll(() => mock.logReads.at(-1)).toBe("srtl srtl-worker-1 2000");
+  const beforeRefresh = mock.logReads.length;
+  await view.getByRole("button", { name: "Refresh" }).click();
+  await expect.poll(() => mock.logReads.length).toBe(beforeRefresh + 1);
+  await view.getByRole("checkbox", { name: "Auto-refresh" }).check();
+  const beforeAuto = mock.logReads.length;
+  await expect.poll(() => mock.logReads.length, { timeout: 10_000 }).toBeGreaterThanOrEqual(beforeAuto + 2);
+  await view.getByRole("button", { name: "Close" }).click();
+  await expect(view).toHaveCount(0);
+  const afterClose = mock.logReads.length;
+  await page.waitForTimeout(3_500);
+  expect(mock.logReads.length).toBe(afterClose);
+  expect(mock).toHaveLength(0);
+});
+
+test("shows logs and usage on a phone screen without horizontal scrolling", async ({ page }) => {
+  await mockApi(page, { stacks: withTwoSrtlContainers() });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${baseUrl}/stacks`);
+  await expect(page.getByLabel("Host memory")).toBeVisible();
+  const srtlRow = page.getByRole("table", { name: "Stacks" }).locator("tbody tr").filter({ hasText: "Runs SRTL" });
+  await srtlRow.getByRole("button", { name: "Logs" }).click();
+  const view = page.getByRole("region", { name: "Logs · SRTL" });
+  await expect(view.getByLabel("Logs of srtl-api-1")).toContainText("srtl-api-1 started");
+  await expect(view.getByRole("button", { name: "Refresh" })).toBeVisible();
+  await expect(view.getByRole("checkbox", { name: "Auto-refresh" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  const box = await view.getByLabel("Logs of srtl-api-1").boundingBox();
+  expect(box!.x + box!.width).toBeLessThanOrEqual(390);
 });

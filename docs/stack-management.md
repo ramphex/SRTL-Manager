@@ -29,6 +29,15 @@ with the same actions.
     database.
   - **Hold next boot:** the same, for the next boot only. The boot then clears the
     hold.
+- **Logs.** The last lines of any container of a stack, or of a systemd stack's
+  unit, with a container picker, a refresh button and an optional refresh every
+  few seconds. 200 lines by default, 2,000 at most, and at most 512 KiB from the
+  end of the log. Reading logs is not an action: no password, no audit entry.
+- **CPU and memory.** Per container and per stack: CPU (percent of one core, so
+  a busy stack can pass 100%), memory used, and the memory limit when there is
+  one. For a systemd stack, its unit's accounting. The host's memory and swap
+  use sit at the top. Figures come from one `docker stats --no-stream` call for
+  all containers, refreshed every 10 seconds while the page is open.
 - **Pause.** While a stack SRTL depends on is down, or is about to be stopped,
   restarted or updated, SRTL pauses its scans, audits, copies, purges and
   restores. A missing mount is then never read as missing files. SRTL also
@@ -214,7 +223,8 @@ error, not a silent default. See
 | `socket_group` | none | Group name or number allowed to open the socket: SRTL's `SRTL_GID`. |
 | `secret_file` | `/etc/srtl-stack-helper/secret` | At least 32 characters. The helper refuses to serve if others can read it. |
 | `state_dir` | `/var/lib/srtl-stack-helper` | Boot settings, the update check results, the lock. |
-| `docker`, `systemctl`, `find` | `/usr/bin/...` | Full paths. `validate-config` checks they exist. |
+| `docker`, `systemctl`, `journalctl`, `find` | `/usr/bin/...` | Full paths. `validate-config` checks they exist (`systemctl` and `journalctl` only with a systemd stack). |
+| `meminfo` | `/proc/meminfo` | Where the host's memory and swap figures come from. |
 | `step_limit` | `600` | Seconds one stack may take to come up in an ordered start. |
 | `poll` | `5` | Seconds between checks. |
 | `retry_start` | `30` | Seconds between attempts to start something still down. |
@@ -252,8 +262,13 @@ srtl-stack-helper boot                     what srtl-stack-boot.service runs
 srtl-stack-helper autostart [on|off]
 srtl-stack-helper hold-next-boot [on|off]
 srtl-stack-helper check-updates
+srtl-stack-helper logs STACK [--container NAME] [--lines N]
+                                           read-only; N is 1 to 2000, default 200
+srtl-stack-helper stats [--json]           read-only; CPU and memory, host memory and swap
 srtl-stack-helper validate-config
 ```
+
+`logs` prints times in the host's time zone.
 
 Exit codes:
 
@@ -274,10 +289,15 @@ actions from SRTL, and `journalctl -u srtl-stack-boot` for the boot.
   - The secret is checked first, in constant time. Then the request must match
     one action exactly: unknown fields, unknown stacks and unknown actions are
     refused.
+  - **Logs** take only a stack name, a line count from 1 to 2,000, and
+    optionally a container name, which must be one of that stack's own
+    containers (or its unit). The helper keeps at most 512 KiB from the end of
+    the output and strips terminal colour and control codes.
 - **SRTL side.**
   - The routes sit under `/api/stacks`. They exist only with `SRTL_STACKS=true`
     and need the `stacks.manage` permission: owners and admins.
-  - Every action and boot change needs the account's password again. A wrong
+  - Every action and boot change needs the account's password again. Reading
+    logs and CPU and memory figures does not. A wrong
     password is recorded in Settings > User settings > Security activity.
   - Actions are rate limited and recorded in the action audit.
 - **Updates.** The newer-image check asks each image's registry anonymously for

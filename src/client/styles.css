@@ -9353,7 +9353,7 @@ button.danger-button:hover:not(:disabled) {
 
 /* Stacks page */
 .stack-table-scroll { position: relative; }
-.stack-table-scroll table { min-width: 720px; }
+.stack-table-scroll table { min-width: 840px; }
 .stack-name { color: var(--text-strong); display: block; font-size: 13px; }
 .stack-problem { color: var(--warn) !important; }
 .stack-muted { color: var(--muted); }
@@ -9367,6 +9367,15 @@ button.danger-button:hover:not(:disabled) {
 .stack-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
 .stack-actions button { font-size: 12px; min-height: 30px; padding: 4px 10px; }
 .stack-log { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; line-height: 1.5; margin: 0; max-height: 320px; overflow: auto; padding: 10px 12px; white-space: pre-wrap; word-break: break-word; }
+.stack-log-tall { max-height: 480px; min-height: 160px; }
+.stack-log-controls { align-items: flex-end; display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.stack-log-controls label { display: grid; font-size: 12px; gap: 4px; min-width: 0; }
+.stack-log-controls select { max-width: 100%; min-width: 0; }
+.stack-log-controls .stack-log-auto { align-items: center; display: flex; gap: 6px; min-height: 32px; }
+.stack-log-controls button { font-size: 12px; min-height: 32px; padding: 4px 10px; }
+.stack-usage { color: var(--muted); display: inline-flex; flex-wrap: wrap; font-size: 12px; font-variant-numeric: tabular-nums; gap: 2px 8px; white-space: nowrap; }
+.stack-host-usage { color: var(--muted); display: flex; flex-wrap: wrap; font-size: 12px; font-variant-numeric: tabular-nums; gap: 4px 16px; margin: 0 0 8px; }
+.stack-host-usage.is-tight { color: var(--warn); }
 .stack-impact { display: grid; gap: 4px; }
 .stack-impact p { align-items: flex-start; display: flex; gap: 6px; margin: 0; }
 .stack-impact svg { flex: none; margin-top: 3px; }

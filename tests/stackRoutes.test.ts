@@ -99,7 +99,7 @@ describe("stack routes", () => {
 
   it("need a signed-in admin", async () => {
     const h = await setup();
-    for (const [method, url] of [["GET", "/api/stacks"], ["GET", "/api/stacks/impact"], ["POST", "/api/stacks/media/restart"], ["POST", "/api/stacks/ordered-stop"], ["PUT", "/api/stacks/boot"]] as const) {
+    for (const [method, url] of [["GET", "/api/stacks"], ["GET", "/api/stacks/impact"], ["GET", "/api/stacks/stats"], ["GET", "/api/stacks/media/logs"], ["POST", "/api/stacks/media/restart"], ["POST", "/api/stacks/ordered-stop"], ["PUT", "/api/stacks/boot"]] as const) {
       expect((await h.app.app.inject({ method, url, payload: method === "GET" ? undefined : { password } })).statusCode, `${method} ${url}`).toBe(401);
     }
     expect(h.helper.changes()).toEqual([]);
@@ -309,6 +309,58 @@ describe("stack routes", () => {
     const response = await call(h, "POST", "/api/stacks/updates/check");
     expect(response.statusCode).toBe(200);
     expect(h.helper.changes()).toEqual([{ action: "check-updates" }]);
+  });
+
+  it("read a stack's logs without a password, a hold or an audit entry", async () => {
+    const h = await setup();
+    h.helper.stacks[2]!.containers = [
+      { service: "server", name: "media-server-1", status: "running", health: null, exitCode: null, image: null, startedAt: null, newerImage: null, updateNote: null },
+      { service: "helper", name: "media-helper-1", status: "running", health: null, exitCode: null, image: null, startedAt: null, newerImage: null, updateNote: null }
+    ];
+    const first = await call(h, "GET", "/api/stacks/media/logs");
+    expect(first.statusCode).toBe(200);
+    expect(first.headers["cache-control"]).toBe("no-store");
+    expect(first.json()).toMatchObject({ container: "media-server-1", containers: ["media-server-1", "media-helper-1"] });
+    expect((await call(h, "GET", "/api/stacks/media/logs?container=media-helper-1&lines=2000")).json()).toMatchObject({ container: "media-helper-1" });
+    expect(h.helper.calls.filter((item) => item.action === "logs")).toEqual([
+      { action: "logs", stack: "media", container: null, lines: 200 },
+      { action: "logs", stack: "media", container: "media-helper-1", lines: 2000 }
+    ]);
+    expect(h.helper.changes()).toEqual([]);
+    expect(await readStackHold(h.app.database.db)).toBeNull();
+    expect(await listActionAudit(h.app.database.db)).toEqual([]);
+  });
+
+  it("refuse log reads outside the limits before asking the helper, and pass on an unknown container", async () => {
+    const h = await setup();
+    for (const url of [
+      "/api/stacks/media/logs?lines=0",
+      "/api/stacks/media/logs?lines=2001",
+      "/api/stacks/media/logs?lines=ten",
+      "/api/stacks/media/logs?container=..%2Fx",
+      "/api/stacks/media/logs?container=a%20b",
+      "/api/stacks/media/logs?follow=1",
+      "/api/stacks/Media/logs"
+    ]) {
+      expect((await call(h, "GET", url)).statusCode, url).toBe(400);
+    }
+    expect(h.helper.calls.filter((item) => item.action === "logs")).toEqual([]);
+    h.helper.stacks[2]!.containers = [{ service: "server", name: "media-server-1", status: "running", health: null, exitCode: null, image: null, startedAt: null, newerImage: null, updateNote: null }];
+    const unknown = await call(h, "GET", "/api/stacks/media/logs?container=srtl-api-1");
+    expect(unknown.statusCode).toBe(404);
+    expect(unknown.json()).toMatchObject({ code: "unknown_container" });
+    expect((await call(h, "GET", "/api/stacks/nope/logs")).statusCode).toBe(404);
+  });
+
+  it("report CPU and memory, and say when the helper does not answer", async () => {
+    const h = await setup();
+    const stats = await call(h, "GET", "/api/stacks/stats");
+    expect(stats.statusCode).toBe(200);
+    expect(stats.json()).toMatchObject({ docker: true, host: { memoryTotalBytes: 16 * 1024 ** 3 }, stacks: [{ name: "nas" }, { name: "remote" }, { name: "media" }, { name: "srtl" }] });
+    h.helper.failWith = new StackHelperError("unreachable", "The stack helper is not running.");
+    const down = await call(h, "GET", "/api/stacks/stats");
+    expect(down.statusCode).toBe(503);
+    expect(h.helper.changes()).toEqual([]);
   });
 
   it("clear a hold left behind once the helper is idle", async () => {

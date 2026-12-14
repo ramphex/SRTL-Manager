@@ -1,16 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUpCircle, Boxes, CircleAlert, LoaderCircle, Play, Power, RefreshCw, RotateCcw, Square, TriangleAlert, X } from "lucide-react";
-import type { StackAction, StackContainer, StackImpact, StackOperationPage, StackOperationSummary, StackRecord, StacksState, StackState } from "../shared/stacks";
-import { stackOperationLabels } from "../shared/stacks";
+import { ArrowUpCircle, Boxes, CircleAlert, LoaderCircle, Play, Power, RefreshCw, RotateCcw, ScrollText, Square, TriangleAlert, X } from "lucide-react";
+import type { StackAction, StackContainer, StackImpact, StackLogs, StackOperationPage, StackOperationSummary, StackRecord, StacksState, StackState, StackStats, StackUsage } from "../shared/stacks";
+import { stackLogDefaultLines, stackOperationLabels } from "../shared/stacks";
 import type { RequiredMountStatus } from "../shared/mounts";
 import { api, request } from "./api";
 import { Panel } from "./App";
-import { formatDate, formatTime, useModalLifecycle, useUserPreferences } from "./appShared";
+import { formatBytes, formatDate, formatTime, timeOnlyFormatOptions, useModalLifecycle, useUserPreferences } from "./appShared";
+import type { TimeFormatPreference } from "../shared/types";
 import { useAccess } from "./access";
 import { NotAllowed } from "./notAllowed";
 
 const stacksKey = ["stacks"] as const;
+const statsKey = ["stacks-stats"] as const;
+const logLineChoices = [stackLogDefaultLines, 1000, 2000];
+const logRefreshMs = 3_000;
 
 type PendingAction =
   | { kind: "stack"; action: StackAction; stack: StackRecord }
@@ -55,7 +59,125 @@ function MountList({ mounts, label }: { mounts: RequiredMountStatus[]; label: st
   );
 }
 
-function StackRow({ stack, mounts, busy, onAction }: { stack: StackRecord; mounts: RequiredMountStatus[]; busy: boolean; onAction: (action: StackAction, stack: StackRecord) => void }) {
+function cpuText(usage: StackUsage | undefined): string {
+  return usage?.cpuPercent != null ? `${usage.cpuPercent.toFixed(usage.cpuPercent >= 10 ? 0 : 1)}%` : "-";
+}
+
+function memoryText(usage: StackUsage | undefined): string {
+  if (usage?.memoryBytes == null) return "-";
+  return usage.memoryLimitBytes ? `${formatBytes(usage.memoryBytes)} of ${formatBytes(usage.memoryLimitBytes)}` : formatBytes(usage.memoryBytes);
+}
+
+/** CPU and memory in one short cell, or nothing when the helper gave no figures. */
+function UsageCell({ usage }: { usage: StackUsage | undefined }) {
+  if (!usage || (usage.cpuPercent == null && usage.memoryBytes == null)) return <span className="stack-muted">-</span>;
+  return (
+    <span className="stack-usage">
+      <span title="CPU">{cpuText(usage)}</span>
+      <span title="Memory">{memoryText(usage)}</span>
+    </span>
+  );
+}
+
+function HostUsage({ host }: { host: NonNullable<StackStats["host"]> }) {
+  const share = host.memoryTotalBytes > 0 ? host.memoryUsedBytes / host.memoryTotalBytes : 0;
+  const swapShare = host.swapTotalBytes > 0 ? host.swapUsedBytes / host.swapTotalBytes : 0;
+  const tight = share >= 0.9 || swapShare >= 0.5;
+  return (
+    <p className={`stack-host-usage${tight ? " is-tight" : ""}`} aria-label="Host memory">
+      <span>Memory {formatBytes(host.memoryUsedBytes)} of {formatBytes(host.memoryTotalBytes)}</span>
+      <span>Swap {host.swapTotalBytes > 0 ? `${formatBytes(host.swapUsedBytes)} of ${formatBytes(host.swapTotalBytes)}` : "off"}</span>
+    </p>
+  );
+}
+
+function logTime(at: string, timeFormat: TimeFormatPreference): string {
+  return new Date(at).toLocaleString(undefined, { month: "numeric", day: "numeric", ...timeOnlyFormatOptions(timeFormat) });
+}
+
+/** The last lines of one stack's containers, read on demand, with an optional refresh every few seconds. */
+function StackLogView({ stack, onClose }: { stack: StackRecord; onClose: () => void }) {
+  const { timeFormat } = useUserPreferences();
+  const [container, setContainer] = useState<string | null>(null);
+  const [lines, setLines] = useState(stackLogDefaultLines);
+  const [auto, setAuto] = useState(false);
+  const logRef = useRef<HTMLPreElement>(null);
+  const sectionRef = useRef<HTMLElement>(null);
+  const stuckToEnd = useRef(true);
+  const logs = useQuery({
+    queryKey: ["stack-logs", stack.name, container, lines],
+    queryFn: () => {
+      const query = new URLSearchParams({ lines: String(lines) });
+      if (container) query.set("container", container);
+      return request<StackLogs>(`/api/stacks/${encodeURIComponent(stack.name)}/logs?${query.toString()}`);
+    },
+    retry: false,
+    refetchInterval: auto ? logRefreshMs : false,
+    refetchOnWindowFocus: false,
+    placeholderData: (previous) => previous
+  });
+  const data = logs.data;
+  const containers = data?.containers ?? stack.containers.map((item) => item.name);
+
+  useEffect(() => {
+    const log = logRef.current;
+    if (log && stuckToEnd.current) log.scrollTop = log.scrollHeight;
+  }, [data]);
+
+  useEffect(() => {
+    sectionRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, []);
+
+  return (
+    <section ref={sectionRef} className="advanced-settings-section stack-operation" aria-labelledby="stack-logs-title">
+      <div className="advanced-settings-heading">
+        <div>
+          <h3 id="stack-logs-title">Logs · {stack.label}</h3>
+          {data ? <p>Read {formatTime(data.checkedAt, timeFormat)}</p> : null}
+        </div>
+        {data?.truncated ? <span className="pill pill-info">Size limit reached</span> : null}
+      </div>
+      <div className="stack-log-controls">
+        {containers.length > 1 ? (
+          <label>
+            <span>{stack.kind === "systemd" ? "Unit" : "Container"}</span>
+            <select value={container ?? data?.container ?? containers[0] ?? ""} onChange={(event) => setContainer(event.target.value)}>
+              {containers.map((name) => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>
+        ) : null}
+        <label>
+          <span>Lines</span>
+          <select value={lines} onChange={(event) => setLines(Number(event.target.value))}>
+            {logLineChoices.map((count) => <option key={count} value={count}>{count}</option>)}
+          </select>
+        </label>
+        <label className="stack-log-auto">
+          <input type="checkbox" checked={auto} onChange={(event) => setAuto(event.target.checked)} />
+          <span>Auto-refresh</span>
+        </label>
+        <button type="button" className="secondary" disabled={logs.isFetching} onClick={() => void logs.refetch()}>
+          <RefreshCw className={logs.isFetching ? "is-spinning" : undefined} size={15} />Refresh
+        </button>
+        <button type="button" className="secondary" onClick={onClose}><X size={15} />Close</button>
+      </div>
+      <pre
+        ref={logRef}
+        className="stack-log stack-log-tall"
+        aria-label={`Logs of ${data?.container ?? stack.label}`}
+        onScroll={(event) => {
+          const log = event.currentTarget;
+          stuckToEnd.current = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+        }}
+      >
+        {logs.isLoading ? "Reading…" : data && data.lines.length === 0 ? "No lines." : (data?.lines ?? []).map((line) => (line.at ? `${logTime(line.at, timeFormat)}  ${line.text}` : line.text)).join("\n")}
+      </pre>
+      {logs.error ? <p className="panel-message action-error" role="alert">{logs.error.message}</p> : null}
+    </section>
+  );
+}
+
+function StackRow({ stack, mounts, usage, busy, onAction, onLogs }: { stack: StackRecord; mounts: RequiredMountStatus[]; usage: (StackUsage & { containers: StackUsage[] }) | undefined; busy: boolean; onAction: (action: StackAction, stack: StackRecord) => void; onLogs: (stack: StackRecord) => void }) {
   const newer = stack.containers.some((container) => container.newerImage);
   const actions: Array<{ action: StackAction; icon: typeof Play; show: boolean }> = [
     { action: "start", icon: Play, show: stack.state !== "up" },
@@ -72,6 +194,7 @@ function StackRow({ stack, mounts, busy, onAction }: { stack: StackRecord; mount
         <MountList mounts={mounts} label={`Mounts of ${stack.label}`} />
       </td>
       <td><span className={`pill ${stateTones[stack.state]}`}>{stateLabels[stack.state]}</span></td>
+      <td><UsageCell usage={usage} /></td>
       <td>
         {stack.containers.length === 0 ? <span className="stack-muted">No containers</span> : (
           <ul className="stack-containers">
@@ -82,6 +205,10 @@ function StackRow({ stack, mounts, busy, onAction }: { stack: StackRecord; mount
                   <span className="stack-container-name">{container.service || container.name}</span>
                   <span className={`pill ${status.tone}`}>{status.text}</span>
                   <ImageCell container={container} />
+                  {(() => {
+                    const own = stack.kind === "compose" ? usage?.containers.find((item) => item.name === container.name) : undefined;
+                    return own ? <UsageCell usage={own} /> : null;
+                  })()}
                 </li>
               );
             })}
@@ -90,6 +217,9 @@ function StackRow({ stack, mounts, busy, onAction }: { stack: StackRecord; mount
       </td>
       <td>
         <div className="stack-actions">
+          <button type="button" className="secondary" onClick={() => onLogs(stack)}>
+            <ScrollText size={15} />Logs
+          </button>
           {actions.filter((item) => item.show).map((item) => (
             <button
               key={item.action}
@@ -309,6 +439,7 @@ export function StacksPage() {
   const { timeFormat } = useUserPreferences();
   const [pending, setPending] = useState<PendingAction | null>(null);
   const [followed, setFollowed] = useState<string | null>(null);
+  const [logStack, setLogStack] = useState<string | null>(null);
   const me = useQuery({ queryKey: ["me"], queryFn: api.me });
   const enabled = me.data?.features?.stacks === true;
   const stacks = useQuery({
@@ -317,6 +448,14 @@ export function StacksPage() {
     enabled: can("stacks.manage") && enabled,
     retry: false,
     refetchInterval: (query) => (query.state.data?.status?.operation || followed ? 2_000 : 10_000)
+  });
+  const helperUp = Boolean(stacks.data?.status);
+  const stats = useQuery({
+    queryKey: statsKey,
+    queryFn: () => request<StackStats>("/api/stacks/stats"),
+    enabled: can("stacks.manage") && enabled && helperUp,
+    retry: false,
+    refetchInterval: 10_000
   });
   const checkUpdates = useMutation({
     mutationFn: () => request<{ checkedAt: string; checked: number }>("/api/stacks/updates/check", { method: "POST" }),
@@ -337,6 +476,8 @@ export function StacksPage() {
   const hold = state?.hold;
   const stackNames = new Set(status?.stacks.map((stack) => stack.name) ?? []);
   const looseMounts = (state?.mounts ?? []).filter((mount) => !mount.stack || !stackNames.has(mount.stack));
+  const usage = new Map(stats.data?.stacks.map((item) => [item.name, item]) ?? []);
+  const loggedStack = status?.stacks.find((stack) => stack.name === logStack) ?? null;
 
   return (
     <div className="page-stack">
@@ -391,6 +532,8 @@ export function StacksPage() {
             />
           ) : null}
 
+          {loggedStack ? <StackLogView key={loggedStack.name} stack={loggedStack} onClose={() => setLogStack(null)} /> : null}
+
           {status ? (
             <section className="advanced-settings-section" aria-labelledby="stack-list-title">
               <div className="advanced-settings-heading">
@@ -399,19 +542,29 @@ export function StacksPage() {
                   <p>Checked {formatDate(status.checkedAt, timeFormat)}{status.updatesCheckedAt ? ` · images checked ${formatDate(status.updatesCheckedAt, timeFormat)}` : ""}</p>
                 </div>
               </div>
+              {stats.data?.host ? <HostUsage host={stats.data.host} /> : null}
               <div className="backup-table-scroll stack-table-scroll">
                 <table aria-label="Stacks">
                   <thead>
                     <tr>
                       <th scope="col">Stack</th>
                       <th scope="col">State</th>
+                      <th scope="col">CPU · Memory</th>
                       <th scope="col">Containers</th>
                       <th scope="col"><span className="sr-only">Actions</span></th>
                     </tr>
                   </thead>
                   <tbody>
                     {status.stacks.map((stack) => (
-                      <StackRow key={stack.name} stack={stack} mounts={(state?.mounts ?? []).filter((mount) => mount.stack === stack.name)} busy={busy} onAction={(action, target) => setPending({ kind: "stack", action, stack: target })} />
+                      <StackRow
+                        key={stack.name}
+                        stack={stack}
+                        mounts={(state?.mounts ?? []).filter((mount) => mount.stack === stack.name)}
+                        usage={usage.get(stack.name)}
+                        busy={busy}
+                        onAction={(action, target) => setPending({ kind: "stack", action, stack: target })}
+                        onLogs={(target) => setLogStack(target.name)}
+                      />
                     ))}
                   </tbody>
                 </table>

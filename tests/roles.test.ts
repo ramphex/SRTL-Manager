@@ -199,6 +199,8 @@ const approvedTable: Array<{ row: string; allowed: readonly AccountRole[]; reque
     requests: [
       ["GET", "/api/stacks"],
       ["GET", "/api/stacks/impact"],
+      ["GET", "/api/stacks/stats"],
+      ["GET", "/api/stacks/example/logs"],
       ["POST", "/api/stacks/example/restart", { password: "wrong" }],
       ["PUT", "/api/stacks/boot", { password: "wrong", autostart: true }]
     ]

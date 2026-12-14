@@ -79,6 +79,28 @@ def main(argv):
                     )
         print(json.dumps(found))
         return 0
+    if argv[:1] == ["logs"]:
+        # docker logs --tail N --timestamps -- NAME. A container's "logs" are its lines; "logFlood" makes that many long ones.
+        tail = int(argv[argv.index("--tail") + 1])
+        name = argv[-1]
+        for stack in state["stacks"].values():
+            for container in stack["containers"]:
+                if container["name"] == name:
+                    lines = list(container.get("logs", []))
+                    flood = container.get("logFlood", 0)
+                    lines += [f"flood line {index} " + "x" * 1000 for index in range(flood)]
+                    for index, line in enumerate(lines[-tail:] if tail else []):
+                        stamp = f"2026-12-14T16:{index // 60 % 60:02d}:{index % 60:02d}.123456789Z"
+                        sys.stdout.write(f"{stamp} {line}\n")
+                    return 0
+        print(f"Error response from daemon: No such container: {name}", file=sys.stderr)
+        return 1
+    if argv[:1] == ["stats"]:
+        for stack in state["stacks"].values():
+            for container in stack["containers"]:
+                if container["status"] == "running":
+                    print(json.dumps({"Name": container["name"], "CPUPerc": container.get("cpu", "1.50%"), "MemUsage": container.get("mem", "100MiB / 1GiB")}))
+        return 0
     if argv[:2] == ["image", "inspect"]:
         print(json.dumps(state.get("repoDigests", {}).get(argv[-1], [])))
         return 0

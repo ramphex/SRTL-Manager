@@ -10,7 +10,7 @@ import { clearStackHold, evaluateStackHold, readStackHold, setStackHold } from "
 import { StackHelperError, type StackHelper } from "../lib/stackHelper";
 import type { NowPlayingHub } from "../lib/nowPlaying/hub";
 import { recordSecurityEvent } from "../securityEvents";
-import { stackActions, stackHeldJobTypes, stackOperationLabels, type StackAction, type StackHelperStatus, type StackImpact, type StackOperationSummary, type StacksState } from "../../shared/stacks";
+import { stackActions, stackHeldJobTypes, stackLogDefaultLines, stackLogMaxLines, stackOperationLabels, type StackAction, type StackHelperStatus, type StackImpact, type StackOperationSummary, type StacksState } from "../../shared/stacks";
 import type { JobType } from "../../shared/types";
 import { stackForMount, type RequiredMountMonitor } from "../lib/requiredMounts";
 
@@ -25,6 +25,13 @@ const bootBody = z
   .strict()
   .refine((body) => body.autostart !== undefined || body.holdNextBoot !== undefined, "Choose a boot setting to change");
 const operationParams = z.object({ id: z.string().regex(/^[0-9a-f]{16}$/, "Unknown operation") });
+const logParams = z.object({ stack: z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/, "Unknown stack") });
+const logQuery = z
+  .object({
+    container: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,199}$/, "Unknown container").optional(),
+    lines: z.coerce.number().int().min(1).max(stackLogMaxLines).optional()
+  })
+  .strict();
 const operationQuery = z.object({ since: z.coerce.number().int().min(0).max(10_000_000).optional() });
 const actionRateLimit = { rateLimit: { max: 10, timeWindow: "1 minute" } };
 
@@ -66,7 +73,7 @@ export function nowPlayingStreamCount(hub: NowPlayingHub, timeoutMs = 8_000): Pr
 
 function helperFailure(error: unknown): never {
   if (error instanceof StackHelperError) {
-    const status = error.code === "busy" ? 409 : error.code === "unknown_stack" || error.code === "not_found" ? 404 : error.code === "not_allowed" || error.code === "bad_request" ? 400 : 503;
+    const status = error.code === "busy" ? 409 : error.code === "unknown_stack" || error.code === "unknown_container" || error.code === "not_found" ? 404 : error.code === "not_allowed" || error.code === "bad_request" ? 400 : 503;
     throw new AppError(error.message, status, { code: error.code ?? error.problem });
   }
   throw error;
@@ -212,6 +219,27 @@ export function registerStackRoutes(app: FastifyInstance, db: Db, options: Stack
     const { since } = operationQuery.parse(request.query);
     try {
       return await helper.operation(id, since ?? 0);
+    } catch (error) {
+      return helperFailure(error);
+    }
+  });
+
+  // Reading is not an action: no password, no hold, no audit entry.
+  app.get(`${stacksRoutePrefix}/stats`, async (_request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    try {
+      return await helper.stats();
+    } catch (error) {
+      return helperFailure(error);
+    }
+  });
+
+  app.get(`${stacksRoutePrefix}/:stack/logs`, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const { stack } = logParams.parse(request.params);
+    const { container, lines } = logQuery.parse(request.query);
+    try {
+      return await helper.logs(stack, container ?? null, lines ?? stackLogDefaultLines);
     } catch (error) {
       return helperFailure(error);
     }
