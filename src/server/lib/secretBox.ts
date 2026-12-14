@@ -20,6 +20,8 @@ export const secretPurposes = {
   watchSyncUserToken: "watch_sync_users.access_token",
   radarrApiKey: "radarrInstances.apiKey",
   sonarrApiKey: "sonarrInstances.apiKey",
+  inviteCode: "invites.code",
+  invitePlexToken: "invite_plex_sign_ins.account_token",
   keyCheck: "secret-key-check"
 } as const;
 

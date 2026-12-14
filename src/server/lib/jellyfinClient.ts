@@ -96,6 +96,39 @@ export class JellyfinClient {
     return { items: parsed.data.Items.map(toItem).filter((item): item is JellyfinItem => Boolean(item)), total: parsed.data.TotalRecordCount ?? null, count: parsed.data.Items.length, serverTime };
   }
 
+  // Invitations: accounts and the libraries they may open. Creating an account is never retried, so a timeout cannot make two.
+
+  async libraries(): Promise<Array<{ id: string; name: string; type: string | null }>> {
+    const parsed = z.array(z.object({ ItemId: z.string().min(1), Name: z.string(), CollectionType: z.string().nullish() }).loose()).max(1000).safeParse((await this.get("/Library/VirtualFolders")).data);
+    if (!parsed.success) throw new WatchSyncError("Jellyfin returned an unsupported library list.");
+    return parsed.data.map((folder) => ({ id: folder.ItemId, name: folder.Name, type: folder.CollectionType ?? null }));
+  }
+
+  private async send(method: "POST" | "DELETE", path: string, body?: unknown, retries?: number): Promise<{ data: unknown }> {
+    return watchSyncJson({ url: `${this.baseUrl}${path}`, service: "Jellyfin", method, headers: this.headers(), body: body === undefined ? undefined : JSON.stringify(body), retries, signal: this.signal });
+  }
+
+  async createUser(name: string, password: string): Promise<{ id: string; policy: Record<string, unknown> | null }> {
+    const parsed = z.object({ Id: z.string().min(1), Policy: z.record(z.string(), z.unknown()).nullish() }).loose().safeParse((await this.send("POST", "/Users/New", { Name: name, Password: password }, 0)).data);
+    if (!parsed.success) throw new WatchSyncError("Jellyfin returned an unsupported response to creating an account.");
+    return { id: parsed.data.Id, policy: parsed.data.Policy ?? null };
+  }
+
+  /** The account's whole policy. Jellyfin replaces the policy on every change, so changes start from this. */
+  async userPolicy(userId: string): Promise<Record<string, unknown>> {
+    const parsed = z.object({ Policy: z.record(z.string(), z.unknown()) }).loose().safeParse((await this.get(`/Users/${encodeURIComponent(userId)}`)).data);
+    if (!parsed.success) throw new WatchSyncError("Jellyfin returned an unsupported account.");
+    return parsed.data.Policy;
+  }
+
+  async setUserPolicy(userId: string, policy: Record<string, unknown>): Promise<void> {
+    await this.send("POST", `/Users/${encodeURIComponent(userId)}/Policy`, policy);
+  }
+
+  async deleteUser(userId: string): Promise<void> {
+    await this.send("DELETE", `/Users/${encodeURIComponent(userId)}`, undefined, 0);
+  }
+
   markPlayed(userId: string, itemId: string, datePlayed: string | null) {
     const date = datePlayed ? `datePlayed=${encodeURIComponent(datePlayed)}` : "";
     return this.write("POST", `/UserPlayedItems/${encodeURIComponent(itemId)}?userId=${encodeURIComponent(userId)}${date ? `&${date}` : ""}`, `/Users/${encodeURIComponent(userId)}/PlayedItems/${encodeURIComponent(itemId)}${date ? `?${date}` : ""}`);

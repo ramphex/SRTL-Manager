@@ -47,6 +47,7 @@ import { arrDiskCheckConfigured, runArrDiskCheck } from "../lib/arrDiskCheck";
 import { brokenLinkMountChecks, brokenLinkRows, brokenLinkSafety, brokenLinkTargetRoot, brokenTargetState, linkFileName, mountWarning } from "../lib/brokenLinks";
 import { runWatchSyncJob, type WatchSyncJobOptions } from "../lib/watchSyncEngine";
 import { runBackup, type BackupRuntime } from "../lib/backups";
+import { runInviteExpiry } from "../lib/invitations/invitations";
 import type { BackupTrigger } from "../../shared/backups";
 import { isStackHeldJobType } from "../../shared/stacks";
 import type {
@@ -3116,6 +3117,18 @@ export class JobRunner {
     }));
   }
 
+  /** Ends access for people who joined through an invite once their time runs out. One at a time. */
+  async startInviteExpiry(): Promise<number> {
+    const [active] = await this.db.select({ id: schema.jobs.id }).from(schema.jobs).where(and(eq(schema.jobs.type, "invite_expiry"), inArray(schema.jobs.status, ["queued", "running"]))).limit(1);
+    if (active) return active.id;
+    return this.enqueuePreparedJob("invite_expiry", async () => ({
+      progress: { stage: "queued", message: "Waiting to end expired invite access" },
+      options: {},
+      exclusive: false,
+      claims: []
+    }));
+  }
+
   async startBackup(trigger: BackupTrigger): Promise<number> {
     return this.enqueuePreparedJob("backup", async (transaction) => {
       const active = await first(
@@ -4155,6 +4168,12 @@ export class JobWorker {
       await ctx.setProgress({ stage: "completed", message, instances: result.instances, missing: result.missing });
       if (result.instances.some((entry) => entry.status === "unreachable")) throw new PartialJobFailureError(message);
       await ctx.event("info", message, { missing: result.missing });
+      return;
+    }
+    if (job.type === "invite_expiry") {
+      const result = await runInviteExpiry(this.db, ctx);
+      if (result.failed > 0) throw new PartialJobFailureError(result.summary);
+      await ctx.event("info", result.summary);
       return;
     }
     if (job.type === "backup") {

@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import path from "node:path";
-import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   dupelixPermission,
@@ -210,8 +210,8 @@ export async function updateMediaServer(db: Db, serverId: string, input: MediaSe
   return getMediaServer(db, serverId);
 }
 
-// What still depends on a server. Watch sync pairs block removal; Invitations add their checks here. Now Playing
-// keeps nothing per server, so it never blocks removal.
+// What still depends on a server. Watch sync pairs block removal, and so do usable invites and joined accounts
+// that still have access. Now Playing keeps nothing per server, so it never blocks removal.
 export async function mediaServerUsage(db: Db, serverId: string): Promise<string[]> {
   const pairs = await db.select().from(schema.watchSyncPairs)
     .where(or(eq(schema.watchSyncPairs.plexServerId, serverId), eq(schema.watchSyncPairs.jellyfinServerId, serverId)))
@@ -224,6 +224,23 @@ export async function mediaServerUsage(db: Db, serverId: string): Promise<string
   return pairs.map((pair) => `${name(pair.plexServerId, pair.plexUserId)} ↔ ${name(pair.jellyfinServerId, pair.jellyfinUserId)}`);
 }
 
+// Usable invites that grant the server, and joined accounts on it that still have access.
+export async function inviteUsage(db: Db, serverId: string): Promise<{ invites: number; accounts: number }> {
+  const now = nowIso();
+  const invites = (await db.select().from(schema.invites).where(isNull(schema.invites.revokedAt))).filter((row) => {
+    if ((row.expiresAt && row.expiresAt <= now) || (row.maxUses !== null && row.uses >= row.maxUses)) return false;
+    try {
+      const grants = JSON.parse(row.grants) as unknown;
+      return Array.isArray(grants) && grants.some((grant) => (grant as { serverId?: unknown } | null)?.serverId === serverId);
+    } catch {
+      return false;
+    }
+  }).length;
+  const accounts = (await db.select({ userId: schema.inviteUserAccounts.userId }).from(schema.inviteUserAccounts)
+    .where(and(eq(schema.inviteUserAccounts.serverId, serverId), inArray(schema.inviteUserAccounts.state, ["active", "remove_failed"])))).length;
+  return { invites, accounts };
+}
+
 // Forgets the connection and the per-server records features kept for it. Nothing changes on the server itself.
 export async function removeMediaServer(db: Db, serverId: string): Promise<void> {
   await db.transaction(async (transaction) => {
@@ -232,6 +249,11 @@ export async function removeMediaServer(db: Db, serverId: string): Promise<void>
     const pairs = await mediaServerUsage(transaction, serverId);
     if (pairs.length) {
       throw new MediaServerInUse(`${server.name} is used by ${pairs.length} watch sync pair${pairs.length === 1 ? "" : "s"}: ${pairs.join(", ")}. Remove ${pairs.length === 1 ? "that pair" : "those pairs"} in Settings > Integrations > Watch sync first.`);
+    }
+    const invites = await inviteUsage(transaction, serverId);
+    if (invites.invites || invites.accounts) {
+      const parts = [invites.invites ? `${invites.invites} invite link${invites.invites === 1 ? "" : "s"}` : null, invites.accounts ? `${invites.accounts} joined account${invites.accounts === 1 ? "" : "s"}` : null].filter(Boolean);
+      throw new MediaServerInUse(`${server.name} is used by ${parts.join(" and ")}. Revoke those invites and remove that access in Invites first.`);
     }
     await transaction.delete(schema.watchSyncUsers).where(eq(schema.watchSyncUsers.serverId, serverId));
     await transaction.delete(schema.watchSyncItems).where(eq(schema.watchSyncItems.serverId, serverId));

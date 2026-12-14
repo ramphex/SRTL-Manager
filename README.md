@@ -21,6 +21,7 @@ SRTL Manager is a local-first web app for inventorying and maintaining a symlink
 - Optional watch sync between Plex and Jellyfin: watched state and resume positions per user pair, one way or both ways, matched by exact SRTL path. See the [watch sync guide](docs/watch-sync.md).
 - Live Now Playing for connected Plex, Jellyfin and Dupelix servers: every stream with its play method, quality and SRTL storage source, next to the host's load. See the [Now Playing guide](docs/now-playing.md).
 - Optional stack management: status, start, stop, restart and update of the host's Docker Compose stacks, an ordered start and stop, and the boot order, through a small root helper instead of the Docker socket. Scans, copies and purges pause while a stack SRTL depends on is down. See [stack management](docs/stack-management.md).
+- Optional invitations: links that let people join your Plex and Jellyfin servers with access to chosen libraries, a public join page, and access that can end on its own after a set number of days. See [invitations](docs/invitations.md).
 - Required mounts: with `SRTL_REQUIRED_MOUNTS`, scans, copies and purges wait while a storage mount is down, checked in a way a hung mount cannot block. See [required mounts](docs/required-mounts.md).
 - Postgres-backed API and worker services in a hardened container stack.
 - Dark, light, and system themes with responsive administration views.
@@ -140,6 +141,10 @@ Error responses from the API never include stack traces, file paths, database te
 ### Stack management
 
 `SRTL_STACKS=true` turns on the Stacks page and its `/api/stacks` routes. It is off by default. It needs `srtl-stack-helper` installed on the host, with its socket folder and secret mounted into the `api` and `worker` services. Set `SRTL_STACK_HELPER_SECRET_FILE` to the secret's path inside the containers. `SRTL_STACK_HELPER_SOCKET` defaults to `/run/srtl-stack-helper/helper.sock`. SRTL never gets the Docker socket. See [stack management](docs/stack-management.md) for installation, the boot order, and how the pause works.
+
+### Invitations
+
+`SRTL_INVITES=true` turns on the Invites page, the public `/join` page and the `/api/join` routes. It is off by default. `SRTL_JOIN_ORIGIN` is the public address of the join page, such as `https://join.example.com`: copied links start with it, and it is the only other origin allowed to call `/api/join`. Expose only `/join/`, `/api/join` and `/assets/` on that hostname. See [invitations](docs/invitations.md) and [the public join page](docs/reverse-proxy.md#the-public-join-page).
 
 ## Backup And Restore
 

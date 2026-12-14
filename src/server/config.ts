@@ -54,6 +54,14 @@ export interface AppConfig {
   stacks: StackSettings;
   /** Mounts SRTL's file work waits for (SRTL_REQUIRED_MOUNTS). Empty by default. */
   requiredMounts: RequiredMount[];
+  /** Invite links and the public join page (SRTL_INVITES). Off by default. */
+  invites: InviteSettings;
+}
+
+export interface InviteSettings {
+  enabled: boolean;
+  /** The public address of the join page (SRTL_JOIN_ORIGIN), such as https://join.example.com. Links are copied with it. */
+  joinOrigin: string | null;
 }
 
 export interface StackSettings {
@@ -319,6 +327,12 @@ export function discardUnreadableCredentialsSetting(rootDir = process.cwd()): bo
   return booleanSetting(process.env.SRTL_DISCARD_UNREADABLE_CREDENTIALS ?? envFile.SRTL_DISCARD_UNREADABLE_CREDENTIALS, false);
 }
 
+function inviteSettings(envFile: ReturnType<typeof readEnvFile>): InviteSettings {
+  const enabled = booleanSetting(process.env.SRTL_INVITES ?? envFile.SRTL_INVITES, false);
+  const origin = (process.env.SRTL_JOIN_ORIGIN ?? envFile.SRTL_JOIN_ORIGIN)?.trim();
+  return { enabled, joinOrigin: origin ? parseOrigin(origin, "SRTL_JOIN_ORIGIN") : null };
+}
+
 function stackSettings(envFile: ReturnType<typeof readEnvFile>): StackSettings {
   const enabled = booleanSetting(process.env.SRTL_STACKS ?? envFile.SRTL_STACKS, false);
   const socketPath = (process.env.SRTL_STACK_HELPER_SOCKET ?? envFile.SRTL_STACK_HELPER_SOCKET)?.trim() || defaultStackHelperSocket;
@@ -354,12 +368,14 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   if (!path.isAbsolute(geoipDir)) throw new Error(`SRTL_GEOIP_DIR must be an absolute path: ${geoipDir}`);
 
   const stacks = overrides.stacks ?? stackSettings(envFile);
+  const invites = overrides.invites ?? inviteSettings(envFile);
 
   return {
     rootDir,
     dataDir,
     databaseUrl,
     stacks,
+    invites,
     requiredMounts: overrides.requiredMounts ?? parseRequiredMounts(process.env.SRTL_REQUIRED_MOUNTS ?? envFile.SRTL_REQUIRED_MOUNTS),
     backupDir,
     pgBinDir,

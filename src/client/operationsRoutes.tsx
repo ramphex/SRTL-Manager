@@ -1562,6 +1562,7 @@ const logTypeFilters: Array<{ value: JobTypeFilter; label: string }> = [
   { value: "watch_sync", label: "Watch sync" },
   { value: "backup", label: "Database backups" },
   { value: "arr_disk_check", label: "Radarr/Sonarr disk checks" },
+  { value: "invite_expiry", label: "Invite access checks" },
 ];
 
 const logLevelFilters: Array<{ value: EventLevelFilter; label: string }> = [

@@ -30,7 +30,7 @@ export type OnboardingPhase = "account_required" | "configuration_required" | "q
 
 export type JobStatus = "queued" | "running" | "completed" | "partially_failed" | "failed" | "cancelled";
 
-export type JobType = "scan" | "audit" | "copy" | "symlink_cleanup" | "orphan_purge" | "orphan_restore" | "partial_copy_discard" | "path_migration" | "watch_sync" | "backup" | "arr_disk_check";
+export type JobType = "scan" | "audit" | "copy" | "symlink_cleanup" | "orphan_purge" | "orphan_restore" | "partial_copy_discard" | "path_migration" | "watch_sync" | "backup" | "arr_disk_check" | "invite_expiry";
 
 export type AuditMode = "fast" | "deep";
 

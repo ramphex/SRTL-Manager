@@ -681,6 +681,7 @@ export const auditResults = pgTable(
 
 export * from "./watchSyncSchema";
 export * from "./mediaServerSchema";
+export * from "./invitationSchema";
 
 // Sonarr and Radarr file records whose library path has nothing on disk, from the latest arr disk check.
 export const arrDiskMismatches = pgTable(

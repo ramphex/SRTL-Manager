@@ -88,6 +88,8 @@ export interface AuthRouteOptions {
   securityEventRetentionDays: number;
   /** Stack management is turned on (SRTL_STACKS). */
   stacksEnabled?: boolean;
+  /** Invitations are turned on (SRTL_INVITES). */
+  invitesEnabled?: boolean;
 }
 
 export function registerAuthRoutes(app: FastifyInstance, db: Db, options: AuthRouteOptions): void {
@@ -122,11 +124,15 @@ export function registerAuthRoutes(app: FastifyInstance, db: Db, options: AuthRo
   app.get("/api/auth/me", async (request, reply): Promise<AuthMe> => {
     const session = await sessions.resolve(request, reply);
     if (session) {
+      const features = [
+        options.stacksEnabled && roleHasPermission(session.role, "stacks.manage") ? "stacks" : null,
+        options.invitesEnabled && roleHasPermission(session.role, "invites.manage") ? "invites" : null
+      ].filter((feature): feature is "stacks" | "invites" => feature !== null);
       return {
         authenticated: true,
         user: { id: session.userId, username: session.username, role: session.role, mustChangePassword: session.mustChangePassword },
         setupRequired: false,
-        ...(options.stacksEnabled && roleHasPermission(session.role, "stacks.manage") ? { features: { stacks: true } } : {})
+        ...(features.length ? { features: Object.fromEntries(features.map((feature) => [feature, true])) } : {})
       };
     }
     let setupRequired = false;

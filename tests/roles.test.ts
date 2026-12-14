@@ -95,7 +95,8 @@ async function startHarness(options: { apiDocsEnabled?: boolean } = {}): Promise
     paths: { symlinkDir: path.join(root, "links"), localDir: path.join(root, "local"), remoteDir: path.join(root, "remote") },
     ...(options.apiDocsEnabled ? { apiDocsEnabled: true } : {}),
     // Every route exists, so every route is in the table walk. The helper is never installed here.
-    stacks: { enabled: true, socketPath: path.join(root, "no-helper.sock"), secretFile: null }
+    stacks: { enabled: true, socketPath: path.join(root, "no-helper.sock"), secretFile: null },
+    invites: { enabled: true, joinOrigin: null }
     // Counting streams would wake the Now Playing hub, which the stream tests here expect asleep.
   }, { stackRouteTiming: { activeStreams: async () => null } });
   app.app.log.level = "silent";
@@ -202,6 +203,18 @@ const approvedTable: Array<{ row: string; allowed: readonly AccountRole[]; reque
       ["PUT", "/api/stacks/boot", { password: "wrong", autostart: true }]
     ]
   },
+  {
+    row: "Invites",
+    allowed: everyRole,
+    requests: [
+      ["GET", "/api/invites"],
+      ["GET", "/api/invites/servers/999999/libraries"],
+      ["POST", "/api/invites", {}],
+      ["POST", "/api/invites/999999/revoke"],
+      ["POST", "/api/invites/users/999999/remove-access"],
+      ["PUT", "/api/invites/get-started", {}]
+    ]
+  },
   { row: "Manage moderators", allowed: adminsAndUp, requests: [["GET", "/api/accounts"], ["POST", "/api/accounts", { username: "", role: "moderator", temporaryPassword: "x" }]] }
 ];
 
@@ -261,9 +274,14 @@ describe("roles and the permissions table", () => {
     }
   });
 
-  it("defines the invitation permission for all three roles without any route using it yet", () => {
+  it("guards every invite admin route with the invitation permission and leaves only the join routes public", () => {
     for (const role of everyRole) expect(roleHasPermission(role, "invites.manage")).toBe(true);
-    expect(routeTableEntries.filter((entry) => entry.permission === "invites.manage")).toEqual([]);
+    const inviteRoutes = routeTableEntries.filter((entry) => entry.url.startsWith("/api/invites"));
+    expect(inviteRoutes.length).toBeGreaterThan(0);
+    for (const entry of inviteRoutes) expect(entry.permission, entry.url).toBe("invites.manage");
+    const joinRoutes = routeTableEntries.filter((entry) => entry.url === "/join/:code" || entry.url.startsWith("/api/join"));
+    expect(joinRoutes.map((entry) => entry.url).sort()).toEqual(["/api/join", "/api/join/invite", "/api/join/plex", "/api/join/plex/check", "/join/:code"]);
+    for (const entry of joinRoutes) expect(entry.auth, entry.url).toBe("public");
   });
 
   it("matches the approved table in the shared definition", () => {

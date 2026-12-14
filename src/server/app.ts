@@ -47,6 +47,8 @@ import { registerNowPlayingRoutes } from "./routes/nowPlayingRoutes";
 import { registerBackupRoutes } from "./routes/backupRoutes";
 import { nowPlayingStreamCount, registerStackRoutes, type StackRouteOptions } from "./routes/stackRoutes";
 import { stackHelperFor, type StackHelper } from "./lib/stackHelper";
+import { registerInviteAdminRoutes, registerJoinRoutes } from "./routes/inviteRoutes";
+import type { FailureThrottle } from "./loginThrottle";
 import { RequiredMountMonitor, runOnceMountsUp } from "./lib/requiredMounts";
 import type { RequiredMountsHealth } from "../shared/mounts";
 import { getBackupState } from "./lib/backups";
@@ -71,6 +73,10 @@ export interface AppContext {
 
 function formatValidationError(error: ZodError): string {
   return error.issues[0]?.message ?? "Validation failed";
+}
+
+function isJoinApiRoute(url: string | undefined): boolean {
+  return url === "/api/join" || Boolean(url?.startsWith("/api/join/"));
 }
 
 const permissionsPolicy = "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()";
@@ -98,6 +104,17 @@ export interface CreateAppOptions {
   requiredMounts?: RequiredMountMonitor;
   /** How often SRTL looks again for its required mounts before it checks the storage paths. */
   storagePathsPollMs?: number;
+  /** Replaces the join page's wrong-code throttle. Tests pass one with their own limits. */
+  joinCodeThrottle?: FailureThrottle;
+}
+
+/** A join link's code is a secret, so request logs show where it was without it. */
+export function redactJoinCode(url: string): string {
+  return url.replace(/^\/join\/[^/?#]+/i, "/join/[code]");
+}
+
+function requestLogFields(request: FastifyRequest) {
+  return { method: request.method, url: redactJoinCode(request.url), host: request.host, remoteAddress: request.ip, remotePort: request.socket?.remotePort };
 }
 
 export async function createApp(overrides: Partial<AppConfig> = {}, options: CreateAppOptions = {}): Promise<AppContext> {
@@ -125,7 +142,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
 
   // Each request gets a short random ID. It is logged with every line for the request and sent back to the
   // client, so a user can quote it and the matching server log entry can be found.
-  const app = fastify({ logger: options.logStream ? { stream: options.logStream } : true, trustProxy: config.trustProxy, bodyLimit: defaultBodyLimitBytes, genReqId: () => randomBytes(5).toString("hex") });
+  const app = fastify({ logger: { ...(options.logStream ? { stream: options.logStream } : {}), serializers: { req: requestLogFields } }, trustProxy: config.trustProxy, bodyLimit: defaultBodyLimitBytes, genReqId: () => randomBytes(5).toString("hex") });
   if (storagePathsWaiting) app.log.warn(`Waiting for the required mounts before checking the storage paths: ${storagePathsWaiting}.`);
   app.addHook("onClose", async () => storagePaths.stop());
   if (secretKey.source === "generated") {
@@ -137,6 +154,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
     idleTimeoutMs: config.sessionIdleTimeoutHours * 60 * 60 * 1_000,
     maxAgeMs: config.sessionMaxAgeDays * 24 * 60 * 60 * 1_000
   };
+  const joinOrigin = config.invites.enabled ? config.invites.joinOrigin : null;
   const trustedOrigins = config.publicOrigin && !config.allowedOrigins.includes(config.publicOrigin) ? [...config.allowedOrigins, config.publicOrigin] : config.allowedOrigins;
   const sessions = createSessionAccess(database.db, sessionCookieSettings(config.sessionCookieName, config.sessionCookieSecure, trustedOrigins), sessionPolicy);
   const setupTokens = new SetupTokenGate({
@@ -211,6 +229,8 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
     }
     const origin = request.headers.origin;
     if (origin && !mutationOriginAllowed(request.protocol, request.headers.host, origin, trustedOrigins)) {
+      // The join page may live on its own public hostname; that origin may call the join API and nothing else.
+      if (joinOrigin && origin.replace(/\/$/, "") === joinOrigin && isJoinApiRoute(request.routeOptions.url)) return;
       await reply.code(403).send({ error: "Request origin is not allowed" });
     }
   });
@@ -393,7 +413,8 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
     throttle,
     verificationGate: new ConcurrencyGate(passwordVerificationSlots),
     securityEventRetentionDays: config.jobHistoryRetentionDays,
-    stacksEnabled: config.stacks.enabled && (options.stackHelper !== undefined ? options.stackHelper !== null : true)
+    stacksEnabled: config.stacks.enabled && (options.stackHelper !== undefined ? options.stackHelper !== null : true),
+    invitesEnabled: config.invites.enabled
   });
 
   registerAccountRoutes(app, database.db, { throttle });
@@ -418,6 +439,10 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
   const stackHelper = options.stackHelper !== undefined ? options.stackHelper : stackHelperFor(config.stacks);
   if (config.stacks.enabled && stackHelper) {
     registerStackRoutes(app, database.db, { helper: stackHelper, requiredMounts, activeStreams: () => nowPlayingStreamCount(nowPlaying), ...options.stackRouteTiming });
+  }
+  if (config.invites.enabled) {
+    registerInviteAdminRoutes(app, database.db, { joinOrigin: config.invites.joinOrigin });
+    registerJoinRoutes(app, database.db, { webRoot: config.webRoot, codeThrottle: options.joinCodeThrottle });
   }
 
   const indexPath = path.join(config.webRoot, "index.html");

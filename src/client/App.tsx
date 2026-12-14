@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { createRootRoute, createRoute, createRouter, lazyRouteComponent, Link, Outlet, redirect, RouterProvider, useLocation } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Boxes, CheckCircle2, ChevronRight, Database, FileText, Gauge, HardDrive, HardDriveDownload, Info, Library, Link2, ListChecks, LogIn, LogOut, Menu, MonitorPlay, OctagonX, Plus, RefreshCw, Search, Settings, Shield, Trash2, TriangleAlert, X, UserCog, UserPlus } from "lucide-react";
+import { Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Boxes, CheckCircle2, ChevronRight, Database, FileText, Gauge, HardDrive, HardDriveDownload, Info, Library, Link2, ListChecks, LogIn, LogOut, Menu, MonitorPlay, OctagonX, Plus, RefreshCw, Search, Settings, Shield, Ticket, Trash2, TriangleAlert, X, UserCog, UserPlus } from "lucide-react";
 import { useAccess } from "./access";
 import { useTooltipState } from "./tooltipState";
 import { cacheAccount, clearAccountData, showSignedOut } from "./accountCache";
@@ -283,6 +283,8 @@ function RootLayout() {
       ? "Library"
       : pathname === "/stacks"
       ? "Stacks"
+      : pathname === "/invites"
+      ? "Invites"
       : pathname === "/logs"
         ? "Activity"
         : pathname === "/scans"
@@ -310,6 +312,7 @@ function RootLayout() {
     { to: "/now-playing", label: "Now Playing", icon: MonitorPlay },
     { to: "/library", label: "Library", icon: Library },
     { to: "/logs", label: "Logs", icon: FileText },
+    ...(me.data?.features?.invites && can("invites.manage") ? [{ to: "/invites", label: "Invites", icon: Ticket }] : []),
     ...(me.data?.features?.stacks && can("stacks.manage") ? [{ to: "/stacks", label: "Stacks", icon: Boxes }] : [])
   ];
   const toggleGroup = (group: SidebarGroup) => {
@@ -1666,6 +1669,7 @@ const SettingsPage = lazyRouteComponent(loadOperationsRoutes, "SettingsPage");
 const LogsPage = lazyRouteComponent(loadOperationsRoutes, "LogsPage");
 const NowPlayingPage = lazyRouteComponent(() => import("./nowPlaying"), "NowPlayingPage");
 const StacksPage = lazyRouteComponent(() => import("./stacksPage"), "StacksPage");
+const InvitesPage = lazyRouteComponent(() => import("./invitesPage"), "InvitesPage");
 const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: "/", component: DashboardPage });
 const nowPlayingRoute = createRoute({ getParentRoute: () => rootRoute, path: "/now-playing", component: NowPlayingPage });
 const libraryViews = ["overview", "links", "local", "remote", "local-orphans", "remote-orphans", "broken-links", "policies", "damaged"] as const;
@@ -1691,6 +1695,7 @@ const settingsAccountsRoute = createRoute({ getParentRoute: () => rootRoute, pat
 const settingsUserRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/user", component: () => <SettingsPage activeView="user" /> });
 const settingsAboutRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/about", component: () => <SettingsPage activeView="about" /> });
 const stacksRoute = createRoute({ getParentRoute: () => rootRoute, path: "/stacks", component: StacksPage });
+const invitesRoute = createRoute({ getParentRoute: () => rootRoute, path: "/invites", component: InvitesPage });
 const logsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/logs", validateSearch: parseLogsRouteSearch, component: LogsPage });
 // Signed-in browsers have no setup to do, including the one that just finished it here.
 const setupRoute = createRoute({
@@ -1717,6 +1722,7 @@ const routeTree = rootRoute.addChildren([
   settingsAboutRoute,
   logsRoute,
   stacksRoute,
+  invitesRoute,
   setupRoute
 ]);
 

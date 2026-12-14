@@ -162,6 +162,7 @@ jobs:
           SRTL_HOST=127.0.0.1 \
           SRTL_PORT=3010 \
           SRTL_ANONYMOUS_REQUESTS_PER_MINUTE=100000 \
+          SRTL_INVITES=true \
           npm run start:api > /tmp/srtl-api.log 2>&1 &
           echo $! > /tmp/srtl-api.pid
           for _ in {1..30}; do

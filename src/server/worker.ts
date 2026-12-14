@@ -18,6 +18,7 @@ import { refreshBackupStatus } from "./lib/backups";
 import { reRequestPassMs, startReRequestWork } from "./lib/reRequests";
 import { expireHeldOrphans } from "./jobs/orphanPurge";
 import { runWatchSyncWork } from "./lib/watchSyncEngine";
+import { startInviteExpiryIfDue } from "./lib/invitations/invitations";
 import { configureExtraSymlinkFolders } from "./lib/extraSymlinkFolders";
 import { configureOutboundPolicy } from "./lib/outboundPolicy";
 import { loadAndInstallSecretKey } from "./lib/secretBox";
@@ -161,6 +162,8 @@ let headerBackfillTimer: NodeJS.Timeout | null = null;
 let headerBackfillRun: Promise<void> | null = null;
 let watchSyncTimer: NodeJS.Timeout | null = null;
 let watchSyncRun: Promise<void> | null = null;
+let inviteExpiryTimer: NodeJS.Timeout | null = null;
+let inviteExpiryRun: Promise<void> | null = null;
 let scheduledScanTimer: NodeJS.Timeout | null = null;
 let scheduledScanRun: Promise<void> | null = null;
 let scheduledBackupTimer: NodeJS.Timeout | null = null;
@@ -222,6 +225,15 @@ try {
         .finally(() => { watchSyncRun = null; });
     }, 30_000);
     watchSyncTimer.unref();
+    // Runs whether or not SRTL_INVITES is on, so turning invitations off never extends anyone's access.
+    inviteExpiryTimer = setInterval(() => {
+      if (shuttingDown || inviteExpiryRun) return;
+      inviteExpiryRun = startInviteExpiryIfDue(database.db, scheduledScanRunner)
+        .then((jobId) => { if (jobId) console.warn(`Queued the invite access check as job #${jobId}.`); })
+        .catch((error: unknown) => { console.error("Invite access could not be checked; it will be retried.", error); })
+        .finally(() => { inviteExpiryRun = null; });
+    }, 60_000);
+    inviteExpiryTimer.unref();
     scheduledScanTimer = setInterval(() => {
       if (shuttingDown || scheduledScanRun) return;
       scheduledScanRun = startScheduledInventoryScan(database.db, scheduledScanRunner)
@@ -295,6 +307,7 @@ try {
   if (sonarrTimer) clearInterval(sonarrTimer);
   if (reRequestTimer) clearInterval(reRequestTimer);
   if (watchSyncTimer) clearInterval(watchSyncTimer);
+  if (inviteExpiryTimer) clearInterval(inviteExpiryTimer);
   if (headerBackfillTimer) clearInterval(headerBackfillTimer);
   if (scheduledScanTimer) clearInterval(scheduledScanTimer);
   if (scheduledBackupTimer) clearInterval(scheduledBackupTimer);
@@ -312,6 +325,7 @@ try {
   await scheduledBackupRun;
   await scheduledAuditRun;
   await watchSyncRun;
+  await inviteExpiryRun;
   await headerBackfillRun;
   await recordHeartbeat("stopped").catch((error: unknown) => {
     console.error("Unable to record stopped worker status", error);

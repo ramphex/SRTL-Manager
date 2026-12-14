@@ -251,7 +251,7 @@ location ~ ^/(manifest\.webmanifest|service-worker\.js|base\.css|theme-init\.js|
 
 These files contain no data. If you skip this second block, sign-in still works but the home-screen install and app updates may fail with an Authentik redirect.
 
-**The future `/join` page.** SRTL does not ship a public invite page yet. When it does, serve it from its own hostname such as `join.example.com`, as its own proxy host with its own certificate and **no** Authentik, and forward only `/join` and `/api/join` to SRTL. A separate hostname also keeps the admin session cookie from ever being sent to it. If you must share the host, add a `location ^~ /join` and a `location ^~ /api/join` with `auth_request off;`, and nothing else.
+**The join page.** If you turn on [invitations](invitations.md), do not open the join page through this host. Give it its own hostname without Authentik, as in [The public join page](#the-public-join-page).
 
 ### Behaviour to expect
 
@@ -326,6 +326,68 @@ labels:
 
 Traefik streams server-sent events without extra settings. Set `SRTL_TRUST_PROXY` to Traefik's address, and configure `forwardedHeaders.trustedIPs` on the Traefik entry point so Traefik passes on only the client addresses it should. Block `/api/health`, `/documentation` and `/api/stacks` with a router that has a higher priority and a `redirectregex` or a dummy service that returns 404, or leave them to SRTL, which already refuses them.
 
+## The public join page
+
+With [invitations](invitations.md) on (`SRTL_INVITES=true`), the people you invite open `/join/<code>` from wherever they are. That page and its API are the only parts of SRTL meant for the internet without a second sign-in, so give them a hostname of their own, such as `join.example.com`, that forwards nothing else:
+
+| Path | What it is |
+|---|---|
+| `/join/` | The join page |
+| `/api/join` and `/api/join/` | Its API |
+| `/assets/` | The page's script and styles |
+
+A separate hostname also means the admin session cookie is never sent to it. `/assets/` holds the built app files for the whole of SRTL; they contain code only, no data.
+
+Then set, in `.env`:
+
+```
+SRTL_INVITES=true
+SRTL_JOIN_ORIGIN=https://join.example.com
+```
+
+`SRTL_JOIN_ORIGIN` is the address copied invite links start with, and the only other origin SRTL accepts join requests from. `SRTL_TRUST_PROXY` must cover this proxy too, since the join routes limit requests per client address.
+
+### Nginx Proxy Manager
+
+Add a second proxy host:
+
+- **Domain Names:** `join.example.com`
+- **Scheme, Forward Hostname / IP, Forward Port:** the same as the SRTL host
+- **Block Common Exploits:** on
+- **Access List:** none, and no Authentik
+- **SSL tab:** a certificate for `join.example.com`, Force SSL on
+
+In its **Advanced** tab:
+
+```nginx
+# Only the join page, its API and the page's files reach SRTL from this host.
+if ($uri !~ "^/(join/[^/]+/?|api/join(/.*)?|assets/.+)$") {
+    return 404;
+}
+# Join requests are small.
+client_max_body_size 64k;
+```
+
+### Caddy
+
+```caddyfile
+join.example.com {
+    @join path /join/* /api/join /api/join/* /assets/*
+    handle @join {
+        reverse_proxy 192.168.1.20:5179
+    }
+    handle {
+        respond 404
+    }
+}
+```
+
+### Check it from outside
+
+- `https://join.example.com/join/<code>` with a real link shows the join page.
+- `https://join.example.com/`, `/api/settings/paths` and `/api/invites` return 404.
+- A made-up code shows "This invite link is not valid."
+
 ## Before exposing to the internet
 
 Work through this list in order. Each item is something that has gone wrong on real installs.
@@ -354,8 +416,9 @@ Work through this list in order. Each item is something that has gone wrong on r
 - [ ] `/api/health` and `/api/health/ready` return 404 from outside. `/api/health/live` may stay public.
 - [ ] `/documentation` returns 404 from outside.
 - [ ] `/api/stacks` returns 404 from outside, if stack management is on.
+- [ ] If invitations are on, the join page has its own hostname that forwards only `/join/`, `/api/join` and `/assets/`, and `SRTL_JOIN_ORIGIN` names it.
 - [ ] Webhook paths answer only your LAN, and the webhook secrets are set in every Radarr and Sonarr instance.
-- [ ] A second sign-in (Authentik forward auth or a VPN) protects the admin host, restricted to a group of people you trust. The webhook paths and static app files are the only exceptions.
+- [ ] A second sign-in (Authentik forward auth or a VPN) protects the admin host, restricted to a group of people you trust. The webhook paths and static app files are the only exceptions, and the join hostname has none.
 
 **Test from outside your network** (a phone on mobile data works)
 - [ ] `https://srtl.example.com/` shows the Authentik sign-in, not SRTL.

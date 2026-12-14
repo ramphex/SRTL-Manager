@@ -12,7 +12,8 @@ export const jobTypeLabels: Readonly<Record<JobType, string>> = {
   path_migration: "Path migration",
   watch_sync: "Watch sync",
   backup: "Database backup",
-  arr_disk_check: "Radarr/Sonarr disk check"
+  arr_disk_check: "Radarr/Sonarr disk check",
+  invite_expiry: "Invite access check"
 };
 
 export const jobTypes = Object.keys(jobTypeLabels) as JobType[];

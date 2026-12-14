@@ -245,7 +245,22 @@ const routeTable: readonly RouteEntry[] = [
   { methods: ["POST"], url: "/api/stacks/ordered-start", permission: "stacks.manage", libraryLock: "exempt", bodyLimit: publicBodyLimitBytes },
   { methods: ["POST"], url: "/api/stacks/ordered-stop", permission: "stacks.manage", libraryLock: "exempt", bodyLimit: publicBodyLimitBytes },
   { methods: ["PUT"], url: "/api/stacks/boot", permission: "stacks.manage", libraryLock: "exempt", bodyLimit: publicBodyLimitBytes },
-  { methods: ["POST"], url: "/api/stacks/:stack/:action", permission: "stacks.manage", libraryLock: "exempt", bodyLimit: publicBodyLimitBytes }
+  { methods: ["POST"], url: "/api/stacks/:stack/:action", permission: "stacks.manage", libraryLock: "exempt", bodyLimit: publicBodyLimitBytes },
+
+  // Invitations, only when SRTL_INVITES is on. The join page and its API are the only public part, all under /join and
+  // /api/join so a reverse proxy can expose them and nothing else. They read no session and carry their own rate limits.
+  { methods: ["GET"], url: "/join/:code", auth: "public" },
+  { methods: ["POST"], url: "/api/join/invite", auth: "public", bodyLimit: publicBodyLimitBytes },
+  { methods: ["POST"], url: "/api/join/plex", auth: "public", bodyLimit: publicBodyLimitBytes },
+  { methods: ["POST"], url: "/api/join/plex/check", auth: "public", bodyLimit: publicBodyLimitBytes },
+  { methods: ["POST"], url: "/api/join", auth: "public", bodyLimit: publicBodyLimitBytes },
+  // Managing invites changes no library data, so it stays open during setup and path migrations.
+  { methods: ["GET"], url: "/api/invites", permission: "invites.manage" },
+  { methods: ["GET"], url: "/api/invites/servers/:serverId/libraries", permission: "invites.manage" },
+  { methods: ["POST"], url: "/api/invites", permission: "invites.manage", libraryLock: "exempt" },
+  { methods: ["POST"], url: "/api/invites/:id/revoke", permission: "invites.manage", libraryLock: "exempt" },
+  { methods: ["POST"], url: "/api/invites/users/:id/remove-access", permission: "invites.manage", libraryLock: "exempt" },
+  { methods: ["PUT"], url: "/api/invites/get-started", permission: "invites.manage", libraryLock: "exempt" }
 ];
 
 /** Every table entry, so a test can check that none has outlived its route. */
@@ -325,7 +340,8 @@ export function isDirectLoopbackRequest(request: FastifyRequest): boolean {
   return request.headers["x-forwarded-for"] === undefined && request.headers.forwarded === undefined && request.headers["x-real-ip"] === undefined;
 }
 
-const reservedPrefixes = ["/api", "/documentation", "/assets"];
+// /join paths other than a join link get a plain 404 too, so a proxy that forwards /join never serves the admin app.
+const reservedPrefixes = ["/api", "/documentation", "/assets", "/join"];
 
 /**
  * Normalises a raw request path the way a lenient proxy or file server might:

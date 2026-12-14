@@ -1,5 +1,20 @@
+import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
+
+// The public join page is its own small entry, so it never loads the admin app. In development, /join/<code> serves it
+// the way the server does in production.
+function joinPageInDev(): Plugin {
+  return {
+    name: "srtl-join-page",
+    configureServer(server) {
+      server.middlewares.use((request, _response, next) => {
+        if (request.url && /^\/join\/[^/?#]+\/?(?:[?#].*)?$/.test(request.url)) request.url = "/join.html";
+        next();
+      });
+    }
+  };
+}
 
 export default defineConfig(({ command }) => {
   const devMode = command === "serve";
@@ -8,7 +23,7 @@ export default defineConfig(({ command }) => {
   const apiOrigin = new URL(apiTarget).origin;
 
   return {
-    plugins: [react()],
+    plugins: [react(), joinPageInDev()],
     root: ".",
     server: {
       port: webPort,
@@ -29,7 +44,13 @@ export default defineConfig(({ command }) => {
       port: webPort
     },
     build: {
-      outDir: "dist/client"
+      outDir: "dist/client",
+      rollupOptions: {
+        input: {
+          main: fileURLToPath(new URL("index.html", import.meta.url)),
+          join: fileURLToPath(new URL("join.html", import.meta.url))
+        }
+      }
     }
   };
 });

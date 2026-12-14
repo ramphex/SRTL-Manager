@@ -2014,6 +2014,15 @@ export function JobScope({
     );
   }
 
+  if (job.type === "invite_expiry") {
+    return (
+      <span className="job-scope-cell">
+        <span>Invited people</span>
+        <small>Access that ran out</small>
+      </span>
+    );
+  }
+
   if (job.type === "backup") {
     const options = recordFromUnknown(job.options) ?? recordFromUnknown(recordFromUnknown(job.progress)?.options);
     return (

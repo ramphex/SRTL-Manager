@@ -9379,3 +9379,29 @@ button.danger-button:hover:not(:disabled) {
   .stacks-panel .panel-title-actions { margin-left: 0; width: 100%; justify-content: flex-start; }
   .stacks-panel .panel-title-actions button { white-space: nowrap; }
 }
+
+/* Invites */
+.invite-dialog { max-width: 640px; }
+.invite-form { display: grid; gap: 14px; }
+.invite-field { display: grid; gap: 4px; min-width: 0; }
+.invite-field > span { color: var(--muted-strong); font-size: 13px; font-weight: 600; }
+.invite-field-row { display: grid; gap: 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.invite-server { border: 1px solid var(--border-soft); border-radius: 8px; margin: 0; min-width: 0; padding: 8px 12px 12px; }
+.invite-server legend { padding: 0 4px; }
+.invite-check { align-items: center; display: inline-flex; gap: 8px; }
+.invite-libraries { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 6px; }
+.invite-muted { color: var(--muted); display: block; font-size: 12px; }
+.invite-error { color: var(--bad); display: block; font-size: 12px; }
+.invite-account-list { display: grid; gap: 6px; list-style: none; margin: 0; padding: 0; }
+.invite-account-list li { align-items: flex-start; display: flex; gap: 6px; min-width: 0; }
+.invite-account-list .server-kind-icon { margin-top: 3px; }
+.invite-row-actions { text-align: right; white-space: nowrap; }
+.invite-row-actions button + button { margin-left: 6px; }
+.invite-created { display: grid; gap: 12px; }
+.invite-link-field { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; width: 100%; }
+.invite-get-started { box-sizing: border-box; font: inherit; min-height: 140px; resize: vertical; width: 100%; }
+.invite-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
+@media (max-width: 640px) {
+  .invite-field-row { grid-template-columns: minmax(0, 1fr); }
+  .invite-row-actions { text-align: left; white-space: normal; }
+}

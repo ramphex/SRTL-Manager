@@ -4,7 +4,8 @@ import type { WatchSyncSideState } from "../../shared/watchSync";
 import { WatchSyncError, normalizeServerUrl, watchSyncJson, watchSyncRequest } from "./watchSyncHttp";
 
 // Tests point these at local mocks; nothing else changes them.
-export const plexEndpoints = { plexTv: "https://plex.tv", plexApp: "https://app.plex.tv" };
+// clients.plex.tv answers the JSON sharing API Plex Web uses, such as accepting a library share.
+export const plexEndpoints = { plexTv: "https://plex.tv", plexApp: "https://app.plex.tv", plexClients: "https://clients.plex.tv" };
 
 const product = "SRTL Manager";
 
@@ -55,7 +56,10 @@ export interface PlexTvUser {
   restricted: boolean;
   machineIdentifiers: string[];
 }
-export interface PlexSharedServer { userId: string; accessToken: string | null; username: string | null }
+export interface PlexSharedServer { id: string | null; userId: string; accessToken: string | null; username: string | null }
+/** A library as plex.tv knows it: `id` is what sharing takes, `key` the section key on the server. */
+export interface PlexTvSection { id: string; key: string; title: string; type: string | null }
+export interface PlexPendingShare { id: string; ownerId: string | null; machineIdentifier: string | null }
 
 export class PlexTvClient {
   constructor(private readonly clientIdentifier: string) {}
@@ -111,10 +115,59 @@ export class PlexTvClient {
   // Each user's own access token for one server. Reading these never changes sharing or restrictions.
   async sharedServers(token: string, machineIdentifier: string, signal?: AbortSignal): Promise<PlexSharedServer[]> {
     return xmlElements(await this.xml(`/api/servers/${encodeURIComponent(machineIdentifier)}/shared_servers`, token, signal), "SharedServer").flatMap(({ attributes }) => attributes.userID ? [{
+      id: attributes.id || null,
       userId: attributes.userID,
       accessToken: attributes.accessToken || null,
       username: attributes.username || null
     }] : []);
+  }
+
+  // Invitations. Each call names the token it acts with: the server owner's to share and unshare, the joining
+  // person's own to accept a share. None of these is retried, so a timeout never shares twice.
+
+  /** The server's libraries with the ids plex.tv uses for sharing. */
+  async serverSections(token: string, machineIdentifier: string): Promise<PlexTvSection[]> {
+    const xml = await this.xml(`/api/servers/${encodeURIComponent(machineIdentifier)}`, token);
+    return xmlElements(xml, "Section").flatMap(({ attributes }) => attributes.id && attributes.key ? [{ id: attributes.id, key: attributes.key, title: attributes.title ?? attributes.key, type: attributes.type || null }] : []);
+  }
+
+  /** Shares libraries of one server with a Plex account, by its username or email. Plex sends that account an invite. */
+  async shareServer(token: string, machineIdentifier: string, invited: string, sectionIds: string[]): Promise<void> {
+    await watchSyncRequest({
+      url: `${plexEndpoints.plexTv}/api/servers/${encodeURIComponent(machineIdentifier)}/shared_servers`,
+      service: "plex.tv", trusted: true, method: "POST", retries: 0,
+      headers: plexHeaders(this.clientIdentifier, token),
+      body: JSON.stringify({ server_id: machineIdentifier, shared_server: { library_section_ids: sectionIds.map(Number), invited_email: invited }, sharing_settings: {} })
+    });
+  }
+
+  /** Ends one server share, leaving any other share and the Plex friendship alone. */
+  async removeSharedServer(token: string, machineIdentifier: string, sharedServerId: string): Promise<void> {
+    await watchSyncRequest({
+      url: `${plexEndpoints.plexTv}/api/servers/${encodeURIComponent(machineIdentifier)}/shared_servers/${encodeURIComponent(sharedServerId)}`,
+      service: "plex.tv", trusted: true, method: "DELETE", retries: 0, headers: plexHeaders(this.clientIdentifier, token)
+    });
+  }
+
+  /** Shares waiting for the token's account to accept them. */
+  async pendingShares(token: string): Promise<PlexPendingShare[]> {
+    const { data } = await watchSyncJson({ url: `${plexEndpoints.plexClients}/api/v2/shared_servers/invites/received/pending`, service: "plex.tv", trusted: true, retries: 0, headers: plexHeaders(this.clientIdentifier, token) });
+    if (!Array.isArray(data)) return [];
+    return data.flatMap((entry) => {
+      const invite = entry as { owner?: { id?: unknown }; sharedServers?: unknown };
+      const ownerId = invite.owner?.id !== undefined && invite.owner?.id !== null ? String(invite.owner.id) : null;
+      const servers = Array.isArray(invite.sharedServers) ? invite.sharedServers as Array<{ id?: unknown; machineIdentifier?: unknown }> : [];
+      return servers.flatMap((server) => server.id !== undefined && server.id !== null
+        ? [{ id: String(server.id), ownerId, machineIdentifier: typeof server.machineIdentifier === "string" ? server.machineIdentifier : null }]
+        : []);
+    });
+  }
+
+  async acceptShare(token: string, sharedServerId: string): Promise<void> {
+    await watchSyncRequest({
+      url: `${plexEndpoints.plexClients}/api/v2/shared_servers/${encodeURIComponent(sharedServerId)}/accept`,
+      service: "plex.tv", trusted: true, method: "POST", retries: 0, headers: plexHeaders(this.clientIdentifier, token)
+    });
   }
 }
 
@@ -207,6 +260,15 @@ export class PlexServerClient {
     return directories.flatMap((directory) => {
       const entry = directory as { key?: unknown; type?: unknown; title?: unknown };
       return (entry.type === "movie" || entry.type === "show") && entry.key !== undefined ? [{ key: String(entry.key), type: entry.type, title: typeof entry.title === "string" ? entry.title : String(entry.key) }] : [];
+    });
+  }
+
+  // Every library, of any type, for choosing what an invite shares.
+  async librarySections(): Promise<Array<{ key: string; type: string | null; title: string }>> {
+    const { directories } = containerOf((await this.get("/library/sections")).data);
+    return directories.flatMap((directory) => {
+      const entry = directory as { key?: unknown; type?: unknown; title?: unknown };
+      return entry.key !== undefined && entry.key !== null ? [{ key: String(entry.key), type: typeof entry.type === "string" ? entry.type : null, title: typeof entry.title === "string" ? entry.title : String(entry.key) }] : [];
     });
   }
 

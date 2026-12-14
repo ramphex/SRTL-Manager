@@ -6,6 +6,7 @@ import * as schema from "./schema";
 import type { DefaultStoragePolicy, SectionContentType, SectionSettings } from "../../shared/types";
 import { inferSectionContentType, normalizeSectionContentType } from "../../shared/sections";
 import { applyMediaServerKeyMigration, applyMediaServerKindMigration, applyMediaServerMigration } from "./mediaServerMigration";
+import { applyInvitationMigration } from "./invitationMigration";
 import { applyWatchSyncMigration } from "./watchSyncMigration";
 import { applyBackupMigration } from "./backupMigration";
 import { applyWorkerFileJobsMigration } from "./jobTypesMigration";
@@ -36,7 +37,7 @@ export interface DatabaseOpenOptions {
   discardUnreadableCredentials?: boolean;
 }
 
-export const currentSchemaVersion = 40;
+export const currentSchemaVersion = 41;
 
 const ddl = [
   `CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`,
@@ -1106,6 +1107,18 @@ async function initializeDatabase(pool: Pool): Promise<void> {
         // Drops the API key description a pre-release build stored; SRTL keeps none.
         await applyMediaServerKeyMigration(client);
         await client.query(`INSERT INTO schema_migrations (version, name, applied_at) VALUES (40, 'media_server_api_keys', $1)`, [nowIso()]);
+        await client.query("COMMIT");
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      }
+    }
+    if (!applied.has(41)) {
+      await client.query("BEGIN");
+      try {
+        // Invite links for Plex and Jellyfin, and the people who joined through them.
+        await applyInvitationMigration(client);
+        await client.query(`INSERT INTO schema_migrations (version, name, applied_at) VALUES (41, 'invitations', $1)`, [nowIso()]);
         await client.query("COMMIT");
       } catch (error) {
         await client.query("ROLLBACK");

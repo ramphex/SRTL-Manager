@@ -38,7 +38,7 @@ The account made during setup is the owner. There is always exactly one.
 | See library, jobs and Now Playing | Yes | Yes | Yes |
 | Run scans and audits, retry and cancel their jobs | Yes | Yes | Yes |
 | Copy titles to local | Yes | Yes | Yes |
-| Manage invites and joined users (when invitations arrive) | Yes | Yes | Yes |
+| Manage [invites](invitations.md) and joined people | Yes | Yes | Yes |
 | Purge, delete, orphan cleanup | Yes | Yes | No |
 | Settings, connections, API keys, paths, backups | Yes | Yes | No |
 | Storage policies, copies to remote, stopping a stream | Yes | Yes | No |

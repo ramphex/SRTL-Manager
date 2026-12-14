@@ -12,7 +12,7 @@ export interface AuthMe {
   setupRequired: boolean;
   user: { id: number; username: string; role: AccountRole; mustChangePassword: boolean } | null;
   /** Optional pages this instance turned on that the signed-in account may open. */
-  features?: { stacks?: boolean };
+  features?: { stacks?: boolean; invites?: boolean };
 }
 
 export interface AuthSessionInfo {
