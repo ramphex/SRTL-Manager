@@ -1,5 +1,5 @@
 import { StackHelperError, type StackHelper } from "../src/server/lib/stackHelper";
-import type { StackAction, StackHelperStatus, StackOperationSummary, StackRecord, StackState } from "../src/shared/stacks";
+import type { StackAction, StackHelperStatus, StackLogs, StackOperationSummary, StackRecord, StackState, StackStats } from "../src/shared/stacks";
 
 export function fakeStack(name: string, overrides: Partial<StackRecord> = {}): StackRecord {
   return {
@@ -21,6 +21,8 @@ export interface FakeHelperCall {
   action: string;
   stack?: string;
   value?: boolean;
+  container?: string | null;
+  lines?: number;
 }
 
 /** An in-memory stand-in for srtl-stack-helper: records calls and lets a test set its answers. */
@@ -108,8 +110,31 @@ export class FakeStackHelper implements StackHelper {
     return { autostart: this.autostart, holdNextBoot: this.holdNext };
   }
 
+  async logs(stack: string, container: string | null, lines: number): Promise<StackLogs> {
+    this.calls.push({ action: "logs", stack, container, lines });
+    if (this.failWith) throw this.failWith;
+    const record = this.stacks.find((item) => item.name === stack);
+    if (!record) throw new StackHelperError("rejected", "No stack has that name.", "unknown_stack");
+    const containers = record.containers.map((item) => item.name);
+    const chosen = container ?? containers[0];
+    if (!chosen) throw new StackHelperError("rejected", "This stack has no containers.", "not_found");
+    if (!containers.includes(chosen)) throw new StackHelperError("rejected", "That stack has no container with that name.", "unknown_container");
+    return { stack, container: chosen, containers, lines: [{ at: "2026-12-14T16:00:00.000Z", text: `${chosen} started` }], truncated: false, checkedAt: new Date().toISOString() };
+  }
+
+  async stats(): Promise<StackStats> {
+    this.calls.push({ action: "stats" });
+    if (this.failWith) throw this.failWith;
+    return {
+      checkedAt: new Date().toISOString(),
+      docker: true,
+      host: { memoryTotalBytes: 16 * 1024 ** 3, memoryUsedBytes: 6 * 1024 ** 3, swapTotalBytes: 4 * 1024 ** 3, swapUsedBytes: 0 },
+      stacks: this.stacks.map((stack) => ({ name: stack.name, cpuPercent: 1, memoryBytes: 1024 ** 2, memoryLimitBytes: null, containers: [] }))
+    };
+  }
+
   /** Calls that change something on the host. */
   changes(): FakeHelperCall[] {
-    return this.calls.filter((call) => call.action !== "status" && call.action !== "operation");
+    return this.calls.filter((call) => !["status", "operation", "logs", "stats"].includes(call.action));
   }
 }

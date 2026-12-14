@@ -13,6 +13,7 @@ const repoRoot = path.resolve(import.meta.dirname, "..");
 const helperPath = path.join(repoRoot, "host", "stack-helper", "srtl-stack-helper");
 const fakeDocker = path.join(repoRoot, "tests", "stackHelperFixtures", "fake-docker");
 const fakeSystemctl = path.join(repoRoot, "tests", "stackHelperFixtures", "fake-systemctl");
+const fakeJournalctl = path.join(repoRoot, "tests", "stackHelperFixtures", "fake-journalctl");
 const secret = "a-test-secret-that-is-long-enough-0123456789";
 
 function pythonVersion(): [number, number] | null {
@@ -34,9 +35,15 @@ interface Container {
   restartPolicy?: string;
   image?: string;
   imageId?: string;
+  logs?: string[];
+  logFlood?: number;
+  cpu?: string;
+  mem?: string;
 }
 interface FakeState {
   daemon: boolean;
+  journal?: Record<string, string[]>;
+  unitUsage?: Record<string, { cpu?: number; memory?: number; max?: number | string }>;
   stacks: Record<string, { services: string[]; containers: Container[]; delay?: number; fail?: string }>;
   units: Record<string, string>;
   repoDigests?: Record<string, string[]>;
@@ -70,6 +77,8 @@ async function makeHarness(): Promise<Harness> {
   await fs.writeFile(path.join(mountPath, "a-title"), "x");
   await fs.writeFile(path.join(root, "mountinfo"), `30 1 0:30 / ${mountPath} rw,relatime - fuse.example remote rw\n`);
   await fs.writeFile(path.join(root, "secret"), `${secret}\n`, { mode: 0o640 });
+  // 16 GiB of memory with 6 GiB available, and 4 GiB of swap with 1 GiB used.
+  await fs.writeFile(path.join(root, "meminfo"), "MemTotal:       16777216 kB\nMemFree:          524288 kB\nMemAvailable:    6291456 kB\nSwapTotal:       4194304 kB\nSwapFree:        3145728 kB\n");
   const socketPath = path.join(root, "run", "helper.sock");
   const config = `
 [helper]
@@ -78,7 +87,9 @@ secret_file = "${path.join(root, "secret")}"
 state_dir = "${path.join(root, "state")}"
 docker = "${fakeDocker}"
 systemctl = "${fakeSystemctl}"
+journalctl = "${fakeJournalctl}"
 mountinfo = "${path.join(root, "mountinfo")}"
+meminfo = "${path.join(root, "meminfo")}"
 step_limit = 4
 poll = 0.1
 retry_start = 0.5
@@ -184,7 +195,7 @@ async function calls(harness: Harness): Promise<Array<{ args: string[]; cwd: str
 
 /** Calls that change something, as opposed to the reads every status makes. */
 async function changingCalls(harness: Harness): Promise<string[]> {
-  const reads = new Set(["info", "ps", "inspect", "image", "is-active", "show", "config"]);
+  const reads = new Set(["info", "ps", "inspect", "image", "is-active", "show", "config", "logs", "stats", "journalctl"]);
   return (await calls(harness))
     .filter((call) => {
       const args = call.args[0] === "compose" ? call.args.filter((arg) => arg !== "--progress" && arg !== "plain").slice(1) : call.args[0] === "systemctl" ? call.args.slice(1) : call.args;
@@ -409,6 +420,109 @@ describe.skipIf(!hasPython)("srtl-stack-helper over its socket", () => {
     }
   });
 
+  it("reads the last lines of a stack's container, oldest first and without colour codes, and changes nothing", async () => {
+    await writeState(harness, (state) => {
+      state.stacks[harness.dirs.media]!.containers[0]!.logs = ["\u001b[32mstarting\u001b[0m server", "\u001b]0;title\u0007listening on 8080\r", "ready"];
+      state.stacks[harness.dirs.srtl]!.containers.find((item) => item.service === "api")!.logs = ["api up"];
+    });
+    const logs = await harness.client.logs("media", null, 200);
+    expect(logs).toMatchObject({ stack: "media", container: "media-server-1", containers: ["media-server-1"], truncated: false });
+    expect(logs.lines.map((line) => line.text)).toEqual(["starting server", "listening on 8080", "ready"]);
+    expect(logs.lines[0]!.at).toBe("2026-12-14T16:00:00.123Z");
+    const two = await harness.client.logs("media", null, 2);
+    expect(two.lines.map((line) => line.text)).toEqual(["listening on 8080", "ready"]);
+    const api = await harness.client.logs("srtl", "srtl-api-1", 50);
+    expect(api.containers).toEqual(["srtl-api-1", "srtl-migrate-1", "srtl-postgres-1", "srtl-worker-1"]);
+    expect(api.lines.map((line) => line.text)).toEqual(["api up"]);
+    const logCalls = (await calls(harness)).filter((call) => call.args[0] === "logs").map((call) => call.args.join(" "));
+    expect(logCalls).toEqual(["logs --tail 200 --timestamps -- media-server-1", "logs --tail 2 --timestamps -- media-server-1", "logs --tail 50 --timestamps -- srtl-api-1"]);
+    expect(await changingCalls(harness)).toEqual([]);
+  });
+
+  it("reads a systemd stack's unit from the journal", async () => {
+    await writeState(harness, (state) => { state.journal = { "test-nas.mount": ["systemd[1]: Mounted the NAS."] }; });
+    const logs = await harness.client.logs("nas", null, 10);
+    expect(logs).toMatchObject({ container: "test-nas.mount", containers: ["test-nas.mount"], lines: [{ at: "2026-12-14T15:00:00.000Z", text: "systemd[1]: Mounted the NAS." }] });
+    const journal = (await calls(harness)).find((call) => call.args[0] === "journalctl");
+    expect(journal?.args).toEqual(["journalctl", "-u", "test-nas.mount", "-n", "10", "--no-pager", "--no-hostname", "-q", "--utc", "-o", "short-iso-precise"]);
+    await expect(harness.client.logs("nas", "other.mount", 10)).rejects.toMatchObject({ code: "unknown_container" });
+  });
+
+  it("refuses log reads outside a stack's own containers and outside the line limits", async () => {
+    const refusals: Array<[Record<string, unknown>, string]> = [
+      [{ action: "logs", stack: "media", container: "srtl-api-1" }, "unknown_container"],
+      [{ action: "logs", stack: "media", container: "media-server-1; rm -rf /" }, "bad_request"],
+      [{ action: "logs", stack: "media", container: "../media-server-1" }, "bad_request"],
+      [{ action: "logs", stack: "media", container: "--follow" }, "bad_request"],
+      [{ action: "logs", stack: "media", container: 7 }, "bad_request"],
+      [{ action: "logs", stack: "media", lines: 0 }, "bad_request"],
+      [{ action: "logs", stack: "media", lines: 2001 }, "bad_request"],
+      [{ action: "logs", stack: "media", lines: 1.5 }, "bad_request"],
+      [{ action: "logs", stack: "media", lines: "200" }, "bad_request"],
+      [{ action: "logs", stack: "media", lines: true }, "bad_request"],
+      [{ action: "logs", stack: "media", since: 3 }, "bad_request"],
+      [{ action: "logs", stack: "media", args: ["--follow"] }, "bad_request"],
+      [{ action: "logs", stack: "nope" }, "unknown_stack"],
+      [{ action: "logs" }, "bad_request"],
+      [{ action: "stats", stack: "media" }, "bad_request"]
+    ];
+    for (const [fields, code] of refusals) {
+      const answer = await rawRequest(harness.socketPath, request(fields));
+      expect(answer, JSON.stringify(fields)).toMatchObject({ ok: false, error: code });
+    }
+    expect((await calls(harness)).filter((call) => call.args[0] === "logs")).toEqual([]);
+    const most = await rawRequest(harness.socketPath, request({ action: "logs", stack: "media", lines: 2000 }));
+    expect(most.ok).toBe(true);
+  });
+
+  it("keeps only the newest part of an oversized log, and cuts very long lines", async () => {
+    await writeState(harness, (state) => {
+      const server = state.stacks[harness.dirs.media]!.containers[0]!;
+      server.logs = [`long ${"y".repeat(10_000)}`];
+      server.logFlood = 1999;
+    });
+    const logs = await harness.client.logs("media", null, 2000);
+    expect(logs.truncated).toBe(true);
+    expect(logs.lines.length).toBeGreaterThan(100);
+    expect(logs.lines.length).toBeLessThan(2000);
+    expect(logs.lines.at(-1)!.text.startsWith("flood line 1998 ")).toBe(true);
+    expect(logs.lines.every((line) => line.text.startsWith("flood line "))).toBe(true);
+    expect(logs.lines.reduce((total, line) => total + line.text.length, 0)).toBeLessThanOrEqual(512 * 1024);
+    await writeState(harness, (state) => { delete state.stacks[harness.dirs.media]!.containers[0]!.logFlood; });
+    const long = await harness.client.logs("media", null, 5);
+    expect(long.truncated).toBe(false);
+    expect(long.lines[0]!.text).toHaveLength(4001);
+    expect(long.lines[0]!.text.endsWith("\u2026")).toBe(true);
+    await writeState(harness, (state) => { delete state.stacks[harness.dirs.media]!.containers[0]!.logs; });
+  });
+
+  it("reports CPU and memory per container and per stack, and the host's memory and swap, from one docker stats call", async () => {
+    await new Promise((resolve) => setTimeout(resolve, 3_100)); // past the helper's short stats cache
+    await writeState(harness, (state) => {
+      state.stacks[harness.dirs.media]!.containers[0]!.cpu = "12.50%";
+      state.stacks[harness.dirs.media]!.containers[0]!.mem = "256MiB / 16GiB";
+      const api = state.stacks[harness.dirs.srtl]!.containers.find((item) => item.service === "api")!;
+      api.cpu = "200.00%";
+      api.mem = "1GiB / 2GiB";
+      state.unitUsage = { "test-nas.mount": { cpu: 1_000_000, memory: 2_097_152 } };
+    });
+    const stats = await harness.client.stats();
+    const again = await harness.client.stats();
+    expect(again.checkedAt).toBe(stats.checkedAt);
+    expect((await calls(harness)).filter((call) => call.args[0] === "stats")).toHaveLength(1);
+    expect(stats.host).toEqual({ memoryTotalBytes: 16 * 1024 ** 3, memoryUsedBytes: 10 * 1024 ** 3, swapTotalBytes: 4 * 1024 ** 3, swapUsedBytes: 1024 ** 3 });
+    const byName = Object.fromEntries(stats.stacks.map((stack) => [stack.name, stack]));
+    // A limit as large as the host's memory is no limit.
+    expect(byName.media).toMatchObject({ cpuPercent: 12.5, memoryBytes: 256 * 1024 ** 2, memoryLimitBytes: null, containers: [{ name: "media-server-1", cpuPercent: 12.5 }] });
+    expect(byName.srtl!.containers.find((item) => item.name === "srtl-api-1")).toEqual({ name: "srtl-api-1", cpuPercent: 200, memoryBytes: 1024 ** 3, memoryLimitBytes: 2 * 1024 ** 3 });
+    // The stopped migrate container has no row; the rest add up.
+    expect(byName.srtl!.containers.map((item) => item.name)).toEqual(["srtl-api-1", "srtl-postgres-1", "srtl-worker-1"]);
+    expect(byName.srtl!.cpuPercent).toBe(203);
+    expect(byName.nas).toMatchObject({ cpuPercent: null, memoryBytes: 2_097_152, containers: [{ name: "test-nas.mount" }] });
+    expect((await calls(harness)).find((call) => call.args[0] === "stats")?.args).toEqual(["stats", "--no-stream", "--no-trunc", "--format", "{{json .}}"]);
+    expect(await changingCalls(harness)).toEqual([]);
+  });
+
   it("reports each stack's mount check paths", async () => {
     const status = await harness.client.status();
     expect(Object.fromEntries(status.stacks.map((stack) => [stack.name, stack.mounts]))).toMatchObject({ media: [], srtl: [] });
@@ -510,6 +624,35 @@ describe.skipIf(!hasPython)("srtl-stack-helper on the command line", () => {
     const result = await cli("status");
     expect(result.code).toBe(78);
     expect(result.stderr).toContain("unknown setting 'shell'");
+  });
+
+  it("prints a stack's logs and refuses unknown containers and line counts off the limits", async () => {
+    await writeState(harness, (state) => { state.stacks[harness.dirs.media]!.containers[0]!.logs = ["\u001b[1mone\u001b[0m", "two", "three"]; });
+    const result = await cli("logs", "media", "--lines", "2");
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("Media server: media-server-1");
+    expect(result.stdout).toMatch(/ {2}two\n.* {2}three\n$/);
+    expect(result.stdout).not.toContain("one");
+    expect((await cli("logs", "media", "--container", "srtl-api-1")).code).toBe(64);
+    expect((await cli("logs", "media", "--container", "a b")).code).toBe(64);
+    expect((await cli("logs", "media", "--lines", "0")).code).toBe(64);
+    expect((await cli("logs", "media", "--lines", "2001")).code).toBe(64);
+    const unknown = await cli("logs", "nope");
+    expect(unknown.code).toBe(64);
+    expect(unknown.stderr).toContain("nas, remote, media, srtl");
+    expect((await calls(harness)).filter((call) => call.args[0] === "logs").map((call) => call.args.join(" "))).toEqual(["logs --tail 2 --timestamps -- media-server-1"]);
+    expect(await changingCalls(harness)).toEqual([]);
+  });
+
+  it("prints CPU and memory, and the same as JSON", async () => {
+    const text = await cli("stats");
+    expect(text.code, text.stderr).toBe(0);
+    expect(text.stdout).toContain("Host memory 10.0 GiB of 16.0 GiB, swap 1.0 GiB of 4.0 GiB");
+    expect(text.stdout).toContain("Media server [media]  CPU 1.5%  memory 100.0 MiB of 1.0 GiB");
+    const json = await cli("stats", "--json");
+    const body = JSON.parse(json.stdout) as { host: { memoryTotalBytes: number }; stacks: Array<{ name: string }> };
+    expect(body.host.memoryTotalBytes).toBe(16 * 1024 ** 3);
+    expect(body.stacks.map((stack) => stack.name)).toEqual(["nas", "remote", "media", "srtl"]);
   });
 
   it("refuses to serve with a secret everyone can read", async () => {

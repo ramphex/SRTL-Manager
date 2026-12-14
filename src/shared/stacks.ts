@@ -89,6 +89,45 @@ export interface StacksState {
   mounts: RequiredMountStatus[];
 }
 
+/** The most log lines SRTL asks the helper for, and the default. The helper enforces the same caps. */
+export const stackLogMaxLines = 2000;
+export const stackLogDefaultLines = 200;
+
+export interface StackLogLine {
+  /** When the line was written, in UTC, or null when the line carried no time. */
+  at: string | null;
+  text: string;
+}
+
+/** The last lines of one container of a stack, or of a systemd stack's unit. */
+export interface StackLogs {
+  stack: string;
+  container: string;
+  /** Everything this stack's logs can be read from: its containers, or its unit. */
+  containers: string[];
+  lines: StackLogLine[];
+  /** True when the helper's size cap dropped older lines. */
+  truncated: boolean;
+  checkedAt: string;
+}
+
+export interface StackUsage {
+  name: string;
+  /** Percent of one CPU core, so a busy container on several cores goes past 100. Null when unknown. */
+  cpuPercent: number | null;
+  memoryBytes: number | null;
+  /** Null when there is no limit below the host's memory. */
+  memoryLimitBytes: number | null;
+}
+
+export interface StackStats {
+  checkedAt: string;
+  /** False when Docker did not answer, so compose stacks have no figures. */
+  docker: boolean;
+  host: { memoryTotalBytes: number; memoryUsedBytes: number; swapTotalBytes: number; swapUsedBytes: number } | null;
+  stacks: Array<StackUsage & { containers: StackUsage[] }>;
+}
+
 /** What would be interrupted by stopping, restarting or updating a stack. */
 export interface StackImpact {
   runningCopies: number;

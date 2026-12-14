@@ -241,6 +241,8 @@ const routeTable: readonly RouteEntry[] = [
   { methods: ["GET"], url: "/api/stacks", permission: "stacks.manage" },
   { methods: ["GET"], url: "/api/stacks/impact", permission: "stacks.manage" },
   { methods: ["GET"], url: "/api/stacks/operations/:id", permission: "stacks.manage" },
+  { methods: ["GET"], url: "/api/stacks/stats", permission: "stacks.manage" },
+  { methods: ["GET"], url: "/api/stacks/:stack/logs", permission: "stacks.manage" },
   { methods: ["POST"], url: "/api/stacks/updates/check", permission: "stacks.manage", libraryLock: "exempt" },
   { methods: ["POST"], url: "/api/stacks/ordered-start", permission: "stacks.manage", libraryLock: "exempt", bodyLimit: publicBodyLimitBytes },
   { methods: ["POST"], url: "/api/stacks/ordered-stop", permission: "stacks.manage", libraryLock: "exempt", bodyLimit: publicBodyLimitBytes },

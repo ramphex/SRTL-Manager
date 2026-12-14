@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-HELPER_VERSION = "1.1.0"
+HELPER_VERSION = "1.2.0"
 PROTOCOL_VERSION = 1
 DEFAULT_CONFIG = "/etc/srtl-stack-helper/config.toml"
 NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
@@ -53,6 +53,15 @@ MAX_CONNECTIONS = 16
 MAX_OPERATION_LINES = 4000
 KEPT_OPERATIONS = 20
 STATUS_CACHE_SECONDS = 3.0
+STATS_CACHE_SECONDS = 3.0
+# Logs: a fixed number of lines from the end, never more than these caps.
+LOG_DEFAULT_LINES = 200
+LOG_MAX_LINES = 2000
+LOG_MAX_BYTES = 512 * 1024
+LOG_MAX_LINE_CHARS = 4000
+CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,199}$")
+# Terminal colour and cursor codes, and any other control character but tab.
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|[\x00-\x08\x0b-\x1f\x7f]")
 
 STACK_ACTIONS = ("start", "stop", "restart", "update")
 SET_ACTIONS = ("up-all", "down-all")
@@ -70,9 +79,11 @@ SOCKET_ACTIONS: dict[str, tuple[str, ...]] = {
     "down-all": (),
     "set-autostart": ("value",),
     "hold-next-boot": ("value",),
+    "logs": ("stack", "container", "lines"),
+    "stats": (),
 }
 ENVELOPE_FIELDS = ("v", "secret", "action")
-REQUEST_FIELDS = frozenset(ENVELOPE_FIELDS + ("stack", "value", "operation", "since"))
+REQUEST_FIELDS = frozenset(ENVELOPE_FIELDS + ("stack", "value", "operation", "since", "container", "lines"))
 
 
 def now_iso() -> str:
@@ -120,7 +131,9 @@ class Config:
     docker: str
     systemctl: str
     find: str
+    journalctl: str
     mountinfo: str
+    meminfo: str
     step_limit: float
     poll: float
     retry_start: float
@@ -188,7 +201,7 @@ def parse_config(data: dict[str, Any], path: str = "<config>") -> Config:
         raise ConfigError("[helper] must be a table")
     _only_keys(
         helper,
-        {"socket", "socket_group", "secret_file", "state_dir", "docker", "systemctl", "find", "mountinfo", "step_limit", "poll", "retry_start", "io_timeout", "stop_timeout", "update_check_hours", "keep_as_before"},
+        {"socket", "socket_group", "secret_file", "state_dir", "docker", "systemctl", "find", "journalctl", "mountinfo", "meminfo", "step_limit", "poll", "retry_start", "io_timeout", "stop_timeout", "update_check_hours", "keep_as_before"},
         "[helper]",
     )
     where = "[helper]"
@@ -295,7 +308,9 @@ def parse_config(data: dict[str, Any], path: str = "<config>") -> Config:
         docker=_absolute(_expect(helper, "docker", str, where, "/usr/bin/docker"), where, "docker"),
         systemctl=_absolute(_expect(helper, "systemctl", str, where, "/usr/bin/systemctl"), where, "systemctl"),
         find=_absolute(_expect(helper, "find", str, where, "/usr/bin/find"), where, "find"),
+        journalctl=_absolute(_expect(helper, "journalctl", str, where, "/usr/bin/journalctl"), where, "journalctl"),
         mountinfo=_absolute(_expect(helper, "mountinfo", str, where, "/proc/self/mountinfo"), where, "mountinfo"),
+        meminfo=_absolute(_expect(helper, "meminfo", str, where, "/proc/meminfo"), where, "meminfo"),
         step_limit=step_limit,
         poll=poll,
         retry_start=retry_start,
@@ -555,6 +570,275 @@ def unit_state(cfg: Config, unit: str) -> str:
     code, output = run_command([cfg.systemctl, "is-active", unit], timeout=cfg.io_timeout)
     value = output.strip().splitlines()[-1] if output.strip() else ""
     return value if re.fullmatch(r"[a-z-]{1,20}", value) else ("unknown" if code != 0 else "active")
+
+
+# --------------------------------------------------------------------------- logs
+
+
+def run_tail(args: list[str], *, timeout: float, max_bytes: int) -> tuple[int, bytes, bool]:
+    """Runs a command and keeps only the last `max_bytes` of its output, so a huge log never fills memory.
+
+    Returns the exit code (124 on timeout, 127 if it could not start), the kept bytes, and whether
+    anything before them was dropped.
+    """
+    env = {**os.environ, "NO_COLOR": "1", "LC_ALL": "C", "SYSTEMD_COLORS": "0", "SYSTEMD_PAGER": ""}
+    try:
+        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    except OSError as error:
+        return 127, str(error).encode(), False
+    kept = bytearray()
+    dropped = [False]
+
+    def pump() -> None:
+        assert process.stdout is not None
+        while True:
+            chunk = process.stdout.read(65536)
+            if not chunk:
+                return
+            kept.extend(chunk)
+            if len(kept) > max_bytes:
+                del kept[: len(kept) - max_bytes]
+                dropped[0] = True
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    reader.join(timeout)
+    if reader.is_alive():
+        _kill_group(process)
+        reader.join(3)
+        return 124, bytes(kept), dropped[0]
+    try:
+        code = process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        _kill_group(process)
+        code = 124
+    return code, bytes(kept), dropped[0]
+
+
+def clean_log_text(text: str) -> str:
+    text = ANSI_RE.sub("", text.replace("\r", ""))
+    return text if len(text) <= LOG_MAX_LINE_CHARS else text[:LOG_MAX_LINE_CHARS] + "…"
+
+
+def _iso_utc(value: str) -> str | None:
+    """A timestamp from docker (RFC 3339 with nanoseconds) or journalctl (ISO with offset), as UTC with milliseconds."""
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:[.,](\d+))?(Z|[+-]\d{2}:?\d{2})", value)
+    if not match:
+        return None
+    zone = "+00:00" if match.group(3) == "Z" else match.group(3)
+    if re.fullmatch(r"[+-]\d{4}", zone):
+        zone = zone[:3] + ":" + zone[3:]
+    fraction = (match.group(2) or "0")[:6].ljust(6, "0")
+    try:
+        moment = datetime.fromisoformat(f"{match.group(1)}.{fraction}{zone}")
+    except ValueError:
+        return None
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def parse_log_lines(raw: bytes, dropped: bool, limit: int) -> list[dict[str, Any]]:
+    """One entry per line: its time when the line starts with one, and the text without colour codes."""
+    lines = raw.decode("utf-8", "replace").split("\n")
+    if dropped and lines:
+        lines = lines[1:]  # the first line was cut in half by the byte cap
+    keyed: list[tuple[str, int, dict[str, Any]]] = []
+    last = ""
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        first, _, rest = line.partition(" ")
+        at = _iso_utc(first)
+        last = at or last  # a line without a time stays with the line before it
+        keyed.append((last, index, {"at": at, "text": clean_log_text(rest if at else line)}))
+    # docker writes a container's stdout and stderr separately; their times put them back in order.
+    keyed.sort(key=lambda item: (item[0], item[1]))
+    return [entry for _, _, entry in keyed][-limit:]
+
+
+def log_targets(cfg: Config, stack: Stack) -> list[str] | None:
+    """What a stack's logs can be read from: its containers, newest service order, or its unit."""
+    if stack.kind == "systemd":
+        assert stack.unit is not None
+        return [stack.unit]
+    containers = compose_containers(cfg, stack)
+    if containers is None:
+        return None
+    return [container["name"] for container in containers if container["name"]]
+
+
+def read_logs(cfg: Config, stack: Stack, container: str | None, lines: int) -> dict[str, Any]:
+    """The last `lines` lines of one container of a stack, or of a systemd stack's unit. Read-only."""
+    targets = log_targets(cfg, stack)
+    if targets is None:
+        raise RequestError("unavailable", "Docker is not answering.")
+    if not targets:
+        raise RequestError("not_found", "This stack has no containers.")
+    if container is None:
+        container = targets[0]
+    elif container not in targets:
+        raise RequestError("unknown_container", "That stack has no container with that name.")
+    if stack.kind == "systemd":
+        args = [cfg.journalctl, "-u", container, "-n", str(lines), "--no-pager", "--no-hostname", "-q", "--utc", "-o", "short-iso-precise"]
+    else:
+        args = [cfg.docker, "logs", "--tail", str(lines), "--timestamps", "--", container]
+    code, raw, dropped = run_tail(args, timeout=cfg.io_timeout, max_bytes=LOG_MAX_BYTES)
+    if code == 124:
+        raise RequestError("unavailable", "Reading the logs took too long.")
+    if code != 0:
+        raise RequestError("unavailable", clean_log_text(raw.decode("utf-8", "replace").strip().splitlines()[-1] if raw.strip() else "The logs could not be read."))
+    return {
+        "stack": stack.name,
+        "container": container,
+        "containers": targets,
+        "lines": parse_log_lines(raw, dropped, lines),
+        "truncated": dropped,
+        "checkedAt": now_iso(),
+    }
+
+
+# --------------------------------------------------------------------------- CPU and memory
+
+_SIZE_UNITS = {"b": 1, "kb": 1000, "kib": 1024, "mb": 1000**2, "mib": 1024**2, "gb": 1000**3, "gib": 1024**3, "tb": 1000**4, "tib": 1024**4}
+
+
+def parse_size(text: str) -> int | None:
+    match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*", text or "")
+    if not match or match.group(2).lower() not in _SIZE_UNITS:
+        return None
+    return int(float(match.group(1)) * _SIZE_UNITS[match.group(2).lower()])
+
+
+def parse_percent(text: str) -> float | None:
+    match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*%\s*", text or "")
+    return round(float(match.group(1)), 2) if match else None
+
+
+def read_host_memory(cfg: Config) -> dict[str, int] | None:
+    values: dict[str, int] = {}
+    try:
+        with open(cfg.meminfo, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                key, _, rest = line.partition(":")
+                parts = rest.split()
+                if parts and parts[0].isdigit():
+                    values[key.strip()] = int(parts[0]) * (1024 if len(parts) > 1 and parts[1].lower() == "kb" else 1)
+    except OSError:
+        return None
+    if "MemTotal" not in values:
+        return None
+    total = values["MemTotal"]
+    available = values.get("MemAvailable", values.get("MemFree", 0))
+    swap_total = values.get("SwapTotal", 0)
+    return {
+        "memoryTotalBytes": total,
+        "memoryUsedBytes": max(0, total - available),
+        "swapTotalBytes": swap_total,
+        "swapUsedBytes": max(0, swap_total - values.get("SwapFree", swap_total)),
+    }
+
+
+def docker_stats(cfg: Config) -> dict[str, dict[str, Any]] | None:
+    """CPU and memory of every running container, from one `docker stats --no-stream` call."""
+    code, output = run_command([cfg.docker, "stats", "--no-stream", "--no-trunc", "--format", "{{json .}}"], timeout=cfg.io_timeout)
+    if code != 0:
+        return None
+    found: dict[str, dict[str, Any]] = {}
+    for line in output.splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or not isinstance(item.get("Name"), str):
+            continue
+        used, _, limit = str(item.get("MemUsage", "")).partition("/")
+        found[item["Name"].lstrip("/")] = {"cpuPercent": parse_percent(str(item.get("CPUPerc", ""))), "memoryBytes": parse_size(used), "memoryLimitBytes": parse_size(limit)}
+    return found
+
+
+def unit_usage(cfg: Config, units: list[str]) -> dict[str, dict[str, Any]]:
+    """CPU time and memory of systemd units from their accounting, in one `systemctl show` call."""
+    if not units:
+        return {}
+    code, output = run_command([cfg.systemctl, "show", "-p", "Id", "-p", "CPUUsageNSec", "-p", "MemoryCurrent", "-p", "MemoryMax", *units], timeout=cfg.io_timeout)
+    if code != 0:
+        return {}
+    usage: dict[str, dict[str, Any]] = {}
+    for block in re.split(r"\n\s*\n", output.strip()):
+        values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        unit = values.get("Id")
+        if unit not in units:
+            continue
+        number = lambda key: int(values[key]) if values.get(key, "").isdigit() and int(values[key]) < 2**63 else None  # noqa: E731 - "[not set]" and infinity read as unknown
+        usage[unit] = {"cpuNsec": number("CPUUsageNSec"), "memoryBytes": number("MemoryCurrent"), "memoryLimitBytes": number("MemoryMax")}
+    return usage
+
+
+class StatsReader:
+    """CPU and memory per container and per stack, and the host's memory and swap.
+
+    CPU for a systemd unit is the change in its CPU time since the previous read, so the first read
+    has none. A container limit as large as the host's memory means no limit.
+    """
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.lock = threading.Lock()
+        self.cache: tuple[float, dict[str, Any]] | None = None
+        self.previous_cpu: dict[str, tuple[float, int]] = {}
+
+    def read(self, containers_of: Callable[[], dict[str, list[str]]]) -> dict[str, Any]:
+        with self.lock:
+            if self.cache and time.monotonic() - self.cache[0] < STATS_CACHE_SECONDS:
+                return self.cache[1]
+            body = self._read(containers_of())
+            self.cache = (time.monotonic(), body)
+            return body
+
+    def _read(self, containers_of: dict[str, list[str]]) -> dict[str, Any]:
+        host = read_host_memory(self.cfg)
+        host_total = host["memoryTotalBytes"] if host else None
+        compose = [stack for stack in self.cfg.stacks if stack.kind == "compose"]
+        units = [stack.unit for stack in self.cfg.stacks if stack.kind == "systemd" and stack.unit]
+        containers = docker_stats(self.cfg) if compose else {}
+        unit_values = unit_usage(self.cfg, units)
+        now = time.monotonic()
+
+        def limit(value: int | None) -> int | None:
+            if value is None or value <= 0:
+                return None
+            return None if host_total and value >= host_total * 0.98 else value
+
+        stacks = []
+        for stack in self.cfg.stacks:
+            rows: list[dict[str, Any]] = []
+            if stack.kind == "systemd" and stack.unit:
+                usage = unit_values.get(stack.unit)
+                cpu = None
+                if usage and usage["cpuNsec"] is not None:
+                    before = self.previous_cpu.get(stack.unit)
+                    if before and now > before[0] and usage["cpuNsec"] >= before[1]:
+                        cpu = round((usage["cpuNsec"] - before[1]) / ((now - before[0]) * 1e9) * 100, 2)
+                    self.previous_cpu[stack.unit] = (now, usage["cpuNsec"])
+                if usage and (cpu is not None or usage["memoryBytes"] is not None):
+                    rows.append({"name": stack.unit, "cpuPercent": cpu, "memoryBytes": usage["memoryBytes"], "memoryLimitBytes": limit(usage["memoryLimitBytes"])})
+            elif containers is not None:
+                for name in containers_of.get(stack.name, []):
+                    found = containers.get(name)
+                    if found:
+                        rows.append({"name": name, "cpuPercent": found["cpuPercent"], "memoryBytes": found["memoryBytes"], "memoryLimitBytes": limit(found["memoryLimitBytes"])})
+            cpus = [row["cpuPercent"] for row in rows if row["cpuPercent"] is not None]
+            memories = [row["memoryBytes"] for row in rows if row["memoryBytes"] is not None]
+            limits = [row["memoryLimitBytes"] for row in rows]
+            stacks.append(
+                {
+                    "name": stack.name,
+                    "cpuPercent": round(sum(cpus), 2) if cpus else None,
+                    "memoryBytes": sum(memories) if memories else None,
+                    "memoryLimitBytes": sum(limits) if rows and all(value is not None for value in limits) else None,
+                    "containers": rows,
+                }
+            )
+        return {"checkedAt": now_iso(), "docker": containers is not None, "host": host, "stacks": stacks}
 
 
 @dataclass
@@ -1185,6 +1469,16 @@ def validate_request(cfg: Config, request: Any, secret: str) -> tuple[str, dict[
         if action == "update" and stack.kind != "compose":
             raise RequestError("not_allowed", "Only compose stacks can be updated here.")
         fields["stack"] = stack
+    if "lines" in allowed:
+        lines = request.get("lines", LOG_DEFAULT_LINES)
+        if isinstance(lines, bool) or not isinstance(lines, int) or not 1 <= lines <= LOG_MAX_LINES:
+            raise RequestError("bad_request", f"'lines' must be a whole number from 1 to {LOG_MAX_LINES}.")
+        fields["lines"] = lines
+    if "container" in allowed:
+        container = request.get("container")
+        if container is not None and (not isinstance(container, str) or not CONTAINER_RE.fullmatch(container)):
+            raise RequestError("bad_request", "The container name is not valid.")
+        fields["container"] = container
     if "value" in allowed:
         value = request.get("value")
         if not isinstance(value, bool):
@@ -1215,8 +1509,13 @@ class Helper:
         self.mutex = threading.Lock()
         self.status_lock = threading.Lock()
         self.status_cache: tuple[float, dict[str, Any]] | None = None
+        self.stats = StatsReader(cfg)
 
     # Status ------------------------------------------------------------------
+
+    def container_names(self) -> dict[str, list[str]]:
+        """Each compose stack's container names, from the cached status, so stats add no docker calls of their own."""
+        return {stack["name"]: [container["name"] for container in stack["containers"]] for stack in self.status()["stacks"] if stack["kind"] == "compose"}
 
     def busy(self) -> dict[str, Any] | None:
         with self.mutex:
@@ -1332,6 +1631,10 @@ class Helper:
     def perform(self, action: str, fields: dict[str, Any], peer: str = "") -> dict[str, Any]:
         if action == "status":
             return self.status()
+        if action == "logs":
+            return read_logs(self.cfg, fields["stack"], fields["container"], fields["lines"])
+        if action == "stats":
+            return self.stats.read(self.container_names)
         if action == "boot-settings":
             return self.boot_settings()
         if action == "operation":
@@ -1564,6 +1867,46 @@ def print_status(cfg: Config, as_json: bool) -> int:
     return 0
 
 
+def _size(value: int | None) -> str:
+    if value is None:
+        return "-"
+    size = float(value)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return "-"
+
+
+def print_stats(cfg: Config, as_json: bool) -> int:
+    def containers_of() -> dict[str, list[str]]:
+        names: dict[str, list[str]] = {}
+        for stack in cfg.stacks:
+            if stack.kind == "compose":
+                names[stack.name] = [container["name"] for container in compose_containers(cfg, stack) or []]
+        return names
+
+    body = StatsReader(cfg).read(containers_of)
+    if as_json:
+        print(json.dumps(body, indent=2))
+        return 0
+    host = body["host"]
+    if host:
+        print(f"Host memory {_size(host['memoryUsedBytes'])} of {_size(host['memoryTotalBytes'])}, swap {_size(host['swapUsedBytes'])} of {_size(host['swapTotalBytes'])}")
+    if not body["docker"]:
+        print("Docker is not answering")
+    labels = {stack.name: stack.label for stack in cfg.stacks}
+    for stack in body["stacks"]:
+        cpu = f"{stack['cpuPercent']:.1f}%" if stack["cpuPercent"] is not None else "-"
+        limit = f" of {_size(stack['memoryLimitBytes'])}" if stack["memoryLimitBytes"] else ""
+        print(f"\n{labels.get(stack['name'], stack['name'])} [{stack['name']}]  CPU {cpu}  memory {_size(stack['memoryBytes'])}{limit}")
+        for row in stack["containers"]:
+            cpu = f"{row['cpuPercent']:.1f}%" if row["cpuPercent"] is not None else "-"
+            limit = f" of {_size(row['memoryLimitBytes'])}" if row["memoryLimitBytes"] else ""
+            print(f"  - {row['name']}: CPU {cpu}  memory {_size(row['memoryBytes'])}{limit}")
+    return 0
+
+
 def print_check(cfg: Config) -> int:
     """Read-only: one pass over every check. Starts and changes nothing."""
     print(f"srtl-stack-helper check: read-only, nothing is started (step limit is {cfg.step_limit:g}s)\n")
@@ -1610,6 +1953,12 @@ def main(argv: list[str] | None = None) -> int:
     hold = commands.add_parser("hold-next-boot", help="show, or hold the next boot with 'on' (only SRTL starts); 'off' cancels the hold")
     hold.add_argument("value", nargs="?", choices=("on", "off"))
     commands.add_parser("check-updates", help="ask each image's registry whether a newer image is out")
+    logs = commands.add_parser("logs", help="the last lines of a stack's container, or of a systemd stack's unit")
+    logs.add_argument("stack")
+    logs.add_argument("--container", help="one of the stack's containers (default: the first)")
+    logs.add_argument("--lines", type=int, default=LOG_DEFAULT_LINES, help=f"lines from the end, 1 to {LOG_MAX_LINES} (default {LOG_DEFAULT_LINES})")
+    stats = commands.add_parser("stats", help="CPU and memory per stack and container, and the host's memory and swap")
+    stats.add_argument("--json", action="store_true")
     commands.add_parser("validate-config", help="check the config file and the secret file")
     args = parser.parse_args(argv)
 
@@ -1629,6 +1978,7 @@ def main(argv: list[str] | None = None) -> int:
         tools = {"docker": cfg.docker, "find": cfg.find}
         if any(stack.kind == "systemd" for stack in cfg.stacks):
             tools["systemctl"] = cfg.systemctl
+            tools["journalctl"] = cfg.journalctl
         missing = [f"{key} = \"{value}\"" for key, value in tools.items() if not (os.path.isfile(value) and os.access(value, os.X_OK))]
         if missing:
             print(f"config error: not found or not executable: {', '.join(missing)}. Set the path in [helper].", file=sys.stderr)
@@ -1645,6 +1995,29 @@ def main(argv: list[str] | None = None) -> int:
         return print_status(cfg, args.json)
     if command == "check":
         return print_check(cfg)
+    if command == "logs":
+        stack = cfg.stack(args.stack)
+        if stack is None:
+            print(f"unknown stack '{args.stack}'. Stacks: {', '.join(item.name for item in cfg.stacks)}", file=sys.stderr)
+            return 64
+        if not 1 <= args.lines <= LOG_MAX_LINES:
+            print(f"--lines must be from 1 to {LOG_MAX_LINES}", file=sys.stderr)
+            return 64
+        if args.container is not None and not CONTAINER_RE.fullmatch(args.container):
+            print("the container name is not valid", file=sys.stderr)
+            return 64
+        try:
+            body = read_logs(cfg, stack, args.container, args.lines)
+        except RequestError as error:
+            print(error.message, file=sys.stderr)
+            return 64 if error.code in ("unknown_container", "not_found") else 1
+        print(f"{stack.label}: {body['container']}" + (f" (also: {', '.join(name for name in body['containers'] if name != body['container'])})" if len(body["containers"]) > 1 else ""))
+        for entry in body["lines"]:
+            at = datetime.fromisoformat(entry["at"].replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M:%S") if entry["at"] else ""
+            print(f"{at}  {entry['text']}" if at else entry["text"])
+        return 0
+    if command == "stats":
+        return print_stats(cfg, args.json)
     store = StateStore(cfg.state_dir)
     if command == "autostart":
         if args.value is not None:

@@ -22,6 +22,13 @@ def main(argv):
             value = units.get(args[1], "inactive")
             print(value)
             return 0 if value == "active" else 3
+        if args[:1] == ["show"] and "Id" in args:
+            blocks = []
+            for unit in [arg for arg in args[1:] if arg.endswith((".service", ".mount"))]:
+                usage = state.get("unitUsage", {}).get(unit, {})
+                blocks.append("\n".join([f"Id={unit}", f"CPUUsageNSec={usage.get('cpu', '[not set]')}", f"MemoryCurrent={usage.get('memory', '[not set]')}", f"MemoryMax={usage.get('max', 'infinity')}"]))
+            print("\n\n".join(blocks))
+            return 0
         if args[:1] == ["show"]:
             print("ExecStart={ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// --restart=false }")
             return 0

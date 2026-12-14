@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import net from "node:net";
 import type { StackSettings } from "../config";
-import type { StackAction, StackBootSettings, StackHelperProblem, StackHelperStatus, StackOperationPage, StackOperationSummary } from "../../shared/stacks";
+import type { StackAction, StackBootSettings, StackHelperProblem, StackHelperStatus, StackLogs, StackOperationPage, StackOperationSummary, StackStats } from "../../shared/stacks";
 
 /** One line of JSON each way; the helper refuses anything larger than 16 KiB. */
 const maxResponseBytes = 8 * 1024 * 1024;
@@ -25,7 +25,9 @@ type HelperRequest =
   | { action: "status" | "check-updates" | "boot-settings" | "up-all" | "down-all" }
   | { action: StackAction; stack: string }
   | { action: "operation"; operation: string; since: number }
-  | { action: "set-autostart" | "hold-next-boot"; value: boolean };
+  | { action: "set-autostart" | "hold-next-boot"; value: boolean }
+  | { action: "logs"; stack: string; container?: string; lines: number }
+  | { action: "stats" };
 
 export interface StackHelper {
   status(): Promise<StackHelperStatus>;
@@ -36,6 +38,10 @@ export interface StackHelper {
   checkUpdates(): Promise<{ checkedAt: string; checked: number }>;
   setAutostart(value: boolean): Promise<StackBootSettings>;
   holdNextBoot(value: boolean): Promise<StackBootSettings>;
+  /** The last lines of one of a stack's containers (the first when none is named), or of its unit. Read-only. */
+  logs(stack: string, container: string | null, lines: number): Promise<StackLogs>;
+  /** CPU and memory per stack and container, and the host's memory and swap. Read-only. */
+  stats(): Promise<StackStats>;
 }
 
 /**
@@ -79,6 +85,15 @@ export class SocketStackHelper implements StackHelper {
 
   holdNextBoot(value: boolean): Promise<StackBootSettings> {
     return this.call<StackBootSettings>({ action: "hold-next-boot", value });
+  }
+
+  logs(stack: string, container: string | null, lines: number): Promise<StackLogs> {
+    return this.call<StackLogs>({ action: "logs", stack, lines, ...(container ? { container } : {}) });
+  }
+
+  stats(): Promise<StackStats> {
+    // docker stats samples every container for about two seconds before it answers.
+    return this.call<StackStats>({ action: "stats" }, 30_000);
   }
 
   private async secret(): Promise<string> {
