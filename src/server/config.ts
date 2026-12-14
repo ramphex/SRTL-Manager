@@ -49,7 +49,19 @@ export interface AppConfig {
   pgBinDir: string | null;
   /** Where downloaded updates of the GeoLite2 City database for Now Playing locations are kept (SRTL_GEOIP_DIR). */
   geoipDir: string;
+  /** The Stacks page and its host helper (SRTL_STACKS). Off by default. */
+  stacks: StackSettings;
 }
+
+export interface StackSettings {
+  enabled: boolean;
+  /** The helper's Unix socket (SRTL_STACK_HELPER_SOCKET). */
+  socketPath: string;
+  /** The file holding the secret shared with the helper (SRTL_STACK_HELPER_SECRET_FILE). */
+  secretFile: string | null;
+}
+
+export const defaultStackHelperSocket = "/run/srtl-stack-helper/helper.sock";
 
 export interface NowPlayingStreamLimits {
   /** Open Now Playing streams one signed-in session may hold. */
@@ -304,6 +316,15 @@ export function discardUnreadableCredentialsSetting(rootDir = process.cwd()): bo
   return booleanSetting(process.env.SRTL_DISCARD_UNREADABLE_CREDENTIALS ?? envFile.SRTL_DISCARD_UNREADABLE_CREDENTIALS, false);
 }
 
+function stackSettings(envFile: ReturnType<typeof readEnvFile>): StackSettings {
+  const enabled = booleanSetting(process.env.SRTL_STACKS ?? envFile.SRTL_STACKS, false);
+  const socketPath = (process.env.SRTL_STACK_HELPER_SOCKET ?? envFile.SRTL_STACK_HELPER_SOCKET)?.trim() || defaultStackHelperSocket;
+  if (!path.isAbsolute(socketPath)) throw new Error(`SRTL_STACK_HELPER_SOCKET must be an absolute path: ${socketPath}`);
+  const secretFile = (process.env.SRTL_STACK_HELPER_SECRET_FILE ?? envFile.SRTL_STACK_HELPER_SECRET_FILE)?.trim() || null;
+  if (secretFile && !path.isAbsolute(secretFile)) throw new Error(`SRTL_STACK_HELPER_SECRET_FILE must be an absolute path: ${secretFile}`);
+  return { enabled, socketPath, secretFile };
+}
+
 export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const rootDir = overrides.rootDir ?? process.cwd();
   const envFile = readEnvFile(path.join(rootDir, ".env"));
@@ -329,10 +350,13 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const geoipDir = (overrides.geoipDir ?? process.env.SRTL_GEOIP_DIR ?? envFile.SRTL_GEOIP_DIR)?.trim() || path.join(dataDir, "geoip");
   if (!path.isAbsolute(geoipDir)) throw new Error(`SRTL_GEOIP_DIR must be an absolute path: ${geoipDir}`);
 
+  const stacks = overrides.stacks ?? stackSettings(envFile);
+
   return {
     rootDir,
     dataDir,
     databaseUrl,
+    stacks,
     backupDir,
     pgBinDir,
     geoipDir,

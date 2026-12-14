@@ -1,0 +1,25 @@
+# /etc/systemd/system/srtl-stack-helper.service
+# Listens on the socket SRTL Manager uses for stack actions.
+[Unit]
+Description=SRTL Manager stack helper
+Documentation=https://github.com/ramphex/SRTL-Manager/blob/main/docs/stack-management.md
+After=docker.service
+Wants=docker.service
+Before=srtl-stack-boot.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/srtl-stack-helper serve
+Restart=always
+RestartSec=5
+Environment=HOME=/root
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=srtl-stack-helper
+# The socket folder is bind-mounted into SRTL's containers, so the helper creates
+# it once and never removes it. Do not add RuntimeDirectory= here.
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -234,7 +234,18 @@ const routeTable: readonly RouteEntry[] = [
   { methods: ["POST"], url: "/api/settings/watch-sync/pairs/:pairId/approve", permission: "settings.manage" },
   { methods: ["POST"], url: "/api/settings/watch-sync/pairs/:pairId/sync", permission: "settings.manage" },
   { methods: ["GET"], url: "/api/settings/watch-sync/pairs/:pairId/backup", permission: "settings.manage" },
-  { methods: ["POST"], url: "/api/settings/watch-sync/pairs/:pairId/restore", permission: "settings.manage" }
+  { methods: ["POST"], url: "/api/settings/watch-sync/pairs/:pairId/restore", permission: "settings.manage" },
+
+  // Stacks, only when SRTL_STACKS is on. All of them sit under /api/stacks so a reverse proxy can refuse
+  // the whole feature with one rule. Actions stay open during a path migration: a mount may need starting.
+  { methods: ["GET"], url: "/api/stacks", permission: "stacks.manage" },
+  { methods: ["GET"], url: "/api/stacks/impact", permission: "stacks.manage" },
+  { methods: ["GET"], url: "/api/stacks/operations/:id", permission: "stacks.manage" },
+  { methods: ["POST"], url: "/api/stacks/updates/check", permission: "stacks.manage", libraryLock: "exempt" },
+  { methods: ["POST"], url: "/api/stacks/ordered-start", permission: "stacks.manage", libraryLock: "exempt", bodyLimit: publicBodyLimitBytes },
+  { methods: ["POST"], url: "/api/stacks/ordered-stop", permission: "stacks.manage", libraryLock: "exempt", bodyLimit: publicBodyLimitBytes },
+  { methods: ["PUT"], url: "/api/stacks/boot", permission: "stacks.manage", libraryLock: "exempt", bodyLimit: publicBodyLimitBytes },
+  { methods: ["POST"], url: "/api/stacks/:stack/:action", permission: "stacks.manage", libraryLock: "exempt", bodyLimit: publicBodyLimitBytes }
 ];
 
 /** Every table entry, so a test can check that none has outlived its route. */

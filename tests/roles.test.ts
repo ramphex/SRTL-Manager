@@ -93,8 +93,11 @@ async function startHarness(options: { apiDocsEnabled?: boolean } = {}): Promise
     autoMigrate: true,
     anonymousRequestsPerMinute: 100_000,
     paths: { symlinkDir: path.join(root, "links"), localDir: path.join(root, "local"), remoteDir: path.join(root, "remote") },
-    ...(options.apiDocsEnabled ? { apiDocsEnabled: true } : {})
-  });
+    ...(options.apiDocsEnabled ? { apiDocsEnabled: true } : {}),
+    // Every route exists, so every route is in the table walk. The helper is never installed here.
+    stacks: { enabled: true, socketPath: path.join(root, "no-helper.sock"), secretFile: null }
+    // Counting streams would wake the Now Playing hub, which the stream tests here expect asleep.
+  }, { stackRouteTiming: { activeStreams: async () => null } });
   app.app.log.level = "silent";
   await markOnboardingCompleteForExistingInstall(app.database.db);
   const setup = await app.app.inject({ method: "POST", url: "/api/auth/setup", payload: { setupToken: readSetupToken(app), username: "the-owner", password: ownerPassword, confirmPassword: ownerPassword } });
@@ -189,6 +192,16 @@ const approvedTable: Array<{ row: string; allowed: readonly AccountRole[]; reque
       ["PUT", "/api/now-playing/settings", { geoLookup: false }]
     ]
   },
+  {
+    row: "Stacks",
+    allowed: adminsAndUp,
+    requests: [
+      ["GET", "/api/stacks"],
+      ["GET", "/api/stacks/impact"],
+      ["POST", "/api/stacks/example/restart", { password: "wrong" }],
+      ["PUT", "/api/stacks/boot", { password: "wrong", autostart: true }]
+    ]
+  },
   { row: "Manage moderators", allowed: adminsAndUp, requests: [["GET", "/api/accounts"], ["POST", "/api/accounts", { username: "", role: "moderator", temporaryPassword: "x" }]] }
 ];
 
@@ -261,6 +274,7 @@ describe("roles and the permissions table", () => {
       ["invites.manage", true, true, true],
       ["library.delete", true, true, false],
       ["settings.manage", true, true, false],
+      ["stacks.manage", true, true, false],
       ["moderators.manage", true, true, false],
       ["admins.manage", true, false, false],
       ["ownership.transfer", true, false, false]

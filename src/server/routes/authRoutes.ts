@@ -30,6 +30,7 @@ import { listSecurityEvents, recordSecurityEvent } from "../securityEvents";
 import { sessionClient, type SessionAccess } from "../sessionAccess";
 import { setupStatusVisibleTo, type SetupTokenGate } from "../setupToken";
 import { describeUserAgent, minimumPasswordLength, type AuthMe, type AuthSessionList, type SecurityEventPage } from "../../shared/auth";
+import { roleHasPermission } from "../../shared/permissions";
 
 const usernameSchema = z.string({ error: "Username is required" }).trim().min(1, "Username is required").max(100, "Username must be 100 characters or fewer");
 const newPasswordSchema = z
@@ -85,6 +86,8 @@ export interface AuthRouteOptions {
   /** Caps concurrent password checks, see {@link ConcurrencyGate}. */
   verificationGate: ConcurrencyGate;
   securityEventRetentionDays: number;
+  /** Stack management is turned on (SRTL_STACKS). */
+  stacksEnabled?: boolean;
 }
 
 export function registerAuthRoutes(app: FastifyInstance, db: Db, options: AuthRouteOptions): void {
@@ -119,7 +122,12 @@ export function registerAuthRoutes(app: FastifyInstance, db: Db, options: AuthRo
   app.get("/api/auth/me", async (request, reply): Promise<AuthMe> => {
     const session = await sessions.resolve(request, reply);
     if (session) {
-      return { authenticated: true, user: { id: session.userId, username: session.username, role: session.role, mustChangePassword: session.mustChangePassword }, setupRequired: false };
+      return {
+        authenticated: true,
+        user: { id: session.userId, username: session.username, role: session.role, mustChangePassword: session.mustChangePassword },
+        setupRequired: false,
+        ...(options.stacksEnabled && roleHasPermission(session.role, "stacks.manage") ? { features: { stacks: true } } : {})
+      };
     }
     let setupRequired = false;
     if (setupStatusVisibleTo(request) && !(await hasOwner(db))) {

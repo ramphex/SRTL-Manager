@@ -4,6 +4,11 @@ All notable changes are documented here. The project follows Semantic Versioning
 
 ## [Unreleased]
 
+### Added
+
+- **Stack management (optional, off by default).** A Stacks page for owners and admins shows each Docker Compose stack on the host. It lists the containers, whether they run and are healthy, their image, and whether a newer image is out. It can start, stop, restart or update a stack, with live progress and health after an update. It can also start or stop the whole set in order, and set whether the stacks start at boot, or hold only the next boot. Every action asks for the password again. The page warns about running copies and active streams first. The work is done by `srtl-stack-helper`, a small root helper on the host that SRTL reaches over a Unix socket with a shared secret. SRTL never gets the Docker socket, and the helper acts only on the stacks in its own config. The helper also starts the stacks in order at boot (mounts first, then everything else together) and has a command line with the same actions. Turn it on with `SRTL_STACKS=true`. All routes sit under `/api/stacks`, so a reverse proxy can block them. See [Stack management](docs/stack-management.md).
+- **File work pauses while storage is down.** With stack management on, scans, audits, copies, purges and restores wait while a stack SRTL depends on is down, or is being stopped, restarted or updated. Jobs already running are requeued, not failed, and resume by themselves once the stack is back. Watch sync and database backups go on.
+
 ### Changed
 
 - **Staying signed in.** A browser is now signed out after 7 days without activity instead of 12 hours, and 30 days after sign-in instead of 14. Installs that set `SRTL_SESSION_IDLE_HOURS` or `SRTL_SESSION_MAX_AGE_DAYS` keep their own values.

@@ -20,6 +20,7 @@ SRTL Manager is a local-first web app for inventorying and maintaining a symlink
 - Optional Sonarr integration, the TV counterpart: policy tags on series, per-episode unmonitoring after copies to local storage (the series stays monitored), webhook-triggered series rescans, and any number of instances. See the [Sonarr guide](docs/sonarr.md).
 - Optional watch sync between Plex and Jellyfin: watched state and resume positions per user pair, one way or both ways, matched by exact SRTL path. See the [watch sync guide](docs/watch-sync.md).
 - Live Now Playing for connected Plex, Jellyfin and Dupelix servers: every stream with its play method, quality and SRTL storage source, next to the host's load. See the [Now Playing guide](docs/now-playing.md).
+- Optional stack management: status, start, stop, restart and update of the host's Docker Compose stacks, an ordered start and stop, and the boot order, through a small root helper instead of the Docker socket. Scans, copies and purges pause while a stack SRTL depends on is down. See [stack management](docs/stack-management.md).
 - Postgres-backed API and worker services in a hardened container stack.
 - Dark, light, and system themes with responsive administration views.
 
@@ -133,6 +134,10 @@ Requests without a session are limited to 600 a minute per client address, with 
 The [reverse proxy guide](docs/reverse-proxy.md) has step-by-step Nginx Proxy Manager settings (HTTPS, upload size, the Now Playing stream, blocking health detail, keeping Radarr and Sonarr webhooks on the LAN), an Authentik forward-auth setup, short Caddy and Traefik examples, and a checklist to finish before exposing SRTL to the internet.
 
 Error responses from the API never include stack traces, file paths, database text, or what Plex, Jellyfin, Radarr or Sonarr sent back. A failure that SRTL did not expect ends with `Reference: <id>`; the same ID is in the `X-Request-Id` response header and on the matching `docker compose logs api` lines, which hold the full detail. SRTL also keeps a short record of who started copies and purges, restored held files, discarded partial copies, removed media servers and Radarr or Sonarr instances, and stopped streams, with the time and the item IDs. A signed-in admin can read it at `/api/system/action-audit`.
+
+### Stack management
+
+`SRTL_STACKS=true` turns on the Stacks page and its `/api/stacks` routes. It is off by default. It needs `srtl-stack-helper` installed on the host, with its socket folder and secret mounted into the `api` and `worker` services. Set `SRTL_STACK_HELPER_SECRET_FILE` to the secret's path inside the containers. `SRTL_STACK_HELPER_SOCKET` defaults to `/run/srtl-stack-helper/helper.sock`. SRTL never gets the Docker socket. See [stack management](docs/stack-management.md) for installation, the boot order, and how the pause works.
 
 ## Backup And Restore
 

@@ -96,6 +96,11 @@ location ~ ^/api/health(/ready)?$ {
 location ^~ /documentation {
     return 404;
 }
+
+# Stack management (start, stop and update Docker stacks) stays on the LAN.
+location ^~ /api/stacks {
+    return 404;
+}
 ```
 
 What each part does:
@@ -104,6 +109,7 @@ What each part does:
 - **The event stream** needs buffering off and a long read timeout. Without them the page shows "reconnecting" every minute, because nginx closes an idle upstream after 60 seconds by default and buffers small events until they pile up. SRTL already sends `X-Accel-Buffering: no`, so buffering is usually off anyway; the block also sets the timeout and turns off gzip.
 - **`/api/health` and `/api/health/ready`** show worker state. SRTL already refuses them unless the request is a direct local one or comes from a signed-in account, and blocking them at the proxy adds a second layer. `/api/health/live` is left alone: it returns only that the service is running. Docker's own health check talks to the container directly and is not affected.
 - **`/documentation`** is the OpenAPI page. It is off unless `SRTL_API_DOCS=true`; the block makes sure it stays off the internet even if someone turns it on.
+- **`/api/stacks`** is [stack management](stack-management.md). It is off unless `SRTL_STACKS=true` and needs an admin who enters their password again for every action, but starting and stopping the host's stacks is not something to offer the internet. From outside, the Stacks page then shows "Not found"; on the LAN it keeps working.
 
 ### 3. Optional: an edge limit on sign-in
 
@@ -260,7 +266,7 @@ A single site block covers the same ground. Caddy gets HTTPS certificates on its
 ```caddyfile
 srtl.example.com {
     # Matchers
-    @private path /api/health /api/health/ready /documentation /documentation/*
+    @private path /api/health /api/health/ready /documentation /documentation/* /api/stacks /api/stacks/*
     @webhooks_lan {
         path /api/integrations/*
         remote_ip 192.168.1.0/24
@@ -318,7 +324,7 @@ labels:
   - traefik.http.middlewares.lan-only.ipallowlist.sourcerange=192.168.1.0/24
 ```
 
-Traefik streams server-sent events without extra settings. Set `SRTL_TRUST_PROXY` to Traefik's address, and configure `forwardedHeaders.trustedIPs` on the Traefik entry point so Traefik passes on only the client addresses it should. Block `/api/health` and `/documentation` with a router that has a higher priority and a `redirectregex` or a dummy service that returns 404, or leave them to SRTL, which already refuses them.
+Traefik streams server-sent events without extra settings. Set `SRTL_TRUST_PROXY` to Traefik's address, and configure `forwardedHeaders.trustedIPs` on the Traefik entry point so Traefik passes on only the client addresses it should. Block `/api/health`, `/documentation` and `/api/stacks` with a router that has a higher priority and a `redirectregex` or a dummy service that returns 404, or leave them to SRTL, which already refuses them.
 
 ## Before exposing to the internet
 
@@ -347,6 +353,7 @@ Work through this list in order. Each item is something that has gone wrong on r
 - [ ] Now Playing stream: buffering off, read timeout of an hour or more.
 - [ ] `/api/health` and `/api/health/ready` return 404 from outside. `/api/health/live` may stay public.
 - [ ] `/documentation` returns 404 from outside.
+- [ ] `/api/stacks` returns 404 from outside, if stack management is on.
 - [ ] Webhook paths answer only your LAN, and the webhook secrets are set in every Radarr and Sonarr instance.
 - [ ] A second sign-in (Authentik forward auth or a VPN) protects the admin host, restricted to a group of people you trust. The webhook paths and static app files are the only exceptions.
 

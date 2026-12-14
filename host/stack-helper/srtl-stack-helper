@@ -1,0 +1,1671 @@
+#!/usr/bin/env python3
+"""srtl-stack-helper: a small root helper for the Docker Compose stacks on one host.
+
+It runs a fixed list of actions on the stacks named in its own config file:
+status, start, stop, restart, update (pull, then up -d), an ordered start and
+stop of the whole set, and the boot start that honours the auto-start setting
+and a one-time hold for the next boot. The same actions are on the command line.
+
+SRTL Manager reaches it over a Unix socket and never gets the Docker socket.
+Every request carries the shared secret, names an action from the fixed list,
+and may only name a stack from this config. Paths, commands and compose
+arguments never come from a request.
+
+Standard library only. Python 3.11 or later (tomllib).
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import grp
+import hmac
+import json
+import os
+import re
+import signal
+import socket
+import socketserver
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+HELPER_VERSION = "1.0.0"
+PROTOCOL_VERSION = 1
+DEFAULT_CONFIG = "/etc/srtl-stack-helper/config.toml"
+NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
+UNIT_RE = re.compile(r"^[A-Za-z0-9@._:\\-]{1,200}\.(?:service|mount)$")
+OPERATION_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+MAX_REQUEST_BYTES = 16 * 1024
+MIN_SECRET_LENGTH = 32
+MAX_CONNECTIONS = 16
+MAX_OPERATION_LINES = 4000
+KEPT_OPERATIONS = 20
+STATUS_CACHE_SECONDS = 3.0
+
+STACK_ACTIONS = ("start", "stop", "restart", "update")
+SET_ACTIONS = ("up-all", "down-all")
+# What the socket accepts, with the fields each action takes. Nothing else is read from a request.
+SOCKET_ACTIONS: dict[str, tuple[str, ...]] = {
+    "status": (),
+    "check-updates": (),
+    "boot-settings": (),
+    "operation": ("operation", "since"),
+    "start": ("stack",),
+    "stop": ("stack",),
+    "restart": ("stack",),
+    "update": ("stack",),
+    "up-all": (),
+    "down-all": (),
+    "set-autostart": ("value",),
+    "hold-next-boot": ("value",),
+}
+ENVELOPE_FIELDS = ("v", "secret", "action")
+REQUEST_FIELDS = frozenset(ENVELOPE_FIELDS + ("stack", "value", "operation", "since"))
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+# --------------------------------------------------------------------------- config
+
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class MountCheck:
+    path: str
+    fstype: re.Pattern[str] | None
+    mountpoint: bool
+    not_empty: bool
+
+
+@dataclass(frozen=True)
+class Stack:
+    name: str
+    label: str
+    kind: str  # "compose" or "systemd"
+    dir: str | None
+    unit: str | None
+    gate: bool
+    srtl_depends: bool
+    is_self: bool
+    down_all: bool
+    health: str  # "healthy" or "running"
+    url: str | None
+    mounts: tuple[MountCheck, ...]
+
+
+@dataclass(frozen=True)
+class Config:
+    path: str
+    socket: str
+    socket_group: int | None
+    secret_file: str
+    state_dir: str
+    docker: str
+    systemctl: str
+    find: str
+    mountinfo: str
+    step_limit: float
+    poll: float
+    retry_start: float
+    io_timeout: float
+    stop_timeout: int
+    update_check_hours: float
+    keep_as_before: tuple[str, ...]
+    stacks: tuple[Stack, ...]
+
+    def stack(self, name: str) -> Stack | None:
+        return next((stack for stack in self.stacks if stack.name == name), None)
+
+
+def _expect(table: dict[str, Any], key: str, kind: type | tuple[type, ...], where: str, default: Any = None, required: bool = False) -> Any:
+    if key not in table:
+        if required:
+            raise ConfigError(f"{where}: '{key}' is required")
+        return default
+    value = table[key]
+    if isinstance(value, bool) and kind in (int, float, (int, float)):
+        raise ConfigError(f"{where}: '{key}' must be a number")
+    if not isinstance(value, kind):
+        raise ConfigError(f"{where}: '{key}' has the wrong type")
+    return value
+
+
+def _absolute(value: str, where: str, key: str) -> str:
+    if not value.startswith("/") or "\0" in value or "\n" in value:
+        raise ConfigError(f"{where}: '{key}' must be an absolute path")
+    return os.path.normpath(value)
+
+
+def _only_keys(table: dict[str, Any], allowed: set[str], where: str) -> None:
+    unknown = sorted(set(table) - allowed)
+    if unknown:
+        raise ConfigError(f"{where}: unknown setting {', '.join(repr(key) for key in unknown)}")
+
+
+def _regex(value: str, where: str, key: str) -> re.Pattern[str]:
+    try:
+        return re.compile(value)
+    except re.error as error:
+        raise ConfigError(f"{where}: '{key}' is not a valid regular expression: {error}") from error
+
+
+def _group_id(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ConfigError("[helper]: 'socket_group' must be a group name or number")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value:
+        try:
+            return grp.getgrnam(value).gr_gid
+        except KeyError as error:
+            raise ConfigError(f"[helper]: group '{value}' does not exist") from error
+    raise ConfigError("[helper]: 'socket_group' must be a group name or number")
+
+
+def parse_config(data: dict[str, Any], path: str = "<config>") -> Config:
+    _only_keys(data, {"helper", "stack"}, "config")
+    helper = data.get("helper", {})
+    if not isinstance(helper, dict):
+        raise ConfigError("[helper] must be a table")
+    _only_keys(
+        helper,
+        {"socket", "socket_group", "secret_file", "state_dir", "docker", "systemctl", "find", "mountinfo", "step_limit", "poll", "retry_start", "io_timeout", "stop_timeout", "update_check_hours", "keep_as_before"},
+        "[helper]",
+    )
+    where = "[helper]"
+    number = (int, float)
+    keep = _expect(helper, "keep_as_before", list, where, [])
+    if not all(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name) for name in keep):
+        raise ConfigError(f"{where}: 'keep_as_before' must list container names")
+    stacks_raw = data.get("stack", [])
+    if not isinstance(stacks_raw, list) or not stacks_raw:
+        raise ConfigError("config: add at least one [[stack]]")
+    stacks: list[Stack] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(stacks_raw, start=1):
+        if not isinstance(raw, dict):
+            raise ConfigError(f"[[stack]] #{index} must be a table")
+        where = f"[[stack]] #{index}"
+        _only_keys(raw, {"name", "label", "kind", "dir", "unit", "gate", "srtl_depends", "self", "down_all", "health", "url", "mounts"}, where)
+        name = _expect(raw, "name", str, where, required=True)
+        if not NAME_RE.fullmatch(name):
+            raise ConfigError(f"{where}: name must be 1 to 40 lowercase letters, digits or '-'")
+        if name in seen:
+            raise ConfigError(f"{where}: name '{name}' is used twice")
+        seen.add(name)
+        where = f"[[stack]] '{name}'"
+        label = _expect(raw, "label", str, where, name)
+        if not (0 < len(label) <= 60) or any(ord(char) < 32 for char in label):
+            raise ConfigError(f"{where}: label must be 1 to 60 printable characters")
+        kind = _expect(raw, "kind", str, where, "compose")
+        if kind not in ("compose", "systemd"):
+            raise ConfigError(f"{where}: kind must be 'compose' or 'systemd'")
+        directory = unit = None
+        if kind == "compose":
+            directory = _absolute(_expect(raw, "dir", str, where, required=True), where, "dir")
+            if "unit" in raw:
+                raise ConfigError(f"{where}: 'unit' is only for kind = 'systemd'")
+        else:
+            unit = _expect(raw, "unit", str, where, required=True)
+            if not UNIT_RE.fullmatch(unit):
+                raise ConfigError(f"{where}: unit must be a .service or .mount unit name")
+            if "dir" in raw:
+                raise ConfigError(f"{where}: 'dir' is only for kind = 'compose'")
+        is_self = _expect(raw, "self", bool, where, False)
+        if is_self and kind != "compose":
+            raise ConfigError(f"{where}: the stack SRTL itself runs in must be a compose stack")
+        health = _expect(raw, "health", str, where, "healthy")
+        if health not in ("healthy", "running"):
+            raise ConfigError(f"{where}: health must be 'healthy' or 'running'")
+        url = _expect(raw, "url", str, where)
+        if url is not None and not re.fullmatch(r"https?://[^\s]{1,500}", url):
+            raise ConfigError(f"{where}: url must be an http or https address")
+        mounts: list[MountCheck] = []
+        for mount_index, mount in enumerate(_expect(raw, "mounts", list, where, []), start=1):
+            mount_where = f"{where} mount #{mount_index}"
+            if not isinstance(mount, dict):
+                raise ConfigError(f"{mount_where} must be a table")
+            _only_keys(mount, {"path", "fstype", "mountpoint", "not_empty"}, mount_where)
+            fstype = _expect(mount, "fstype", str, mount_where)
+            mounts.append(
+                MountCheck(
+                    path=_absolute(_expect(mount, "path", str, mount_where, required=True), mount_where, "path"),
+                    fstype=_regex(fstype, mount_where, "fstype") if fstype is not None else None,
+                    mountpoint=_expect(mount, "mountpoint", bool, mount_where, False),
+                    not_empty=_expect(mount, "not_empty", bool, mount_where, False),
+                )
+            )
+        stacks.append(
+            Stack(
+                name=name,
+                label=label,
+                kind=kind,
+                dir=directory,
+                unit=unit,
+                gate=_expect(raw, "gate", bool, where, False),
+                srtl_depends=_expect(raw, "srtl_depends", bool, where, False),
+                is_self=is_self,
+                down_all=_expect(raw, "down_all", bool, where, True),
+                health=health,
+                url=url,
+                mounts=tuple(mounts),
+            )
+        )
+    if sum(1 for stack in stacks if stack.is_self) > 1:
+        raise ConfigError("config: only one stack can be marked self = true")
+    if any(stack.is_self and stack.gate for stack in stacks):
+        raise ConfigError("config: the stack SRTL runs in cannot be a gate")
+    where = "[helper]"
+    step_limit = float(_expect(helper, "step_limit", number, where, 600))
+    poll = float(_expect(helper, "poll", number, where, 5))
+    retry_start = float(_expect(helper, "retry_start", number, where, 30))
+    io_timeout = float(_expect(helper, "io_timeout", number, where, 20))
+    stop_timeout = _expect(helper, "stop_timeout", int, where, 60)
+    update_hours = float(_expect(helper, "update_check_hours", number, where, 6))
+    for key, value in (("step_limit", step_limit), ("poll", poll), ("retry_start", retry_start), ("io_timeout", io_timeout)):
+        if not 0 < value <= 86_400:
+            raise ConfigError(f"{where}: '{key}' must be above 0")
+    if not 0 <= stop_timeout <= 3600 or not 0 <= update_hours <= 24 * 30:
+        raise ConfigError(f"{where}: 'stop_timeout' or 'update_check_hours' is out of range")
+    return Config(
+        path=path,
+        socket=_absolute(_expect(helper, "socket", str, where, "/run/srtl-stack-helper/helper.sock"), where, "socket"),
+        socket_group=_group_id(helper.get("socket_group")),
+        secret_file=_absolute(_expect(helper, "secret_file", str, where, "/etc/srtl-stack-helper/secret"), where, "secret_file"),
+        state_dir=_absolute(_expect(helper, "state_dir", str, where, "/var/lib/srtl-stack-helper"), where, "state_dir"),
+        docker=_absolute(_expect(helper, "docker", str, where, "/usr/bin/docker"), where, "docker"),
+        systemctl=_absolute(_expect(helper, "systemctl", str, where, "/usr/bin/systemctl"), where, "systemctl"),
+        find=_absolute(_expect(helper, "find", str, where, "/usr/bin/find"), where, "find"),
+        mountinfo=_absolute(_expect(helper, "mountinfo", str, where, "/proc/self/mountinfo"), where, "mountinfo"),
+        step_limit=step_limit,
+        poll=poll,
+        retry_start=retry_start,
+        io_timeout=io_timeout,
+        stop_timeout=stop_timeout,
+        update_check_hours=update_hours,
+        keep_as_before=tuple(keep),
+        stacks=tuple(stacks),
+    )
+
+
+def load_config(path: str) -> Config:
+    try:
+        with open(path, "rb") as handle:
+            data = tomllib.load(handle)
+    except FileNotFoundError as error:
+        raise ConfigError(f"{path} does not exist") from error
+    except tomllib.TOMLDecodeError as error:
+        raise ConfigError(f"{path}: {error}") from error
+    return parse_config(data, path)
+
+
+# --------------------------------------------------------------------------- commands
+
+
+def run_command(args: list[str], *, timeout: float, cwd: str | None = None) -> tuple[int, str]:
+    """Runs a command with a hard time limit. 124 means it timed out, 127 that it could not start.
+
+    A read of a dead NFS or FUSE mount can block forever, so the child is killed on timeout and
+    never waited on for long.
+    """
+    env = {**os.environ, "NO_COLOR": "1", "COMPOSE_ANSI": "never", "LC_ALL": "C"}
+    try:
+        process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env, start_new_session=True)
+    except OSError as error:
+        return 127, str(error)
+    try:
+        output, _ = process.communicate(timeout=timeout)
+        return process.returncode, output
+    except subprocess.TimeoutExpired:
+        _kill_group(process)
+        try:
+            process.communicate(timeout=3)
+        except Exception:  # noqa: BLE001 - a child stuck in the kernel is left behind
+            pass
+        return 124, f"timed out after {timeout:g}s"
+
+
+def run_streaming(args: list[str], *, timeout: float, cwd: str | None, log: Callable[[str], None]) -> int:
+    """Runs a command and passes each output line to `log` as it arrives."""
+    env = {**os.environ, "NO_COLOR": "1", "COMPOSE_ANSI": "never", "LC_ALL": "C"}
+    try:
+        process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env, start_new_session=True, bufsize=1)
+    except OSError as error:
+        log(f"could not run {os.path.basename(args[0])}: {error}")
+        return 127
+
+    def pump() -> None:
+        assert process.stdout is not None
+        for line in process.stdout:
+            line = line.rstrip()
+            if line:
+                log(line[:500])
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    try:
+        code = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(process)
+        log(f"stopped after {timeout:g}s without finishing")
+        code = 124
+    reader.join(timeout=3)
+    return code
+
+
+def _kill_group(process: subprocess.Popen[str]) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------- state
+
+
+class StateStore:
+    """The boot setting and the hold, in state_dir/state.json. Written atomically."""
+
+    def __init__(self, state_dir: str) -> None:
+        self.state_dir = state_dir
+        self.path = os.path.join(state_dir, "state.json")
+        self.lock = threading.Lock()
+
+    def ensure_dir(self) -> None:
+        os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+
+    def read(self) -> dict[str, bool]:
+        try:
+            with open(self.path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            data = {}
+        except (OSError, ValueError):
+            # An unreadable file keeps the safe default: start everything as before.
+            data = {}
+        autostart = data.get("autostart", True)
+        hold = data.get("hold_next_boot", False)
+        return {"autostart": autostart if isinstance(autostart, bool) else True, "hold_next_boot": hold if isinstance(hold, bool) else False}
+
+    def update(self, **changes: bool) -> dict[str, bool]:
+        with self.lock:
+            self.ensure_dir()
+            current = self.read()
+            current.update(changes)
+            write_json_atomic(self.path, current)
+            return current
+
+
+def write_json_atomic(path: str, value: Any) -> None:
+    directory = os.path.dirname(path)
+    temporary = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(value, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+
+# --------------------------------------------------------------------------- checks
+
+
+def decode_mount_field(value: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
+
+
+def read_mounts(cfg: Config) -> list[tuple[str, str]]:
+    mounts: list[tuple[str, str]] = []
+    try:
+        with open(cfg.mountinfo, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                left, separator, right = line.partition(" - ")
+                if not separator:
+                    continue
+                fields = left.split(" ")
+                after = right.split(" ")
+                if len(fields) >= 5 and after:
+                    mounts.append((os.path.normpath(decode_mount_field(fields[4])), decode_mount_field(after[0])))
+    except OSError:
+        pass
+    return mounts
+
+
+def filesystem_of(path: str, mounts: list[tuple[str, str]], exact: bool) -> str | None:
+    found: tuple[str, str] | None = None
+    for mount_point, fstype in mounts:
+        if exact:
+            if mount_point == path:
+                found = (mount_point, fstype)  # the last one listed is on top
+            continue
+        relative = os.path.relpath(path, mount_point)
+        if relative == "." or not relative.startswith(".."):
+            if found is None or len(mount_point) >= len(found[0]):
+                found = (mount_point, fstype)
+    return found[1] if found else None
+
+
+def check_mount(cfg: Config, check: MountCheck, mounts: list[tuple[str, str]]) -> str | None:
+    fstype = filesystem_of(check.path, mounts, check.mountpoint)
+    if check.mountpoint and fstype is None:
+        return f"{check.path} is not mounted"
+    if check.fstype is not None and (fstype is None or not check.fstype.search(fstype)):
+        return f"{check.path} is type {fstype or 'unknown'}, not the expected mount"
+    code, output = run_command([cfg.find, check.path, "-mindepth", "1", "-maxdepth", "1", "-print", "-quit"], timeout=cfg.io_timeout)
+    if code == 124:
+        return f"reading {check.path} timed out after {cfg.io_timeout:g}s"
+    if code != 0:
+        return f"{check.path} cannot be read"
+    if check.not_empty and not output.strip():
+        return f"{check.path} is empty"
+    return None
+
+
+def check_url(url: str) -> str | None:
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=5) as response:  # noqa: S310 - from config only
+            if response.status == 200:
+                return None
+            return f"{url} answered HTTP {response.status}"
+    except urllib.error.HTTPError as error:
+        return f"{url} answered HTTP {error.code}"
+    except (urllib.error.URLError, OSError, ValueError):
+        return f"{url} is not answering"
+
+
+# --------------------------------------------------------------------------- docker and systemd
+
+
+def docker_answers(cfg: Config) -> bool:
+    code, _ = run_command([cfg.docker, "info", "--format", "{{.ServerVersion}}"], timeout=cfg.io_timeout)
+    return code == 0
+
+
+def compose_services(cfg: Config, stack: Stack) -> list[str] | None:
+    code, output = run_command([cfg.docker, "compose", "config", "--services"], cwd=stack.dir, timeout=cfg.io_timeout)
+    if code != 0:
+        return None
+    services = [line.strip() for line in output.splitlines() if line.strip()]
+    return services or None
+
+
+def compose_containers(cfg: Config, stack: Stack) -> list[dict[str, Any]] | None:
+    code, output = run_command(
+        [cfg.docker, "ps", "-a", "-q", "--no-trunc", "--filter", f"label=com.docker.compose.project.working_dir={stack.dir}"],
+        timeout=cfg.io_timeout,
+    )
+    if code != 0:
+        return None
+    ids = output.split()
+    if not ids:
+        return []
+    code, output = run_command([cfg.docker, "inspect", *ids], timeout=cfg.io_timeout)
+    if code != 0:
+        return None
+    try:
+        raw = json.loads(output)
+    except ValueError:
+        return None
+    containers = []
+    for item in raw if isinstance(raw, list) else []:
+        state = item.get("State") or {}
+        labels = (item.get("Config") or {}).get("Labels") or {}
+        health = (state.get("Health") or {}).get("Status")
+        policy = ((item.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name") or "no"
+        containers.append(
+            {
+                "service": labels.get("com.docker.compose.service", ""),
+                "name": str(item.get("Name", "")).lstrip("/"),
+                "status": state.get("Status", "unknown"),
+                "health": health,
+                "exitCode": state.get("ExitCode"),
+                "restartPolicy": policy,
+                "image": (item.get("Config") or {}).get("Image", ""),
+                "imageId": item.get("Image", ""),
+                "startedAt": state.get("StartedAt"),
+            }
+        )
+    containers.sort(key=lambda container: (container["service"], container["name"]))
+    return containers
+
+
+def unit_state(cfg: Config, unit: str) -> str:
+    code, output = run_command([cfg.systemctl, "is-active", unit], timeout=cfg.io_timeout)
+    value = output.strip().splitlines()[-1] if output.strip() else ""
+    return value if re.fullmatch(r"[a-z-]{1,20}", value) else ("unknown" if code != 0 else "active")
+
+
+@dataclass
+class Assessment:
+    stack: Stack
+    state: str  # up, starting, partial, down, unknown
+    problem: str | None
+    containers: list[dict[str, Any]] = field(default_factory=list)
+    need_start: bool = False
+    missing: bool = False
+
+    @property
+    def up(self) -> bool:
+        return self.state == "up"
+
+
+def assess(cfg: Config, stack: Stack, mounts: list[tuple[str, str]] | None = None) -> Assessment:
+    if stack.kind == "systemd":
+        assert stack.unit is not None
+        state = unit_state(cfg, stack.unit)
+        containers = [{"service": stack.unit, "name": stack.unit, "status": state, "health": None, "exitCode": None, "restartPolicy": None, "image": None, "imageId": None, "startedAt": None}]
+        if state == "active":
+            problem = run_checks(cfg, stack, mounts)
+            return Assessment(stack, "up" if problem is None else "starting", problem, containers)
+        if state in ("activating", "reloading"):
+            return Assessment(stack, "starting", f"{stack.unit} is {state}", containers)
+        return Assessment(stack, "down", f"{stack.unit} is {state}", containers, need_start=True)
+
+    services = compose_services(cfg, stack)
+    if services is None:
+        return Assessment(stack, "unknown", f"cannot read the compose file in {stack.dir}")
+    containers = compose_containers(cfg, stack)
+    if containers is None:
+        return Assessment(stack, "unknown", "Docker is not answering")
+    bad: list[str] = []
+    running = 0
+    starting = False
+    need_start = False
+    missing = False
+    for service in services:
+        mine = [container for container in containers if container["service"] == service]
+        if not mine:
+            bad.append(f"{service}: no container")
+            missing = True
+            continue
+        for container in mine:
+            status = container["status"]
+            health = container["health"]
+            if status == "running":
+                running += 1
+                if stack.health == "healthy" and health not in (None, "healthy"):
+                    bad.append(f"{service}: health is {health}")
+                    starting = starting or health == "starting"
+            elif status == "exited" and container["exitCode"] == 0 and container["restartPolicy"] == "no":
+                continue  # a finished one-shot helper, such as a migration
+            elif status in ("exited", "created", "dead"):
+                bad.append(f"{service}: {status}" + (f" with code {container['exitCode']}" if status == "exited" else ""))
+                need_start = True
+            else:
+                bad.append(f"{service}: {status}")
+                starting = starting or status == "restarting"
+    if not bad:
+        problem = run_checks(cfg, stack, mounts)
+        return Assessment(stack, "up" if problem is None else "starting", problem, containers)
+    problem = "; ".join(bad)
+    if running == 0 and not starting:
+        state = "down"
+    elif starting and not need_start and not missing:
+        state = "starting"
+    else:
+        state = "partial"
+    return Assessment(stack, state, problem, containers, need_start=need_start, missing=missing)
+
+
+def run_checks(cfg: Config, stack: Stack, mounts: list[tuple[str, str]] | None) -> str | None:
+    if stack.mounts:
+        table = mounts if mounts is not None else read_mounts(cfg)
+        for check in stack.mounts:
+            problem = check_mount(cfg, check, table)
+            if problem:
+                return problem
+    if stack.url:
+        return check_url(stack.url)
+    return None
+
+
+# --------------------------------------------------------------------------- operations
+
+
+class Operation:
+    def __init__(self, action: str, stack: str | None, source: str, echo: Callable[[str], None] | None = None) -> None:
+        self.id = uuid.uuid4().hex[:16]
+        self.action = action
+        self.stack = stack
+        self.source = source
+        self.started_at = now_iso()
+        self.finished_at: str | None = None
+        self.state = "running"
+        self.result: str | None = None
+        self.lines: list[dict[str, str]] = []
+        self.dropped = 0
+        self.lock = threading.Lock()
+        self.echo = echo
+
+    def log(self, text: str) -> None:
+        entry = {"at": now_iso(), "text": text}
+        with self.lock:
+            self.lines.append(entry)
+            if len(self.lines) > MAX_OPERATION_LINES:
+                del self.lines[0]
+                self.dropped += 1
+        if self.echo:
+            self.echo(text)
+
+    def finish(self, ok: bool, result: str) -> None:
+        self.log(result)
+        with self.lock:
+            self.state = "succeeded" if ok else "failed"
+            self.result = result
+            self.finished_at = now_iso()
+
+    def summary(self) -> dict[str, Any]:
+        return {"id": self.id, "action": self.action, "stack": self.stack, "source": self.source, "state": self.state, "startedAt": self.started_at, "finishedAt": self.finished_at, "result": self.result}
+
+    def page(self, since: int) -> dict[str, Any]:
+        with self.lock:
+            start = max(0, since - self.dropped)
+            return {**self.summary(), "lines": self.lines[start:], "next": self.dropped + len(self.lines)}
+
+
+class OperationLock:
+    """One operation at a time on the host, across the daemon, the command line and the boot run."""
+
+    def __init__(self, state_dir: str) -> None:
+        self.path = os.path.join(state_dir, "ops.lock")
+        self.current_path = os.path.join(state_dir, "current.json")
+        self.handle: Any = None
+
+    def acquire(self, operation: Operation, wait: bool) -> bool:
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        handle = open(self.path, "a+", encoding="utf-8")  # noqa: SIM115 - held for the operation
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            handle.close()
+            return False
+        self.handle = handle
+        try:
+            write_json_atomic(self.current_path, {**operation.summary(), "pid": os.getpid()})
+        except OSError:
+            pass
+        return True
+
+    def release(self) -> None:
+        if self.handle is None:
+            return
+        try:
+            os.unlink(self.current_path)
+        except OSError:
+            pass
+        fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+        self.handle.close()
+        self.handle = None
+
+    def holder(self) -> dict[str, Any] | None:
+        """The operation another process is running, or None when nobody holds the lock."""
+        try:
+            handle = open(self.path, "a+", encoding="utf-8")  # noqa: SIM115
+        except OSError:
+            return None
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            return None
+        except BlockingIOError:
+            try:
+                with open(self.current_path, encoding="utf-8") as current:
+                    data = json.load(current)
+                return {key: data.get(key) for key in ("id", "action", "stack", "source", "startedAt")} | {"state": "running"}
+            except (OSError, ValueError):
+                return {"id": None, "action": "unknown", "stack": None, "source": "unknown", "startedAt": None, "state": "running"}
+        finally:
+            handle.close()
+
+
+class Runner:
+    """The actions themselves. Each one writes its progress to an Operation."""
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+
+    # One stack ---------------------------------------------------------------
+
+    def start(self, stack: Stack, op: Operation, *, create_missing: bool, deadline: float | None = None) -> bool:
+        if stack.kind == "systemd":
+            return self._systemctl(op, "start", stack, no_block=True)
+        state = assess(self.cfg, stack)
+        if state.up:
+            return True
+        if create_missing and state.missing:
+            op.log(f"{stack.label}: creating missing containers (no image pulls, existing containers kept)")
+            args = [self.cfg.docker, "compose", "--progress", "plain", "up", "-d", "--no-recreate", "--pull", "never"]
+        else:
+            op.log(f"{stack.label}: starting existing containers")
+            args = [self.cfg.docker, "compose", "--progress", "plain", "start"]
+        limit = self.cfg.step_limit if deadline is None else max(1.0, deadline - time.monotonic())
+        return run_streaming(args, cwd=stack.dir, timeout=limit, log=lambda line: op.log(f"  {stack.label}: {line}")) == 0
+
+    def stop(self, stack: Stack, op: Operation) -> bool:
+        if stack.kind == "systemd":
+            return self._systemctl(op, "stop", stack)
+        op.log(f"{stack.label}: stopping")
+        args = [self.cfg.docker, "compose", "--progress", "plain", "stop", "-t", str(self.cfg.stop_timeout)]
+        return run_streaming(args, cwd=stack.dir, timeout=self.cfg.stop_timeout + self.cfg.step_limit, log=lambda line: op.log(f"  {stack.label}: {line}")) == 0
+
+    def restart(self, stack: Stack, op: Operation) -> bool:
+        if stack.kind == "systemd":
+            ok = self._systemctl(op, "restart", stack)
+        else:
+            op.log(f"{stack.label}: restarting")
+            args = [self.cfg.docker, "compose", "--progress", "plain", "restart", "-t", str(self.cfg.stop_timeout)]
+            ok = run_streaming(args, cwd=stack.dir, timeout=self.cfg.stop_timeout + self.cfg.step_limit, log=lambda line: op.log(f"  {stack.label}: {line}")) == 0
+        if not ok:
+            return False
+        return self.wait_up(stack, op, retry=lambda: self.start(stack, op, create_missing=False))
+
+    def update(self, stack: Stack, op: Operation) -> bool:
+        op.log(f"{stack.label}: pulling images")
+        pull = [self.cfg.docker, "compose", "--progress", "plain", "pull"]
+        if run_streaming(pull, cwd=stack.dir, timeout=self.cfg.step_limit, log=lambda line: op.log(f"  {stack.label}: {line}")) != 0:
+            op.log(f"{stack.label}: the pull failed; nothing was restarted")
+            return False
+        op.log(f"{stack.label}: recreating containers whose image or settings changed")
+        up = [self.cfg.docker, "compose", "--progress", "plain", "up", "-d", "--pull", "never"]
+        if run_streaming(up, cwd=stack.dir, timeout=self.cfg.step_limit, log=lambda line: op.log(f"  {stack.label}: {line}")) != 0:
+            return False
+        ok = self.wait_up(stack, op, retry=lambda: self.start(stack, op, create_missing=False))
+        self.log_health(stack, op)
+        return ok
+
+    def log_health(self, stack: Stack, op: Operation) -> None:
+        state = assess(self.cfg, stack)
+        for container in state.containers:
+            health = container.get("health") or ("running" if container.get("status") == "running" else container.get("status"))
+            op.log(f"  {container.get('service') or container.get('name')}: {health}")
+
+    def _systemctl(self, op: Operation, verb: str, stack: Stack, no_block: bool = False) -> bool:
+        assert stack.unit is not None
+        op.log(f"{stack.label}: systemctl {verb} {stack.unit}")
+        args = [self.cfg.systemctl, verb, *(["--no-block"] if no_block else []), stack.unit]
+        code = run_streaming(args, cwd=None, timeout=self.cfg.step_limit, log=lambda line: op.log(f"  {stack.label}: {line}"))
+        return code == 0
+
+    def wait_up(self, stack: Stack, op: Operation, retry: Callable[[], Any] | None = None, deadline: float | None = None, acted: bool = True) -> bool:
+        """Checks every `poll` seconds until the stack is up or the step limit runs out.
+
+        `retry` runs again every `retry_start` seconds while something is still down.
+        """
+        started = time.monotonic()
+        deadline = deadline if deadline is not None else started + self.cfg.step_limit
+        last_act = started if acted else -1e18
+        last_reason = None
+        last_log = -1e18
+        while True:
+            state = assess(self.cfg, stack)
+            if state.up:
+                op.log(f"{stack.label}: up after {time.monotonic() - started:.0f}s")
+                return True
+            now = time.monotonic()
+            if state.problem != last_reason or now - last_log >= 60:
+                op.log(f"{stack.label}: waiting: {state.problem}")
+                last_reason = state.problem
+                last_log = now
+            if now >= deadline:
+                op.log(f"{stack.label}: FAILED after {now - started:.0f}s: {state.problem}")
+                return False
+            if retry is not None and now - last_act >= self.cfg.retry_start and (state.need_start or stack.kind == "systemd" and state.state == "down"):
+                retry()
+                last_act = time.monotonic()
+                continue
+            time.sleep(min(self.cfg.poll, max(0.05, deadline - now)))
+
+    def step(self, stack: Stack, op: Operation) -> bool:
+        """One stack of an ordered start: start what exists, then wait for it, retrying the start."""
+        deadline = time.monotonic() + self.cfg.step_limit
+        op.log(f"{stack.label}: begin (limit {self.cfg.step_limit:g}s)")
+        return self.wait_up(stack, op, retry=lambda: self.start(stack, op, create_missing=False, deadline=deadline), deadline=deadline, acted=False)
+
+    # The whole set -----------------------------------------------------------
+
+    def wait_docker(self, op: Operation) -> bool:
+        deadline = time.monotonic() + self.cfg.step_limit
+        logged = False
+        while not docker_answers(self.cfg):
+            if not logged:
+                op.log("waiting for the Docker daemon")
+                logged = True
+            if time.monotonic() >= deadline:
+                op.log("FAILED: the Docker daemon never answered")
+                return False
+            time.sleep(self.cfg.poll)
+        return True
+
+    def ordered_up(self, op: Operation, stacks: tuple[Stack, ...] | None = None) -> bool:
+        stacks = stacks if stacks is not None else self.cfg.stacks
+        if not self.wait_docker(op):
+            return False
+        gates = [stack for stack in stacks if stack.gate]
+        rest = [stack for stack in stacks if not stack.gate]
+        for index, gate in enumerate(gates):
+            if not self.step(gate, op):
+                left = [stack.label for stack in gates[index + 1 :] + rest]
+                op.log(f"stopped at {gate.label}. Left down: {', '.join(left) or 'nothing'}")
+                return False
+        if not rest:
+            return True
+        op.log(f"starting together: {', '.join(stack.label for stack in rest)}")
+        results: dict[str, bool] = {}
+
+        def run(stack: Stack) -> None:
+            try:
+                results[stack.name] = self.step(stack, op)
+            except Exception as error:  # noqa: BLE001 - one stack never holds back the others
+                op.log(f"{stack.label}: FAILED: {error}")
+                results[stack.name] = False
+
+        threads = [threading.Thread(target=run, args=(stack,), daemon=True) for stack in rest]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        failed = [stack.label for stack in rest if not results.get(stack.name)]
+        if failed:
+            op.log(f"these never came up: {', '.join(failed)}; everything else was started")
+            return False
+        return True
+
+    def ordered_down(self, op: Operation) -> bool:
+        gates = [stack for stack in self.cfg.stacks if stack.gate]
+        rest = [stack for stack in self.cfg.stacks if not stack.gate]
+        order = [stack for stack in [*reversed(rest), *reversed(gates)] if stack.down_all and not stack.is_self]
+        skipped = [stack.label for stack in self.cfg.stacks if not stack.down_all or stack.is_self]
+        if skipped:
+            op.log(f"left running: {', '.join(skipped)}")
+        failed = []
+        for stack in order:
+            if not self.stop(stack, op):
+                failed.append(stack.label)
+                op.log(f"{stack.label}: the stop failed; carrying on")
+        if failed:
+            op.log(f"these did not stop cleanly: {', '.join(failed)}")
+            return False
+        return True
+
+    def keep_as_before(self, op: Operation) -> None:
+        for name in self.cfg.keep_as_before:
+            code, output = run_command([self.cfg.docker, "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", name], timeout=self.cfg.io_timeout)
+            if code != 0:
+                continue
+            parts = output.split()
+            if len(parts) == 2 and parts[0] == "exited" and parts[1] != "0":
+                op.log(f"not in the order: starting {name} (it was running when the machine went down, exit code {parts[1]})")
+                if run_command([self.cfg.docker, "start", name], timeout=self.cfg.step_limit)[0] != 0:
+                    op.log(f"not in the order: could not start {name}")
+
+    def boot(self, op: Operation, state: StateStore) -> bool:
+        if not self.wait_docker(op):
+            return False
+        self.keep_as_before(op)
+        settings = state.read()
+        if not settings["autostart"] or settings["hold_next_boot"]:
+            if settings["hold_next_boot"]:
+                state.update(hold_next_boot=False)
+                op.log("this boot is held (one time): only the SRTL stack starts. The hold is now cleared.")
+            else:
+                op.log("auto-start is off: only the SRTL stack starts")
+            own = tuple(stack for stack in self.cfg.stacks if stack.is_self)
+            if not own:
+                op.log("no stack is marked self = true, so nothing starts")
+                return True
+            return all(self.step(stack, op) for stack in own)
+        return self.ordered_up(op)
+
+
+# --------------------------------------------------------------------------- image updates
+
+
+MANIFEST_TYPES = ", ".join(
+    [
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+    ]
+)
+
+
+def parse_image_reference(reference: str) -> tuple[str, str, str] | None:
+    """(registry host, repository, tag), or None for a reference pinned to a digest."""
+    if not reference or "@" in reference or not re.fullmatch(r"[A-Za-z0-9._:/-]{1,255}", reference):
+        return None
+    name, tag = reference, "latest"
+    last = name.rsplit("/", 1)[-1]
+    if ":" in last:
+        name, tag = name.rsplit(":", 1)
+    parts = name.split("/")
+    if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+        registry, repository = parts[0], "/".join(parts[1:])
+    else:
+        registry, repository = "docker.io", name
+    if registry in ("docker.io", "index.docker.io", "registry-1.docker.io"):
+        registry = "registry-1.docker.io"
+        if "/" not in repository:
+            repository = f"library/{repository}"
+    return registry, repository, tag
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+def registry_digest(reference: str, timeout: float = 10.0) -> str | None:
+    """The digest the registry serves for a tag now. Anonymous: public images only."""
+    parsed = parse_image_reference(reference)
+    if parsed is None:
+        return None
+    registry, repository, tag = parsed
+    opener = urllib.request.build_opener(_NoRedirect)
+    url = f"https://{registry}/v2/{repository}/manifests/{urllib.parse.quote(tag, safe='')}"
+    token: str | None = None
+    for _ in range(6):
+        headers = {"Accept": MANIFEST_TYPES, "User-Agent": f"srtl-stack-helper/{HELPER_VERSION}"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            with opener.open(urllib.request.Request(url, method="HEAD", headers=headers), timeout=timeout) as response:
+                digest = response.headers.get("Docker-Content-Digest")
+                return digest if digest and digest.startswith("sha256:") else None
+        except urllib.error.HTTPError as error:
+            if error.code == 401 and token is None:
+                token = _registry_token(error.headers.get("WWW-Authenticate", ""), opener, timeout)
+                if token is None:
+                    return None
+                continue
+            if error.code in (301, 302, 303, 307, 308) and error.headers.get("Location"):
+                url = urllib.parse.urljoin(url, error.headers["Location"])
+                if not url.startswith("https://"):
+                    return None
+                continue
+            return None
+    return None
+
+
+def _registry_token(challenge: str, opener: urllib.request.OpenerDirector, timeout: float) -> str | None:
+    if not challenge.lower().startswith("bearer "):
+        return None
+    params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+    realm = params.pop("realm", "")
+    if not realm.startswith("https://"):
+        return None
+    query = urllib.parse.urlencode({key: value for key, value in params.items() if key in ("service", "scope")})
+    try:
+        with opener.open(urllib.request.Request(f"{realm}?{query}", headers={"User-Agent": f"srtl-stack-helper/{HELPER_VERSION}"}), timeout=timeout) as response:
+            data = json.loads(response.read(1_000_000))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    token = data.get("token") or data.get("access_token")
+    return token if isinstance(token, str) else None
+
+
+class UpdateChecker:
+    """Compares each image's local digests with what its registry serves for the same tag."""
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.path = os.path.join(cfg.state_dir, "updates.json")
+        self.lock = threading.Lock()
+        self.results: dict[str, dict[str, Any]] = {}
+        self.checked_at: str | None = None
+        try:
+            with open(self.path, encoding="utf-8") as handle:
+                saved = json.load(handle)
+            if isinstance(saved, dict) and isinstance(saved.get("results"), dict):
+                self.results = saved["results"]
+                self.checked_at = saved.get("checkedAt")
+        except (OSError, ValueError):
+            pass
+
+    def local_digests(self, image_id: str) -> list[str]:
+        code, output = run_command([self.cfg.docker, "image", "inspect", "--format", "{{json .RepoDigests}}", image_id], timeout=self.cfg.io_timeout)
+        if code != 0:
+            return []
+        try:
+            values = json.loads(output.strip() or "[]")
+        except ValueError:
+            return []
+        return [value.split("@", 1)[1] for value in values or [] if isinstance(value, str) and "@" in value]
+
+    def check(self, stacks: tuple[Stack, ...] | None = None) -> dict[str, Any]:
+        wanted: dict[tuple[str, str], None] = {}
+        for stack in stacks or self.cfg.stacks:
+            if stack.kind != "compose":
+                continue
+            for container in compose_containers(self.cfg, stack) or []:
+                if container["image"] and container["imageId"]:
+                    wanted[(container["image"], container["imageId"])] = None
+        found: dict[str, dict[str, Any]] = {}
+        lock = threading.Lock()
+        pending = list(wanted)
+
+        def work() -> None:
+            while True:
+                with lock:
+                    if not pending:
+                        return
+                    reference, image_id = pending.pop()
+                result = self.check_one(reference, image_id)
+                with lock:
+                    found[f"{reference}|{image_id}"] = result
+
+        threads = [threading.Thread(target=work, daemon=True) for _ in range(min(4, len(pending)))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        with self.lock:
+            self.results.update(found)
+            self.checked_at = now_iso()
+            try:
+                os.makedirs(self.cfg.state_dir, mode=0o700, exist_ok=True)
+                write_json_atomic(self.path, {"checkedAt": self.checked_at, "results": self.results})
+            except OSError:
+                pass
+            return {"checkedAt": self.checked_at, "checked": len(found)}
+
+    def check_one(self, reference: str, image_id: str) -> dict[str, Any]:
+        if parse_image_reference(reference) is None:
+            return {"newer": None, "note": "pinned", "checkedAt": now_iso()}
+        remote = registry_digest(reference)
+        if remote is None:
+            return {"newer": None, "note": "unknown", "checkedAt": now_iso()}
+        local = self.local_digests(image_id)
+        return {"newer": remote not in local, "note": None, "checkedAt": now_iso()}
+
+    def lookup(self, reference: str | None, image_id: str | None) -> dict[str, Any] | None:
+        if not reference or not image_id:
+            return None
+        with self.lock:
+            return self.results.get(f"{reference}|{image_id}")
+
+
+# --------------------------------------------------------------------------- the helper
+
+
+class RequestError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def read_secret(cfg: Config) -> str:
+    try:
+        info = os.stat(cfg.secret_file)
+        with open(cfg.secret_file, encoding="utf-8") as handle:
+            secret = handle.read().strip()
+    except OSError as error:
+        raise ConfigError(f"cannot read the secret file {cfg.secret_file}: {error.strerror}") from error
+    if info.st_mode & stat.S_IROTH or info.st_mode & stat.S_IWOTH:
+        raise ConfigError(f"{cfg.secret_file} must not be readable or writable by everyone (chmod 640)")
+    if len(secret) < MIN_SECRET_LENGTH or not re.fullmatch(r"[\x21-\x7e]+", secret):
+        raise ConfigError(f"{cfg.secret_file} must hold at least {MIN_SECRET_LENGTH} printable characters with no spaces")
+    return secret
+
+
+def validate_request(cfg: Config, request: Any, secret: str) -> tuple[str, dict[str, Any]]:
+    """Checks one request. Returns the action and its fields, or raises RequestError.
+
+    The secret is checked before anything else is looked at, so an unauthenticated caller
+    learns nothing about which actions or stacks exist.
+    """
+    if not isinstance(request, dict):
+        raise RequestError("bad_request", "The request must be a JSON object.")
+    given = request.get("secret")
+    if not isinstance(given, str) or not hmac.compare_digest(given.encode("utf-8", "replace"), secret.encode("utf-8")):
+        raise RequestError("unauthorized", "The secret does not match.")
+    unknown = sorted(str(key) for key in request if key not in REQUEST_FIELDS)
+    if unknown:
+        raise RequestError("bad_request", f"Unknown field: {unknown[0][:40]}")
+    if request.get("v") != PROTOCOL_VERSION or isinstance(request.get("v"), bool):
+        raise RequestError("bad_request", f"Unsupported protocol version; this helper speaks version {PROTOCOL_VERSION}.")
+    action = request.get("action")
+    if not isinstance(action, str) or action not in SOCKET_ACTIONS:
+        raise RequestError("bad_request", "Unknown action.")
+    allowed = SOCKET_ACTIONS[action]
+    extra = [key for key in request if key not in ENVELOPE_FIELDS and key not in allowed]
+    if extra:
+        raise RequestError("bad_request", f"The {action} action takes no '{extra[0]}'.")
+    fields: dict[str, Any] = {}
+    if "stack" in allowed:
+        name = request.get("stack")
+        if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+            raise RequestError("bad_request", "The stack name is not valid.")
+        stack = cfg.stack(name)
+        if stack is None:
+            raise RequestError("unknown_stack", "No stack has that name.")
+        if action == "stop" and stack.is_self:
+            raise RequestError("not_allowed", "SRTL cannot stop its own stack. Use the command line on the host.")
+        if action == "update" and stack.kind != "compose":
+            raise RequestError("not_allowed", "Only compose stacks can be updated here.")
+        fields["stack"] = stack
+    if "value" in allowed:
+        value = request.get("value")
+        if not isinstance(value, bool):
+            raise RequestError("bad_request", "The value must be true or false.")
+        fields["value"] = value
+    if "operation" in allowed:
+        operation = request.get("operation")
+        if not isinstance(operation, str) or not OPERATION_ID_RE.fullmatch(operation):
+            raise RequestError("bad_request", "The operation ID is not valid.")
+        since = request.get("since", 0)
+        if isinstance(since, bool) or not isinstance(since, int) or not 0 <= since <= 10_000_000:
+            raise RequestError("bad_request", "'since' must be a whole number.")
+        fields["operation"] = operation
+        fields["since"] = since
+    return action, fields
+
+
+class Helper:
+    def __init__(self, cfg: Config, echo: Callable[[str], None] | None = None) -> None:
+        self.cfg = cfg
+        self.runner = Runner(cfg)
+        self.state = StateStore(cfg.state_dir)
+        self.lock_file = OperationLock(cfg.state_dir)
+        self.updates = UpdateChecker(cfg)
+        self.echo = echo
+        self.operations: dict[str, Operation] = {}
+        self.current: Operation | None = None
+        self.mutex = threading.Lock()
+        self.status_lock = threading.Lock()
+        self.status_cache: tuple[float, dict[str, Any]] | None = None
+
+    # Status ------------------------------------------------------------------
+
+    def busy(self) -> dict[str, Any] | None:
+        with self.mutex:
+            if self.current is not None:
+                return self.current.summary()
+        return self.lock_file.holder()
+
+    def status(self) -> dict[str, Any]:
+        with self.status_lock:
+            cached = self.status_cache
+            if cached and time.monotonic() - cached[0] < STATUS_CACHE_SECONDS:
+                body = dict(cached[1])
+            else:
+                body = self._status()
+                self.status_cache = (time.monotonic(), body)
+        body["operation"] = self.busy()
+        body["boot"] = self.boot_settings()
+        return body
+
+    def _status(self) -> dict[str, Any]:
+        mounts = read_mounts(self.cfg)
+        docker_ok = docker_answers(self.cfg)
+        stacks = []
+        for stack in self.cfg.stacks:
+            if stack.kind == "compose" and not docker_ok:
+                assessment = Assessment(stack, "unknown", "Docker is not answering")
+            else:
+                assessment = assess(self.cfg, stack, mounts)
+            containers = []
+            for container in assessment.containers:
+                update = self.updates.lookup(container.get("image"), container.get("imageId"))
+                containers.append({**container, "newerImage": update.get("newer") if update else None, "updateNote": update.get("note") if update else None})
+            stacks.append(
+                {
+                    "name": stack.name,
+                    "label": stack.label,
+                    "kind": stack.kind,
+                    "gate": stack.gate,
+                    "srtlDepends": stack.srtl_depends,
+                    "self": stack.is_self,
+                    "downAll": stack.down_all and not stack.is_self,
+                    "state": assessment.state,
+                    "problem": assessment.problem,
+                    "containers": containers,
+                }
+            )
+        return {"helperVersion": HELPER_VERSION, "protocol": PROTOCOL_VERSION, "docker": docker_ok, "stacks": stacks, "updatesCheckedAt": self.updates.checked_at, "checkedAt": now_iso()}
+
+    def boot_settings(self) -> dict[str, bool]:
+        settings = self.state.read()
+        return {"autostart": settings["autostart"], "holdNextBoot": settings["hold_next_boot"]}
+
+    # Operations --------------------------------------------------------------
+
+    def begin(self, action: str, stack: Stack | None, work: Callable[[Operation], bool], source: str = "srtl") -> Operation:
+        operation = Operation(action, stack.name if stack else None, source, echo=self._echo_for)
+        with self.mutex:
+            if self.current is not None or not self.lock_file.acquire(operation, wait=False):
+                raise RequestError("busy", "Another stack action is running. Wait for it to finish.")
+            self.current = operation
+            self.operations[operation.id] = operation
+            while len(self.operations) > KEPT_OPERATIONS:
+                oldest = next(iter(self.operations))
+                if self.operations[oldest] is operation:
+                    break
+                del self.operations[oldest]
+        self.status_cache = None
+
+        def run() -> None:
+            ok = False
+            try:
+                ok = work(operation)
+                operation.finish(ok, "done" if ok else "finished with problems")
+            except Exception as error:  # noqa: BLE001 - reported to the caller, never kills the helper
+                operation.finish(False, f"failed: {error}")
+            finally:
+                with self.mutex:
+                    self.current = None
+                    self.lock_file.release()
+                self.status_cache = None
+
+        threading.Thread(target=run, name=f"op-{operation.id}", daemon=True).start()
+        return operation
+
+    def _echo_for(self, text: str) -> None:
+        if self.echo:
+            self.echo(text)
+
+    def handle(self, request: Any, peer: str = "") -> dict[str, Any]:
+        try:
+            secret = read_secret(self.cfg)
+        except ConfigError as error:
+            log_line(f"refused a request{peer}: {error}")
+            return {"ok": False, "error": "unavailable", "message": "The helper's secret file is missing or unsafe."}
+        try:
+            action, fields = validate_request(self.cfg, request, secret)
+        except RequestError as error:
+            if error.code == "unauthorized":
+                log_line(f"refused a request with a wrong secret{peer}")
+                time.sleep(0.25)
+            else:
+                log_line(f"refused a request{peer}: {error.code}")
+            return {"ok": False, "error": error.code, "message": error.message}
+        try:
+            return {"ok": True, "result": self.perform(action, fields, peer)}
+        except RequestError as error:
+            return {"ok": False, "error": error.code, "message": error.message}
+        except Exception as error:  # noqa: BLE001
+            log_line(f"request failed{peer}: {action}: {error}")
+            return {"ok": False, "error": "internal", "message": "The helper could not finish that request. Its log has the details."}
+
+    def perform(self, action: str, fields: dict[str, Any], peer: str = "") -> dict[str, Any]:
+        if action == "status":
+            return self.status()
+        if action == "boot-settings":
+            return self.boot_settings()
+        if action == "operation":
+            operation = self.operations.get(fields["operation"])
+            if operation is None:
+                raise RequestError("not_found", "That operation is no longer kept.")
+            return operation.page(fields["since"])
+        if action == "check-updates":
+            if self.busy():
+                raise RequestError("busy", "Another stack action is running. Wait for it to finish.")
+            result = self.updates.check()
+            self.status_cache = None
+            return result
+        if action == "set-autostart":
+            self.state.update(autostart=fields["value"])
+            log_line(f"auto-start set to {'on' if fields['value'] else 'off'}{peer}")
+            return self.boot_settings()
+        if action == "hold-next-boot":
+            self.state.update(hold_next_boot=fields["value"])
+            log_line(f"hold for the next boot {'set' if fields['value'] else 'cleared'}{peer}")
+            return self.boot_settings()
+        stack: Stack | None = fields.get("stack")
+        log_line(f"accepted {action}{' ' + stack.name if stack else ''}{peer}")
+        if action == "start":
+            assert stack is not None
+            operation = self.begin(action, stack, lambda op: self.runner.start(stack, op, create_missing=True) and self.runner.wait_up(stack, op, retry=lambda: self.runner.start(stack, op, create_missing=False)))
+        elif action == "stop":
+            assert stack is not None
+            operation = self.begin(action, stack, lambda op: self.runner.stop(stack, op))
+        elif action == "restart":
+            assert stack is not None
+            operation = self.begin(action, stack, lambda op: self.runner.restart(stack, op))
+        elif action == "update":
+            assert stack is not None
+
+            def update(op: Operation) -> bool:
+                ok = self.runner.update(stack, op)
+                try:
+                    self.updates.check((stack,))
+                except Exception:  # noqa: BLE001 - the update itself already finished
+                    pass
+                return ok
+
+            operation = self.begin(action, stack, update)
+        elif action == "up-all":
+            operation = self.begin(action, None, self.runner.ordered_up)
+        elif action == "down-all":
+            operation = self.begin(action, None, self.runner.ordered_down)
+        else:  # pragma: no cover - validate_request allows nothing else
+            raise RequestError("bad_request", "Unknown action.")
+        return operation.summary()
+
+
+def log_line(text: str) -> None:
+    print(text, flush=True)
+
+
+# --------------------------------------------------------------------------- socket server
+
+
+class _Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def __init__(self, path: str, helper: Helper) -> None:
+        self.helper = helper
+        self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(path, _Handler)
+
+
+class _Handler(socketserver.StreamRequestHandler):
+    timeout = 10
+
+    def handle(self) -> None:
+        server: _Server = self.server  # type: ignore[assignment]
+        if not server.slots.acquire(blocking=False):
+            self._reply({"ok": False, "error": "busy", "message": "Too many connections."})
+            return
+        try:
+            peer = _peer(self.connection)
+            try:
+                line = self.rfile.readline(MAX_REQUEST_BYTES + 1)
+            except OSError:
+                return
+            if len(line) > MAX_REQUEST_BYTES:
+                self._reply({"ok": False, "error": "bad_request", "message": "The request is too large."})
+                return
+            try:
+                request = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                self._reply({"ok": False, "error": "bad_request", "message": "The request is not JSON."})
+                return
+            self._reply(server.helper.handle(request, peer))
+        finally:
+            server.slots.release()
+
+    def _reply(self, body: dict[str, Any]) -> None:
+        try:
+            self.wfile.write((json.dumps(body, separators=(",", ":")) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+
+
+def _peer(connection: socket.socket) -> str:
+    option = getattr(socket, "SO_PEERCRED", None)
+    if option is None:
+        return ""
+    try:
+        pid, uid, gid = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, option, struct.calcsize("3i")))
+    except OSError:
+        return ""
+    return f" (uid {uid}, gid {gid}, pid {pid})"
+
+
+def prepare_socket(cfg: Config) -> None:
+    directory = os.path.dirname(cfg.socket)
+    # The folder is bind-mounted into SRTL's containers, so it is created once and never removed:
+    # a new folder would leave the containers looking at the old, deleted one.
+    os.makedirs(directory, mode=0o750, exist_ok=True)
+    if os.geteuid() == 0:
+        os.chown(directory, 0, cfg.socket_group if cfg.socket_group is not None else 0)
+    os.chmod(directory, 0o750)
+    try:
+        if stat.S_ISSOCK(os.lstat(cfg.socket).st_mode):
+            os.unlink(cfg.socket)
+        else:
+            raise ConfigError(f"{cfg.socket} exists and is not a socket")
+    except FileNotFoundError:
+        pass
+
+
+def serve(cfg: Config) -> int:
+    read_secret(cfg)  # refuses to start with a missing or unsafe secret
+    helper = Helper(cfg, echo=log_line)
+    helper.state.ensure_dir()
+    prepare_socket(cfg)
+    old_umask = os.umask(0o177)
+    try:
+        server = _Server(cfg.socket, helper)
+    finally:
+        os.umask(old_umask)
+    if os.geteuid() == 0:
+        os.chown(cfg.socket, 0, cfg.socket_group if cfg.socket_group is not None else 0)
+    os.chmod(cfg.socket, 0o660)
+
+    stopping = threading.Event()
+
+    def stop(_signum: int, _frame: Any) -> None:
+        stopping.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    if cfg.update_check_hours > 0:
+
+        def check_loop() -> None:
+            # First check a minute after start, then on the configured interval.
+            delay = 60.0
+            while not stopping.wait(delay):
+                delay = cfg.update_check_hours * 3600
+                if helper.busy():
+                    delay = 600.0
+                    continue
+                try:
+                    helper.updates.check()
+                    helper.status_cache = None
+                except Exception as error:  # noqa: BLE001
+                    log_line(f"image update check failed: {error}")
+
+        threading.Thread(target=check_loop, name="update-check", daemon=True).start()
+
+    log_line(f"srtl-stack-helper {HELPER_VERSION} listening on {cfg.socket} with {len(cfg.stacks)} stacks")
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        # The socket file stays: SRTL reads a socket nobody answers as "the helper is down" and
+        # pauses its file work, while a missing socket means the helper was never set up.
+        server.server_close()
+    log_line("srtl-stack-helper stopped")
+    return 0
+
+
+# --------------------------------------------------------------------------- command line
+
+
+def cli_operation(cfg: Config, action: str, stack: Stack | None, work: Callable[[Runner, Operation], bool], source: str = "cli", wait: bool = False) -> int:
+    started = time.monotonic()
+
+    def echo(text: str) -> None:
+        print(f"[+{time.monotonic() - started:.0f}s] {text}", flush=True)
+
+    operation = Operation(action, stack.name if stack else None, source, echo=echo)
+    lock = OperationLock(cfg.state_dir)
+    if not lock.acquire(operation, wait=wait):
+        holder = lock.holder() or {}
+        print(f"another stack action is running ({holder.get('action')} {holder.get('stack') or ''}). Try again when it finishes.".replace("  ", " "), file=sys.stderr)
+        return 75
+    try:
+        ok = work(Runner(cfg), operation)
+        operation.finish(ok, "done" if ok else "finished with problems")
+        return 0 if ok else 1
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+    finally:
+        lock.release()
+
+
+def print_status(cfg: Config, as_json: bool) -> int:
+    helper = Helper(cfg)
+    body = helper.status()
+    if as_json:
+        print(json.dumps(body, indent=2))
+        return 0
+    boot = body["boot"]
+    print(f"Auto-start at boot: {'on' if boot['autostart'] else 'off'}{'; the next boot is held' if boot['holdNextBoot'] else ''}")
+    if body["operation"]:
+        print(f"Running now: {body['operation'].get('action')} {body['operation'].get('stack') or ''}")
+    for stack in body["stacks"]:
+        flags = ", ".join(flag for flag, on in (("gate", stack["gate"]), ("SRTL depends on it", stack["srtlDepends"]), ("SRTL", stack["self"])) if on)
+        print(f"\n{stack['label']} [{stack['name']}] {stack['state'].upper()}{' (' + flags + ')' if flags else ''}")
+        if stack["problem"]:
+            print(f"  {stack['problem']}")
+        for container in stack["containers"]:
+            newer = " newer image available" if container.get("newerImage") else ""
+            health = f" ({container['health']})" if container.get("health") else ""
+            image = f" {container['image']}" if container.get("image") else ""
+            print(f"  - {container['name']}: {container['status']}{health}{image}{newer}")
+    return 0
+
+
+def print_check(cfg: Config) -> int:
+    """Read-only: one pass over every check. Starts and changes nothing."""
+    print(f"srtl-stack-helper check: read-only, nothing is started (step limit is {cfg.step_limit:g}s)\n")
+    failed = False
+    if docker_answers(cfg):
+        print("PASS  Docker daemon answers")
+    else:
+        print("FAIL  Docker daemon answers")
+        failed = True
+    mounts = read_mounts(cfg)
+    for stack in cfg.stacks:
+        assessment = assess(cfg, stack, mounts)
+        if assessment.up:
+            print(f"PASS  {stack.label}")
+        else:
+            print(f"FAIL  {stack.label}: {assessment.problem}")
+            failed = True
+    settings = StateStore(cfg.state_dir).read()
+    print(f"\nAuto-start at boot:  {'on' if settings['autostart'] else 'off'}")
+    print(f"Next boot held:      {'yes' if settings['hold_next_boot'] else 'no'}")
+    code, output = run_command([cfg.systemctl, "show", "-p", "ExecStart", "docker.service"], timeout=cfg.io_timeout)
+    if code == 0:
+        print(f"Docker autostart:    {'off (dockerd --restart=false)' if '--restart=false' in output else 'ON: dockerd starts containers at boot by itself'}")
+    print(f"\nResult: {'at least one check fails' if failed else 'all checks pass'}")
+    return 1 if failed else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="srtl-stack-helper", description="Fixed stack actions for the stacks in the helper's config.")
+    parser.add_argument("--config", default=os.environ.get("SRTL_STACK_HELPER_CONFIG", DEFAULT_CONFIG), help=f"config file (default {DEFAULT_CONFIG})")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+    commands.add_parser("serve", help="listen on the socket for SRTL (what srtl-stack-helper.service runs)")
+    status = commands.add_parser("status", help="every stack, its containers and health")
+    status.add_argument("--json", action="store_true")
+    commands.add_parser("check", help="read-only pass over every check; exit 1 if any fails")
+    for name, text in (("start", "start one stack"), ("stop", "stop one stack"), ("restart", "restart one stack"), ("update", "pull a stack's images, then up -d")):
+        sub = commands.add_parser(name, help=text)
+        sub.add_argument("stack")
+    commands.add_parser("up-all", help="start every stack in order")
+    commands.add_parser("down-all", help="stop every stack in reverse order (SRTL's own stack stays up)")
+    commands.add_parser("boot", help="the boot start: ordered, or SRTL only when auto-start is off or the boot is held")
+    autostart = commands.add_parser("autostart", help="show or set auto-start at boot")
+    autostart.add_argument("value", nargs="?", choices=("on", "off"))
+    hold = commands.add_parser("hold-next-boot", help="show, or hold the next boot with 'on' (only SRTL starts); 'off' cancels the hold")
+    hold.add_argument("value", nargs="?", choices=("on", "off"))
+    commands.add_parser("check-updates", help="ask each image's registry whether a newer image is out")
+    commands.add_parser("validate-config", help="check the config file and the secret file")
+    args = parser.parse_args(argv)
+
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as error:
+        print(f"config error: {error}", file=sys.stderr)
+        return 78
+
+    command = args.command
+    if command == "validate-config":
+        try:
+            read_secret(cfg)
+        except ConfigError as error:
+            print(f"secret: {error}", file=sys.stderr)
+            return 78
+        tools = {"docker": cfg.docker, "find": cfg.find}
+        if any(stack.kind == "systemd" for stack in cfg.stacks):
+            tools["systemctl"] = cfg.systemctl
+        missing = [f"{key} = \"{value}\"" for key, value in tools.items() if not (os.path.isfile(value) and os.access(value, os.X_OK))]
+        if missing:
+            print(f"config error: not found or not executable: {', '.join(missing)}. Set the path in [helper].", file=sys.stderr)
+            return 78
+        print(f"{cfg.path}: {len(cfg.stacks)} stacks, order: {', '.join(stack.name for stack in cfg.stacks)}")
+        return 0
+    if command == "serve":
+        try:
+            return serve(cfg)
+        except ConfigError as error:
+            print(f"cannot start: {error}", file=sys.stderr)
+            return 78
+    if command == "status":
+        return print_status(cfg, args.json)
+    if command == "check":
+        return print_check(cfg)
+    store = StateStore(cfg.state_dir)
+    if command == "autostart":
+        if args.value is not None:
+            store.update(autostart=args.value == "on")
+        settings = store.read()
+        print(f"auto-start at boot: {'on' if settings['autostart'] else 'off'}")
+        return 0
+    if command == "hold-next-boot":
+        settings = store.update(hold_next_boot=args.value == "on") if args.value is not None else store.read()
+        print("the next boot is held: only SRTL starts" if settings["hold_next_boot"] else "no hold on the next boot")
+        return 0
+    if command == "check-updates":
+        result = UpdateChecker(cfg).check()
+        print(f"checked {result['checked']} images")
+        return print_status(cfg, False)
+    if command in STACK_ACTIONS:
+        stack = cfg.stack(args.stack)
+        if stack is None:
+            print(f"unknown stack '{args.stack}'. Stacks: {', '.join(item.name for item in cfg.stacks)}", file=sys.stderr)
+            return 64
+        if command == "update" and stack.kind != "compose":
+            print("only compose stacks can be updated", file=sys.stderr)
+            return 64
+        work: dict[str, Callable[[Runner, Operation], bool]] = {
+            "start": lambda runner, op: runner.start(stack, op, create_missing=True) and runner.wait_up(stack, op, retry=lambda: runner.start(stack, op, create_missing=False)),
+            "stop": lambda runner, op: runner.stop(stack, op),
+            "restart": lambda runner, op: runner.restart(stack, op),
+            "update": lambda runner, op: runner.update(stack, op),
+        }
+        return cli_operation(cfg, command, stack, work[command])
+    if command == "up-all":
+        return cli_operation(cfg, command, None, lambda runner, op: runner.ordered_up(op))
+    if command == "down-all":
+        return cli_operation(cfg, command, None, lambda runner, op: runner.ordered_down(op))
+    if command == "boot":
+        # Waits for any action in flight rather than skipping the boot start.
+        return cli_operation(cfg, command, None, lambda runner, op: runner.boot(op, store), source="boot", wait=True)
+    parser.error(f"unknown command {command}")
+    return 64
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,182 @@
+import { expect, test, type Page } from "@playwright/test";
+import type { StackOperationPage, StackRecord, StacksState } from "../../src/shared/stacks";
+
+const baseUrl = process.env.SRTL_E2E_BASE_URL;
+test.skip(!baseUrl, "Set SRTL_E2E_BASE_URL to run browser checks.");
+
+function stack(name: string, label: string, overrides: Partial<StackRecord> = {}): StackRecord {
+  return {
+    name,
+    label,
+    kind: "compose",
+    gate: false,
+    srtlDepends: false,
+    self: false,
+    downAll: true,
+    state: "up",
+    problem: null,
+    containers: [{ service: name, name: `${name}-1`, status: "running", health: "healthy", exitCode: null, image: `example/${name}:latest`, startedAt: null, newerImage: false, updateNote: null }],
+    ...overrides
+  };
+}
+
+const now = "2026-12-01T15:00:00.000Z";
+
+function state(overrides: Partial<StacksState> = {}): StacksState {
+  return {
+    configured: true,
+    problem: null,
+    message: null,
+    hold: { held: false, reason: null },
+    status: {
+      helperVersion: "1",
+      docker: true,
+      checkedAt: now,
+      updatesCheckedAt: null,
+      operation: null,
+      boot: { autostart: true, holdNextBoot: false },
+      stacks: [
+        stack("remote", "Remote mount", { gate: true, srtlDepends: true }),
+        stack("media", "Media server", { containers: [{ service: "media", name: "media-1", status: "running", health: null, exitCode: null, image: "example/media:latest", startedAt: null, newerImage: true, updateNote: null }] }),
+        stack("srtl", "SRTL", { self: true, downAll: false })
+      ]
+    },
+    ...overrides
+  };
+}
+
+interface MockOptions {
+  stacks?: StacksState;
+  features?: boolean;
+  impact?: { runningCopies: number; pausedJobs: Array<{ id: number; type: string }>; activeStreams: number | null };
+}
+
+async function mockApi(page: Page, options: MockOptions = {}) {
+  const posts: Array<{ path: string; body: unknown }> = [];
+  let operationPolls = 0;
+  await page.route("**/api/**", async (route) => {
+    const url = new URL(route.request().url());
+    const method = route.request().method();
+    let body: unknown = {};
+    let status = 200;
+    if (url.pathname === "/api/auth/me") {
+      body = { setupRequired: false, authenticated: true, user: { id: 1, username: "integration-test", role: "owner", mustChangePassword: false }, ...(options.features === false ? {} : { features: { stacks: true } }) };
+    } else if (url.pathname === "/api/system/path-migration") body = { status: "ready", blocking: false, activePaths: {}, detectedPaths: {}, environmentErrors: [], changes: [], migration: null };
+    else if (url.pathname === "/api/onboarding") body = { required: false, phase: "completed" };
+    else if (url.pathname === "/api/settings/user-preferences") body = { timeFormat: "24h", autoOpenTaskStatus: false, recentJobsCompletedWindowMinutes: 1440 };
+    else if (url.pathname === "/api/settings/storage-locations") body = { locations: [] };
+    else if (url.pathname === "/api/backups") body = { settings: { enabled: false }, alert: null };
+    else if (url.pathname === "/api/system/version") {
+      const release = { latestVersion: "0.1.5-beta.7", updateAvailable: false, status: "up_to_date", releaseUrl: null };
+      body = { currentVersion: "0.1.5-beta.7", currentChannel: "beta", currentChannelLabel: "Beta", stable: { ...release, channel: "stable" }, beta: { ...release, channel: "beta" }, ...release };
+    } else if (url.pathname === "/api/stacks") body = options.stacks ?? state();
+    else if (url.pathname === "/api/stacks/impact") body = options.impact ?? { runningCopies: 0, pausedJobs: [], activeStreams: 0 };
+    else if (url.pathname.startsWith("/api/stacks/operations/")) {
+      operationPolls = Number(url.searchParams.get("since") ?? 0) + 1;
+      const page: StackOperationPage = {
+        id: "00000000000000a1",
+        action: "restart",
+        stack: "remote",
+        source: "srtl",
+        state: operationPolls > 1 ? "succeeded" : "running",
+        startedAt: now,
+        result: operationPolls > 1 ? "Restart of Remote mount finished" : null,
+        lines: operationPolls === 1 ? [{ at: now, text: "remote: restarting" }] : [{ at: now, text: "remote: healthy" }],
+        next: operationPolls
+      };
+      body = page;
+    } else if (method !== "GET" && url.pathname.startsWith("/api/stacks/")) {
+      const payload = route.request().postDataJSON() as { password?: string };
+      posts.push({ path: url.pathname, body: payload });
+      if (payload.password !== "right-password") {
+        status = 401;
+        body = { error: "That password is not right.", code: "wrong_password" };
+      } else body = { operation: { id: "00000000000000a1", action: "restart", stack: "remote", source: "srtl", state: "running", startedAt: now } };
+    } else if (method === "GET") body = [];
+    await route.fulfill({ status, json: body });
+  });
+  return posts;
+}
+
+test("lists stacks with their containers, images and boot settings", async ({ page }) => {
+  await mockApi(page);
+  await page.goto(`${baseUrl}/stacks`);
+  await expect(page.getByRole("link", { name: "Stacks" }).first()).toBeVisible();
+  const table = page.getByRole("table", { name: "Stacks" });
+  await expect(table.locator("tbody tr")).toHaveCount(3);
+  await expect(table.getByText("Newer image")).toHaveCount(1);
+  const srtlRow = table.locator("tbody tr").filter({ hasText: "Runs SRTL" });
+  await expect(srtlRow.getByRole("button", { name: "Stop" })).toHaveCount(0);
+  await expect(srtlRow.getByRole("button", { name: "Restart" })).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: /Start every stack at boot/ })).toBeChecked();
+  await expect(page.getByRole("checkbox", { name: /Hold the next boot/ })).not.toBeChecked();
+});
+
+test("asks for the password, warns about running work, and follows the action", async ({ page }) => {
+  const posts = await mockApi(page, { impact: { runningCopies: 2, pausedJobs: [{ id: 1, type: "copy" }, { id: 2, type: "copy" }, { id: 3, type: "scan" }], activeStreams: 1 } });
+  await page.goto(`${baseUrl}/stacks`);
+  const row = page.getByRole("table", { name: "Stacks" }).locator("tbody tr").filter({ hasText: "Remote mount" });
+  await row.getByRole("button", { name: "Restart" }).click();
+  const dialog = page.getByRole("dialog", { name: "Restart Remote mount?" });
+  await expect(dialog.getByText("2 copies are running. They pause and resume once the stack is back.")).toBeVisible();
+  await expect(dialog.getByText("1 other job pauses until the stack is back.")).toBeVisible();
+  await expect(dialog.getByText("1 stream is playing now.")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Confirm" })).toBeDisabled();
+
+  await dialog.getByLabel("Your password").fill("wrong");
+  await dialog.getByRole("button", { name: "Confirm" }).click();
+  await expect(dialog.getByRole("alert").filter({ hasText: "That password is not right." })).toBeVisible();
+
+  await dialog.getByLabel("Your password").fill("right-password");
+  await dialog.getByRole("button", { name: "Confirm" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(posts.map((post) => post.path)).toEqual(["/api/stacks/remote/restart", "/api/stacks/remote/restart"]);
+
+  const log = page.getByRole("region", { name: /Restart/ });
+  await expect(log.getByText(/remote: restarting/)).toBeVisible();
+  await expect(log.getByText(/remote: healthy/)).toBeVisible();
+  await expect(log.getByText("Done")).toBeVisible();
+  await log.getByRole("button", { name: "Close log" }).click();
+  await expect(page.getByText(/remote: healthy/)).toHaveCount(0);
+});
+
+test("starting a stack needs the password but warns about nothing", async ({ page }) => {
+  const stopped = state();
+  stopped.status!.stacks[1]!.state = "down";
+  await mockApi(page, { stacks: stopped });
+  await page.goto(`${baseUrl}/stacks`);
+  await page.getByRole("table", { name: "Stacks" }).locator("tbody tr").filter({ hasText: "Media server" }).getByRole("button", { name: "Start" }).click();
+  const dialog = page.getByRole("dialog", { name: "Start Media server?" });
+  await expect(dialog.getByLabel("Your password")).toBeVisible();
+  await expect(dialog.getByText(/running|playing/)).toHaveCount(0);
+});
+
+test("shows the pause and a helper that does not answer", async ({ page }) => {
+  await mockApi(page, { stacks: { configured: true, problem: "unreachable", message: "The stack helper did not answer.", status: null, hold: { held: true, reason: "The stack helper is not answering, so SRTL cannot tell whether its storage is up" } } });
+  await page.goto(`${baseUrl}/stacks`);
+  await expect(page.getByText("The stack helper did not answer.")).toBeVisible();
+  await expect(page.getByText(/Scans, copies and purges are paused: The stack helper is not answering/)).toBeVisible();
+  await expect(page.getByRole("table", { name: "Stacks" })).toHaveCount(0);
+});
+
+test("says when the helper is not set up", async ({ page }) => {
+  await mockApi(page, { stacks: { configured: false, problem: "not_configured", message: null, status: null, hold: { held: false, reason: null } } });
+  await page.goto(`${baseUrl}/stacks`);
+  await expect(page.getByText("The stack helper is not set up on this server.")).toBeVisible();
+});
+
+test("hides the page when the feature is off", async ({ page }) => {
+  await mockApi(page, { features: false });
+  await page.goto(`${baseUrl}/stacks`);
+  await expect(page.getByText("Stack management is off on this server.")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Stacks" })).toHaveCount(0);
+});
+
+test("fits a phone screen without horizontal scrolling", async ({ page }) => {
+  await mockApi(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${baseUrl}/stacks`);
+  await expect(page.getByRole("table", { name: "Stacks" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Stop all" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});

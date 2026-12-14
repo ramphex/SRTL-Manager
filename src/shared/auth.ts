@@ -11,6 +11,8 @@ export interface AuthMe {
   /** Shown only to clients on this host or the local network; everyone else sees false. */
   setupRequired: boolean;
   user: { id: number; username: string; role: AccountRole; mustChangePassword: boolean } | null;
+  /** Optional pages this instance turned on that the signed-in account may open. */
+  features?: { stacks?: boolean };
 }
 
 export interface AuthSessionInfo {

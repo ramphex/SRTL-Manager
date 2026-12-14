@@ -36,6 +36,8 @@ export type ActionAuditAction =
   | "now_playing.stop_stream"
   | "backup.settings_change"
   | "backup.run"
+  | "stack.action"
+  | "stack.boot_settings"
   | "account.create"
   | "account.role_change"
   | "account.disable"

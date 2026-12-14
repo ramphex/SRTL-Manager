@@ -22,6 +22,8 @@ import { configureExtraSymlinkFolders } from "./lib/extraSymlinkFolders";
 import { configureOutboundPolicy } from "./lib/outboundPolicy";
 import { loadAndInstallSecretKey } from "./lib/secretBox";
 import { headerCheckLimits, runHeaderBackfillPass } from "./lib/headerChecks";
+import { stackHelperFor } from "./lib/stackHelper";
+import { StackHoldMonitor } from "./lib/stackHold";
 
 // Media outputs must remain readable by services running under a different account.
 process.umask(0o022);
@@ -65,6 +67,16 @@ const bootId = randomUUID();
 const workerId = `${workerBaseId}:${bootId}`;
 const copyTransferLimiter = new CopyTransferLimiter(config.jobConcurrency.maxActiveCopyFiles);
 const startedAt = nowIso();
+// With stack management on, file work waits while a stack SRTL depends on is down (docs/stack-management.md).
+const stackHelper = stackHelperFor(config.stacks);
+const stackHold = stackHelper
+  ? new StackHoldMonitor(database.db, stackHelper, {
+      onChange: (reason) => {
+        if (reason) console.warn(`Pausing scans, copies and purges: ${reason}.`);
+        else console.warn("Resuming scans, copies and purges: every stack SRTL depends on is up.");
+      }
+    })
+  : null;
 const backupRuntime = { databaseUrl: config.databaseUrl, defaultLocation: config.backupDir, pgBinDir: config.pgBinDir, paths: config.paths };
 const worker = new JobWorker(database.db, {
   workerId,
@@ -72,6 +84,7 @@ const worker = new JobWorker(database.db, {
   concurrency: config.jobConcurrency,
   copyTransferLimiter,
   dispatchConcurrency: config.jobConcurrency.maxRunningJobs,
+  ...(stackHold ? { stackHold: () => stackHold.reason() } : {}),
   // A folder belongs to a Radarr or a Sonarr instance, never both, so at most one of them answers.
   mediaExpectations: async (link) => await radarrMediaExpectation(database.db, link) ?? await sonarrMediaExpectation(database.db, link),
   copiedTitles: async (copy, titles) => {
@@ -170,7 +183,9 @@ try {
     // Checks the headers of files that were in the library before the check existed, a few per pass.
     headerBackfillTimer = setInterval(() => {
       if (shuttingDown || headerBackfillRun) return;
-      headerBackfillRun = runHeaderBackfillPass(database.db)
+      // The pass reads media files, so it waits with the jobs while a storage stack is down.
+      headerBackfillRun = (stackHold ? stackHold.reason() : Promise.resolve(null))
+        .then((held) => (held ? undefined : runHeaderBackfillPass(database.db)))
         .then(() => undefined)
         .catch((error: unknown) => { console.error("A file header check pass could not finish; it will be retried.", error); })
         .finally(() => { headerBackfillRun = null; });

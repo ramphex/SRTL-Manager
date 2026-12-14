@@ -29,6 +29,8 @@ export type Permission =
   | "streams.stop"
   /** Settings, connections, API keys, paths and backups. Also what lets a response carry them. */
   | "settings.manage"
+  /** The Stacks page: start, stop, restart and update the host's Docker stacks through the stack helper. */
+  | "stacks.manage"
   /** The security activity and action audit logs. */
   | "activity.view"
   | "moderators.manage"
@@ -36,7 +38,7 @@ export type Permission =
   | "ownership.transfer";
 
 const moderatorPermissions: readonly Permission[] = ["account.self", "library.view", "jobs.run", "copies.to_local", "invites.manage"];
-const adminPermissions: readonly Permission[] = [...moderatorPermissions, "library.delete", "library.manage", "streams.stop", "settings.manage", "activity.view", "moderators.manage"];
+const adminPermissions: readonly Permission[] = [...moderatorPermissions, "library.delete", "library.manage", "streams.stop", "settings.manage", "stacks.manage", "activity.view", "moderators.manage"];
 const ownerPermissions: readonly Permission[] = [...adminPermissions, "admins.manage", "ownership.transfer"];
 
 export const rolePermissions: Record<AccountRole, ReadonlySet<Permission>> = {

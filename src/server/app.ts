@@ -45,6 +45,8 @@ import { registerMediaServerRoutes } from "./routes/mediaServerRoutes";
 import { registerWatchSyncRoutes } from "./routes/watchSyncRoutes";
 import { registerNowPlayingRoutes } from "./routes/nowPlayingRoutes";
 import { registerBackupRoutes } from "./routes/backupRoutes";
+import { nowPlayingStreamCount, registerStackRoutes, type StackRouteOptions } from "./routes/stackRoutes";
+import { stackHelperFor, type StackHelper } from "./lib/stackHelper";
 import { getBackupState } from "./lib/backups";
 import { authenticateRadarrWebhook } from "./lib/radarr";
 import { authenticateSonarrWebhook } from "./lib/sonarr";
@@ -87,6 +89,9 @@ export interface CreateAppOptions {
   logStream?: NodeJS.WritableStream;
   /** Access entries for routes a test adds to the app. The server itself never passes any. */
   extraRouteEntries?: readonly RouteEntry[];
+  /** Replaces the stack helper reached over its socket. Tests pass a fake. */
+  stackHelper?: StackHelper | null;
+  stackRouteTiming?: Pick<StackRouteOptions, "drainTimeoutMs" | "drainMinimumMs" | "drainPollMs" | "watchPollMs" | "activeStreams">;
 }
 
 export async function createApp(overrides: Partial<AppConfig> = {}, options: CreateAppOptions = {}): Promise<AppContext> {
@@ -356,7 +361,8 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
     setupTokens,
     throttle,
     verificationGate: new ConcurrencyGate(passwordVerificationSlots),
-    securityEventRetentionDays: config.jobHistoryRetentionDays
+    securityEventRetentionDays: config.jobHistoryRetentionDays,
+    stacksEnabled: config.stacks.enabled && (options.stackHelper !== undefined ? options.stackHelper !== null : true)
   });
 
   registerAccountRoutes(app, database.db, { throttle });
@@ -366,7 +372,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
   registerSonarrRoutes(app, database.db);
   registerMediaServerRoutes(app, database.db);
   registerWatchSyncRoutes(app, database.db, jobs);
-  registerNowPlayingRoutes(app, database.db, { limits: config.nowPlayingStreams, restrictedView: restrictedViewRuntime, geoipDir: config.geoipDir, geoipBundledDir: path.join(config.rootDir, "geolite2") });
+  const nowPlaying = registerNowPlayingRoutes(app, database.db, { limits: config.nowPlayingStreams, restrictedView: restrictedViewRuntime, geoipDir: config.geoipDir, geoipBundledDir: path.join(config.rootDir, "geolite2") });
   registerLibraryRoutes(app, database.db, jobs);
   registerAuditRoutes(app, database.db, jobs);
   registerOrphanRoutes(app, database.db, jobs);
@@ -378,6 +384,10 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
   registerBackupRoutes(app, database.db, jobs, { defaultLocation: config.backupDir, paths: config.paths });
   registerSystemRoutes(app);
   registerPathConfigurationRoutes(app, database.db, jobs, config.paths);
+  const stackHelper = options.stackHelper !== undefined ? options.stackHelper : stackHelperFor(config.stacks);
+  if (config.stacks.enabled && stackHelper) {
+    registerStackRoutes(app, database.db, { helper: stackHelper, activeStreams: () => nowPlayingStreamCount(nowPlaying), ...options.stackRouteTiming });
+  }
 
   const indexPath = path.join(config.webRoot, "index.html");
   if (fs.existsSync(indexPath)) {

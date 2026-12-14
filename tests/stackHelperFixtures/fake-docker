@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""A stand-in for the docker CLI, for srtl-stack-helper tests.
+
+It keeps compose stacks in the JSON file named by FAKE_DOCKER_STATE and appends
+every call (arguments and working folder) to FAKE_DOCKER_CALLS, so tests can
+check exactly what the helper ran. Only the commands the helper uses exist.
+"""
+import fcntl
+import json
+import os
+import sys
+import time
+
+STATE = os.environ["FAKE_DOCKER_STATE"]
+CALLS = os.environ.get("FAKE_DOCKER_CALLS")
+
+
+def locked(update):
+    with open(STATE, "r+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        state = json.load(handle)
+        result = update(state)
+        handle.seek(0)
+        handle.truncate()
+        json.dump(state, handle)
+        return result
+
+
+def stack_for(state, cwd):
+    return state["stacks"].get(cwd)
+
+
+def main(argv):
+    cwd = os.getcwd()
+    if CALLS:
+        with open(CALLS, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"args": argv, "cwd": cwd}) + "\n")
+    with open(STATE, encoding="utf-8") as handle:
+        state = json.load(handle)
+    if not state.get("daemon", True):
+        print("Cannot connect to the Docker daemon", file=sys.stderr)
+        return 1
+    if argv[:1] == ["info"]:
+        print("29.0.0")
+        return 0
+    if argv[:3] == ["compose", "config", "--services"]:
+        stack = stack_for(state, cwd)
+        if stack is None:
+            print("no configuration file provided: not found", file=sys.stderr)
+            return 1
+        print("\n".join(stack["services"]))
+        return 0
+    if argv[:2] == ["ps", "-a"]:
+        prefix = "label=com.docker.compose.project.working_dir="
+        directory = next(arg[len(prefix):] for arg in argv if arg.startswith(prefix))
+        stack = state["stacks"].get(directory, {"containers": []})
+        print("\n".join(container["id"] for container in stack["containers"]))
+        return 0
+    if argv[:2] == ["inspect", "-f"]:
+        for stack in state["stacks"].values():
+            for container in stack["containers"]:
+                if container["name"] == argv[3]:
+                    print(f"{container['status']} {container.get('exitCode', 0)}")
+                    return 0
+        return 1
+    if argv[:1] == ["inspect"]:
+        found = []
+        for stack_dir, stack in state["stacks"].items():
+            for container in stack["containers"]:
+                if container["id"] in argv[1:]:
+                    found.append(
+                        {
+                            "Name": "/" + container["name"],
+                            "Image": container.get("imageId", "sha256:0"),
+                            "State": {"Status": container["status"], "ExitCode": container.get("exitCode", 0), "StartedAt": "2026-01-01T00:00:00Z", **({"Health": {"Status": container["health"]}} if container.get("health") else {})},
+                            "HostConfig": {"RestartPolicy": {"Name": container.get("restartPolicy", "unless-stopped")}},
+                            "Config": {"Image": container.get("image", "example/app:1"), "Labels": {"com.docker.compose.service": container["service"], "com.docker.compose.project.working_dir": stack_dir}},
+                        }
+                    )
+        print(json.dumps(found))
+        return 0
+    if argv[:2] == ["image", "inspect"]:
+        print(json.dumps(state.get("repoDigests", {}).get(argv[-1], [])))
+        return 0
+    if argv[:1] == ["compose"]:
+        rest = [arg for arg in argv[1:] if arg not in ("--progress", "plain")]
+        verb = rest[0] if rest else ""
+        stack = stack_for(state, cwd)
+        if stack is None:
+            print("no configuration file provided: not found", file=sys.stderr)
+            return 1
+        delay = stack.get("delay", 0)
+        if delay:
+            time.sleep(delay)
+        if stack.get("fail") == verb:
+            print(f"{verb} failed on purpose", file=sys.stderr)
+            return 1
+
+        def apply(state):
+            mine = state["stacks"][cwd]
+            if verb in ("start", "restart"):
+                for container in mine["containers"]:
+                    if not (container.get("restartPolicy") == "no" and container["status"] == "exited"):
+                        container["status"] = "running"
+                        if container.get("health"):
+                            container["health"] = mine.get("healthAfterStart", "healthy")
+                return [f" Container {container['name']}  Started" for container in mine["containers"]]
+            if verb == "stop":
+                for container in mine["containers"]:
+                    if container["status"] == "running":
+                        container["status"] = "exited"
+                        container["exitCode"] = 0
+                return [f" Container {container['name']}  Stopped" for container in mine["containers"]]
+            if verb == "pull":
+                return [f" {service} Pulled" for service in mine["services"]]
+            if verb == "up":
+                existing = {container["service"] for container in mine["containers"]}
+                for service in mine["services"]:
+                    if service not in existing:
+                        mine["containers"].append({"id": f"{os.path.basename(cwd)}-{service}-new", "service": service, "name": f"{os.path.basename(cwd)}-{service}-1", "status": "running"})
+                for container in mine["containers"]:
+                    container["status"] = "running"
+                    if container.get("health"):
+                        container["health"] = mine.get("healthAfterStart", "healthy")
+                return [f" Container {container['name']}  Running" for container in mine["containers"]]
+            raise SystemExit(f"fake docker: unsupported compose command {verb}")
+
+        for line in locked(apply):
+            print(line, flush=True)
+        return 0
+    if argv[:1] == ["start"]:
+
+        def start(state):
+            for stack in state["stacks"].values():
+                for container in stack["containers"]:
+                    if container["name"] == argv[1]:
+                        container["status"] = "running"
+                        return True
+            return False
+
+        return 0 if locked(start) else 1
+    print(f"fake docker: unsupported command {argv}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

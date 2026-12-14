@@ -48,6 +48,7 @@ import { brokenLinkMountChecks, brokenLinkRows, brokenLinkSafety, brokenLinkTarg
 import { runWatchSyncJob, type WatchSyncJobOptions } from "../lib/watchSyncEngine";
 import { runBackup, type BackupRuntime } from "../lib/backups";
 import type { BackupTrigger } from "../../shared/backups";
+import { isStackHeldJobType } from "../../shared/stacks";
 import type {
   AuditMode,
   AuditEstimate,
@@ -92,6 +93,14 @@ type StoredCopyOptions = CopyOptions & { behavior?: CopyJobBehaviorSettings; del
 type CopyProgressStage = CopyProgressUpdate["stage"] | "queued" | "done" | "skipped" | "conflict" | "partially_failed" | "failed" | "completed" | "cancelled";
 const maxSelectionTitlesPerJob = 100;
 const maxAdvisorySelectionLinkIds = 1_000;
+
+/** Aborts a running job whose files sit on a stack that went down; the job is requeued, not failed. */
+class StackHoldPauseError extends Error {
+  constructor(reason: string) {
+    super(`${reason}; job paused`);
+    this.name = "StackHoldPauseError";
+  }
+}
 
 class WorkerShutdownError extends Error {
   constructor() {
@@ -234,6 +243,9 @@ export interface JobWorkerOptions {
   purgeRecheckWait?: (ms: number, signal: AbortSignal) => Promise<void>;
   // How a purge waits before it looks for another copy at a path it just deleted. Tests swap it.
   purgeSettleWait?: (ms: number, signal: AbortSignal) => Promise<void>;
+  // Why file work must wait now, or null. While it gives a reason, jobs that read or change library files are
+  // not claimed and running ones are paused and requeued (stack management; see stackHeldJobTypes).
+  stackHold?: () => Promise<string | null>;
 }
 
 const maxDeleteRoundsText = String(maxDeleteRounds);
@@ -3477,6 +3489,7 @@ export class JobWorker {
   private readonly backupRuntime: JobWorkerOptions["backup"];
   private readonly purgeRecheckWait: NonNullable<JobWorkerOptions["purgeRecheckWait"]>;
   private readonly purgeSettleWait: NonNullable<JobWorkerOptions["purgeSettleWait"]>;
+  private readonly stackHold: JobWorkerOptions["stackHold"];
   private readonly activeAbortControllers = new Map<number, AbortController>();
   private readonly activeRuns = new Set<Promise<void>>();
   private activeBackupRuns = 0;
@@ -3504,6 +3517,18 @@ export class JobWorker {
     this.backupRuntime = options.backup;
     this.purgeRecheckWait = options.purgeRecheckWait ?? waitUnlessAborted;
     this.purgeSettleWait = options.purgeSettleWait ?? waitUnlessAborted;
+    this.stackHold = options.stackHold;
+  }
+
+  /** The reason file work waits for a stack, or null. A failing check holds, the safe reading. */
+  private async stackHoldReason(): Promise<string | null> {
+    if (!this.stackHold) return null;
+    try {
+      return await this.stackHold();
+    } catch (error: unknown) {
+      this.logger.warn(`SRTL worker ${this.workerId} could not check whether its storage stacks are up: ${errorMessage(error)}`);
+      return "SRTL could not check whether its storage stacks are up";
+    }
   }
 
   async start(): Promise<void> {
@@ -3616,6 +3641,8 @@ export class JobWorker {
   }
 
   private async claimNextJob(backupOnly = false): Promise<ClaimedJob | null> {
+    // Asked before the transaction: it may wait on the stack helper, and the scheduler lock is held inside.
+    const stackHeld = (await this.stackHoldReason()) !== null;
     return this.db.transaction(async (transaction) => {
       await transaction.execute(sql`select pg_advisory_xact_lock(${schedulerLockKey})`);
       const pathConfigurationBlocked = await isPathConfigurationBlocked(transaction);
@@ -3721,7 +3748,9 @@ export class JobWorker {
       const runningRows = await transaction.select().from(schema.jobs).where(eq(schema.jobs.status, "running")).orderBy(asc(schema.jobs.id));
       const runningJobs = runningRows.map(toJobRecord);
       const queuedRows = await transaction.select().from(schema.jobs).where(eq(schema.jobs.status, "queued")).orderBy(asc(schema.jobs.id)).for("update");
-      const eligibleQueued = pathConfigurationBlocked ? queuedRows.filter(allowedWhilePathsBlocked) : queuedRows;
+      const eligibleQueued = (pathConfigurationBlocked ? queuedRows.filter(allowedWhilePathsBlocked) : queuedRows).filter(
+        (job) => !stackHeld || !isStackHeldJobType(job.type as JobRecord["type"])
+      );
       const firstExclusive = eligibleQueued.find((job) => job.exclusive && this.limitForType(job.type as JobRecord["type"]) > 0);
       const candidates = firstExclusive ? eligibleQueued.filter((job) => job.id <= firstExclusive.id) : eligibleQueued;
       if (runningJobs.some((job) => job.exclusive)) return null;
@@ -3885,14 +3914,25 @@ export class JobWorker {
       heartbeatStopped = true;
     };
     let pathMigrationPauseRequested = false;
+    // Set once a stack SRTL depends on goes down while this job reads or changes library files.
+    let stackPauseReason: string | null = null;
+    const watchesStackHold = isStackHeldJobType(job.type);
     let completedByHandler = false;
     let cancellationWatchInFlight = false;
     const cancellationWatcher = setInterval(() => {
       if (cancellationWatchInFlight) return;
       cancellationWatchInFlight = true;
-      void Promise.all([this.isCancellationRequested(job.id), job.type === "path_migration" ? Promise.resolve(false) : isPathConfigurationBlocked(this.db)])
-        .then(([cancelled, pathConfigurationBlocked]) => {
+      void Promise.all([
+        this.isCancellationRequested(job.id),
+        job.type === "path_migration" ? Promise.resolve(false) : isPathConfigurationBlocked(this.db),
+        watchesStackHold ? this.stackHoldReason() : Promise.resolve(null)
+      ])
+        .then(([cancelled, pathConfigurationBlocked, stackHold]) => {
           if (pathConfigurationBlocked) pathMigrationPauseRequested = true;
+          if (stackHold && !stackPauseReason && !cancelled && !abortController.signal.aborted) {
+            stackPauseReason = stackHold;
+            abortController.abort(new StackHoldPauseError(stackHold));
+          }
           if ((cancelled || pathConfigurationBlocked) && !abortController.signal.aborted) abortController.abort();
         })
         .catch((error: unknown) => {
@@ -3974,6 +4014,11 @@ export class JobWorker {
       await ctx.event("info", "Worker started job", { workerId: this.workerId, leaseVersion: job.leaseVersion });
       await this.runHandler(job, ctx);
       if (completedByHandler) return;
+      if (stackPauseReason) {
+        stopHeartbeat();
+        await this.requeueInterruptedJob(job, `${stackPauseReason}; job paused and requeued until it is back`);
+        return;
+      }
       if (job.type !== "path_migration" && (pathMigrationPauseRequested || (await isPathConfigurationBlocked(this.db)))) {
         stopHeartbeat();
         if (job.type === "copy") await this.settlePathInterruptedCopy(job);
@@ -3990,6 +4035,11 @@ export class JobWorker {
     } catch (error: unknown) {
       if (leaseLost || error instanceof LeaseLostError) {
         this.logger.warn(`SRTL worker ${this.workerId} stopped job #${job.id} after losing its lease`);
+        return;
+      }
+      if (stackPauseReason && !(await this.isCancellationRequested(job.id))) {
+        stopHeartbeat();
+        await this.requeueInterruptedJob(job, `${stackPauseReason}; job paused and requeued until it is back`);
         return;
       }
       if (pathMigrationPauseRequested) {

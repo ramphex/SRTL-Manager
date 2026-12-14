@@ -1,0 +1,28 @@
+# /etc/systemd/system/srtl-stack-boot.service
+# Starts the stacks in order after a boot, or only SRTL's own stack when
+# auto-start is off or the boot is held. Pair it with the Docker drop-in in
+# docker-no-autostart.conf, or Docker starts every container itself first.
+[Unit]
+Description=Ordered stack start (srtl-stack-helper)
+Documentation=https://github.com/ramphex/SRTL-Manager/blob/main/docs/stack-management.md
+# DefaultDependencies=no keeps multi-user.target from waiting on this unit,
+# which can take many minutes. Logins never wait for it.
+DefaultDependencies=no
+After=sysinit.target basic.target network-online.target remote-fs.target docker.service
+Wants=network-online.target docker.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/srtl-stack-helper boot
+# Each stack has its own limit (step_limit in the config).
+TimeoutStartSec=infinity
+Environment=HOME=/root
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=srtl-stack-boot
+
+[Install]
+WantedBy=multi-user.target
