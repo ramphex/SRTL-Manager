@@ -62,6 +62,8 @@ export interface StackBootSettings {
 
 export interface StackHelperStatus {
   helperVersion: string;
+  /** The socket protocol the helper speaks. Every released helper reports it. */
+  protocol?: number;
   docker: boolean;
   stacks: StackRecord[];
   updatesCheckedAt: string | null;
@@ -87,6 +89,131 @@ export interface StacksState {
   hold: StackHoldState;
   /** SRTL's required mounts (SRTL_REQUIRED_MOUNTS), each with the stack that holds it when the helper says. */
   mounts: RequiredMountStatus[];
+  /** How the helper's version compares with what this SRTL needs, when the helper answered. */
+  helper: StackHelperCompatibility | null;
+}
+
+/** The oldest helper this SRTL works with in full: protocol 2 brought the stack list in Settings. */
+export const stackHelperRequirement = { protocol: 2, version: "2.0.0" } as const;
+
+export interface StackHelperCompatibility {
+  version: string;
+  protocol: number;
+  requiredVersion: string;
+  requiredProtocol: number;
+  upToDate: boolean;
+  /** One line, run as root on the host, that installs the helper from this SRTL's release and restarts it. */
+  updateCommand: string;
+}
+
+/** Compares dotted version numbers (2.0.0, 1.12.1). Anything after a dash or plus is ignored. */
+export function compareHelperVersions(left: string, right: string): number {
+  const parts = (value: string) => value.split(/[-+]/)[0]!.split(".").map((part) => (/^\d+$/.test(part) ? Number(part) : 0));
+  const a = parts(left);
+  const b = parts(right);
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    const difference = (a[index] ?? 0) - (b[index] ?? 0);
+    if (difference !== 0) return Math.sign(difference);
+  }
+  return 0;
+}
+
+export function stackHelperUpdateCommand(appVersion: string): string {
+  const source = `https://raw.githubusercontent.com/ramphex/SRTL-Manager/v${appVersion}/host/stack-helper/srtl-stack-helper`;
+  return `sudo curl -fsSL -o /usr/local/sbin/srtl-stack-helper ${source} && sudo systemctl restart srtl-stack-helper`;
+}
+
+export function stackHelperCompatibility(status: Pick<StackHelperStatus, "helperVersion" | "protocol">, appVersion: string): StackHelperCompatibility {
+  const protocol = typeof status.protocol === "number" ? status.protocol : 1;
+  const version = typeof status.helperVersion === "string" ? status.helperVersion : "unknown";
+  return {
+    version,
+    protocol,
+    requiredVersion: stackHelperRequirement.version,
+    requiredProtocol: stackHelperRequirement.protocol,
+    upToDate: protocol >= stackHelperRequirement.protocol && compareHelperVersions(version, stackHelperRequirement.version) >= 0,
+    updateCommand: stackHelperUpdateCommand(appVersion)
+  };
+}
+
+/** The limits the helper enforces on a saved stack list. SRTL checks the same before it asks. */
+export const stackListLimits = { stacks: 40, mountChecks: 8, labelChars: 60, pathChars: 400, fstypeChars: 200, urlChars: 500 } as const;
+export const stackNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
+export const stackSourcePattern = /^(?:compose:[0-9a-f]{16}|systemd:[A-Za-z0-9@._:\\-]{1,200}\.(?:service|mount|automount))$/;
+
+export interface StackMountCheck {
+  path: string;
+  /** A regular expression the mount's filesystem type must match, or null for any. */
+  fstype: string | null;
+  /** The path itself must be the mount point. */
+  mountpoint: boolean;
+  notEmpty: boolean;
+}
+
+/** One stack as Settings edit it. The helper resolves `source` to the Compose folder or unit; `target` is shown only. */
+export interface StackDefinition {
+  name: string;
+  label: string;
+  source: string;
+  kind: "compose" | "systemd";
+  target: string;
+  project: string | null;
+  self: boolean;
+  gate: boolean;
+  srtlDepends: boolean;
+  downAll: boolean;
+  health: "healthy" | "running";
+  url: string | null;
+  mounts: StackMountCheck[];
+}
+
+/** What SRTL sends to save a stack: everything but the parts the helper fills in from `source`. */
+export type StackDefinitionInput = Omit<StackDefinition, "kind" | "target" | "project">;
+
+export interface StackList {
+  /** Changes with every save; a save made from an older read is refused. */
+  revision: string;
+  stacks: StackDefinition[];
+  importedFrom: string | null;
+  importedAt: string | null;
+  savedAt: string | null;
+  /** Set when the helper's saved list cannot be read and it fell back to another. */
+  problem: string | null;
+  limits: { stacks: number; mountChecks: number };
+}
+
+/** A Compose project or systemd unit the helper found and may manage. */
+export interface StackCandidate {
+  id: string;
+  kind: "compose" | "systemd";
+  project: string | null;
+  /** The Compose folder, or the unit name. */
+  target: string;
+  running: number | null;
+  total: number | null;
+  /** The unit's state, for a systemd candidate. */
+  state: string | null;
+  /** The stack in the list that already uses it. */
+  usedBy: string | null;
+}
+
+export interface StackCandidates {
+  docker: boolean;
+  systemd: boolean;
+  allowedRoots: string[];
+  candidates: StackCandidate[];
+  checkedAt: string;
+}
+
+/** Settings > Stacks: the saved list and what can be added, or why neither is there. */
+export interface StackListSettings {
+  configured: boolean;
+  problem: StackHelperProblem | null;
+  message: string | null;
+  helper: StackHelperCompatibility | null;
+  list: StackList | null;
+  candidates: StackCandidates | null;
+  candidatesError: string | null;
 }
 
 /** The most log lines SRTL asks the helper for, and the default. The helper enforces the same caps. */

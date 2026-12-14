@@ -8,8 +8,13 @@ admins see it, and every action asks for the password again.
 SRTL never gets the Docker socket. A small root helper on the host,
 `srtl-stack-helper`, does the work. SRTL talks to it over a Unix socket that only
 SRTL's group can open, and authenticates with a shared secret. The helper acts
-only on the stacks named in its own config file. SRTL sends a stack's name and
-one of a fixed set of actions, never a path, a command or a Compose argument.
+only on the stacks in its stack list. SRTL sends a stack's name and one of a
+fixed set of actions, never a path, a command or a Compose argument.
+
+Owners and admins edit the stack list in **Settings > Stacks**: add, remove,
+reorder and change stacks there. SRTL can only add what the helper itself found
+on the host (see [The stack list](#the-stack-list)). The **Stacks** page is where
+stacks are started, stopped, updated, and where their logs and figures are.
 
 The same helper also starts the stacks in order at boot, and has a command line
 with the same actions.
@@ -23,7 +28,7 @@ with the same actions.
   pull or recreate anything.
 - **Ordered start and stop.** Start brings SRTL's own stack up first, then the
   gates one by one (see [Order](#order)), then everything else together. Stop goes in reverse
-  and leaves SRTL's own stack, and any stack marked `down_all = false`, running.
+  and leaves SRTL's own stack, and any stack with **Stopped by Stop all** off, running.
 - **Boot.**
   - **Auto-start:** on by default. With it off, a boot starts only SRTL and its
     database.
@@ -47,15 +52,71 @@ with the same actions.
 The helper runs one action at a time for the whole host. A second request, from
 the page or the command line, is refused as busy.
 
+## The stack list
+
+The helper keeps the list in `state_dir/stacks.json` (by default
+`/var/lib/srtl-stack-helper/stacks.json`), owned by root, mode 600. It orders the
+boot from that file without SRTL. Edit it in **Settings > Stacks**; saving asks
+for your password again and is recorded in the action audit.
+
+**What can be added.** The helper offers:
+
+- **Compose projects** Docker knows on the host, running or stopped, by the
+  `com.docker.compose.project` and `com.docker.compose.project.working_dir`
+  labels of their containers. With `allowed_roots` set, only projects whose
+  folder is inside one of those folders. A project with no containers at all
+  (never started) is not listed: start it once with `docker compose up -d`.
+- **systemd `.mount` and `.automount` units**, except those for the system's own
+  folders (`/`, `/boot`, `/dev`, `/home`, `/opt`, `/proc`, `/run`, `/srv`, `/sys`,
+  `/tmp`, `/usr`, `/var` and the like, and `/var/lib/docker`).
+- **Any unit listed in `extra_units`.** This is the only way to offer a
+  `.service`, so SRTL can never stop something like `sshd`.
+
+SRTL picks from that list by an ID the helper gave out. On save the helper checks
+every stack again: the ID must be on its list now, or already in the saved list
+(so a stack whose project has no containers at the moment stays), and the rules
+below must hold. Anything else is refused and the saved list stays as it was.
+If two people edit at once, the second save is refused; reload and edit again.
+
+**Each stack:**
+
+| Field | Meaning |
+| --- | --- |
+| Name | Lowercase letters, digits and dashes, up to 40. What the page and the command line use. Unique. |
+| Label | The name shown on the page. |
+| Project or unit | A Compose project (kind `compose`) or a systemd unit (kind `systemd`), from the helper's list. Each one at most once. |
+| Up when | Compose only. `Healthy` (default): every container running and healthy. `Running`: ignore container health checks. |
+| URL check | An `http` or `https` address that must answer 200. |
+| Runs SRTL | The stack SRTL runs in, with its database. Exactly one, and a Compose stack. It starts first, and it is the only stack that starts with auto-start off or a held boot. SRTL can restart and update it but never stop it, and an ordered stop leaves it running. It cannot be a gate. |
+| Gate | Start on its own, in order, before anything later. |
+| SRTL depends on it | SRTL pauses file work while this is not up. |
+| Stopped by Stop all | Off leaves it running on an ordered stop. On by default. |
+| Mount checks | Up to 8: a folder, a filesystem type (a regular expression), whether the folder itself must be the mount point, and whether it must not be empty. They only read. |
+
+At most 40 stacks.
+
+**From a 1.x config.** Helper 1.x listed the stacks as `[[stack]]` tables in
+`config.toml`. On its first start, helper 2 copies them into `stacks.json` once
+and logs `imported N stacks from ... into ...`. After that it ignores them, and
+`validate-config` and the helper's start say so while they are still there. Delete
+them from `config.toml` whenever you like.
+
+**By hand.** `stacks.json` keeps each stack with the old `[[stack]]` keys: `name`,
+`label`, `kind`, `dir` or `unit`, `self`, `gate`, `srtl_depends`, `down_all`,
+`health`, `url`, `mounts` (`path`, `fstype`, `mountpoint`, `not_empty`), plus
+`project`. Root may edit it; the same rules apply. The running
+helper picks up a change to the file on its next request. If the file cannot be
+read, it keeps the list it has and logs why; `validate-config` exits 78.
+
 ## Order
 
-The helper reads the stacks in file order.
+The helper starts the stacks in list order.
 
-- **SRTL's own stack** (`self = true`) starts first, wherever it is in the file.
+- **SRTL's own stack** (Runs SRTL) starts first, wherever it is in the list.
   It depends on nothing, and nothing waits for it: SRTL pauses its own file work
   until its [required mounts](required-mounts.md) are up. Its page is then there
   to start whatever does not come up.
-- **Gates** (`gate = true`) start on their own, one after the other. Nothing later
+- **Gates** start on their own, one after the other. Nothing later
   starts until the gate is up. If a gate never comes up, the stacks after it stay
   down.
 - **The rest** start together once every gate is up. Each is checked on its own,
@@ -63,7 +124,7 @@ The helper reads the stacks in file order.
 
 A stack counts as up when every container is running and healthy. A container
 without a health check counts once it is running, and so does any container when
-the stack sets `health = "running"`. A one-shot container that exited with code
+the stack's Up when is `Running`. A one-shot container that exited with code
 0 and has restart policy `no` also counts: a database migration, for example. Mount checks
 and a URL check, when configured, must pass as well.
 
@@ -73,7 +134,7 @@ line also creates containers that are missing (`up -d --no-recreate --pull never
 
 ## The pause
 
-SRTL marks the stacks it depends on with `srtl_depends = true`. Mark the stacks
+SRTL pauses for the stacks marked **SRTL depends on it**. Mark the stacks
 that provide your library roots: the NAS mount, a remote mount, and so on. A
 stack whose mount checks cover one of SRTL's
 [required mounts](required-mounts.md) counts too.
@@ -122,8 +183,9 @@ are in [`host/stack-helper/`](../host/stack-helper/) in this repository.
    install -m 0640 host/stack-helper/config.example.toml /etc/srtl-stack-helper/config.toml
    ```
 
-   Edit `/etc/srtl-stack-helper/config.toml`: list your stacks in start order
-   (see [Config](#config)), and set `socket_group` to your `SRTL_GID`.
+   In `/etc/srtl-stack-helper/config.toml`, set `socket_group` to your
+   `SRTL_GID`, and `allowed_roots` if SRTL should only see the projects in
+   certain folders. The stacks come later, from SRTL.
 
 2. Create the shared secret, readable by root and `SRTL_GID` only:
 
@@ -136,6 +198,7 @@ are in [`host/stack-helper/`](../host/stack-helper/) in this repository.
    ```
 
    `check` is read-only. It runs every check once and reports each one.
+   `srtl-stack-helper candidates` lists what SRTL will be able to add.
 
 3. Start the helper:
 
@@ -168,7 +231,10 @@ are in [`host/stack-helper/`](../host/stack-helper/) in this repository.
    ```
 
    Apply it with `docker compose up -d`. **Stacks** appears in the sidebar for
-   owners and admins.
+   owners and admins, and under Settings.
+
+   In **Settings > Stacks**, add your stacks in start order, and mark the one
+   SRTL runs in as **Runs SRTL**.
 
    The worker needs the socket too: it pauses file work while a stack is down.
    Set [`SRTL_REQUIRED_MOUNTS`](required-mounts.md) as well, so SRTL checks the
@@ -194,6 +260,29 @@ are in [`host/stack-helper/`](../host/stack-helper/) in this repository.
    in its `command`. See
    [Mounts that come up after SRTL](required-mounts.md#mounts-that-come-up-after-srtl).
 
+### Update
+
+SRTL compares the helper's version with the one it needs. When the helper is too
+old, the Stacks page and Settings > Stacks show the installed and the needed
+version, and one line that updates it from this SRTL release. Run it as root on
+the host:
+
+```bash
+sudo curl -fsSL -o /usr/local/sbin/srtl-stack-helper https://raw.githubusercontent.com/ramphex/SRTL-Manager/vVERSION/host/stack-helper/srtl-stack-helper && sudo systemctl restart srtl-stack-helper
+```
+
+`VERSION` is SRTL's own version (Settings > About). From a copy of this
+repository, the same is:
+
+```bash
+install -m 0755 host/stack-helper/srtl-stack-helper /usr/local/sbin/srtl-stack-helper
+systemctl restart srtl-stack-helper
+```
+
+`srtl-stack-helper version` prints the helper's version and protocol. Everything
+else in SRTL keeps working with an old helper; only Settings > Stacks waits for
+the update. Helper 2 still answers an older SRTL.
+
 ### Uninstall
 
 ```bash
@@ -211,7 +300,8 @@ and no pause tied to the helper.
 
 ## Config
 
-`/etc/srtl-stack-helper/config.toml`. Unknown keys are refused, so a typo is an
+`/etc/srtl-stack-helper/config.toml` holds the helper's own settings; the stacks
+are in [the stack list](#the-stack-list). Unknown keys are refused, so a typo is an
 error, not a silent default. See
 [`config.example.toml`](../host/stack-helper/config.example.toml).
 
@@ -222,8 +312,10 @@ error, not a silent default. See
 | `socket` | `/run/srtl-stack-helper/helper.sock` | The socket. Its folder is created 0750 root:`socket_group` and never removed. |
 | `socket_group` | none | Group name or number allowed to open the socket: SRTL's `SRTL_GID`. |
 | `secret_file` | `/etc/srtl-stack-helper/secret` | At least 32 characters. The helper refuses to serve if others can read it. |
-| `state_dir` | `/var/lib/srtl-stack-helper` | Boot settings, the update check results, the lock. |
-| `docker`, `systemctl`, `journalctl`, `find` | `/usr/bin/...` | Full paths. `validate-config` checks they exist (`systemctl` and `journalctl` only with a systemd stack). |
+| `state_dir` | `/var/lib/srtl-stack-helper` | The stack list, boot settings, the update check results, the lock. |
+| `allowed_roots` | `[]` | Folders. Only Compose projects inside one of them can be added from SRTL. Empty: any project Docker knows. |
+| `extra_units` | `[]` | `.service`, `.mount` or `.automount` units SRTL may add on top of the mount units systemd lists. |
+| `docker`, `systemctl`, `journalctl`, `find` | `/usr/bin/...` | Full paths. `validate-config` checks they exist. |
 | `meminfo` | `/proc/meminfo` | Where the host's memory and swap figures come from. |
 | `step_limit` | `600` | Seconds one stack may take to come up in an ordered start. |
 | `poll` | `5` | Seconds between checks. |
@@ -232,23 +324,6 @@ error, not a silent default. See
 | `stop_timeout` | `60` | Seconds `docker compose stop` gives each container. |
 | `update_check_hours` | `6` | Hours between checks for newer images. `0` turns the automatic check off. |
 | `keep_as_before` | `[]` | Containers outside every stack that start at boot only if they were running when the machine went down. |
-
-**`[[stack]]`**, one per stack, in start order:
-
-| Key | Meaning |
-| --- | --- |
-| `name` | Lowercase letters, digits and dashes. The only thing SRTL ever sends. |
-| `label` | The name shown on the page. |
-| `kind` | `compose` (default) or `systemd`, for a mount unit or a service outside Docker. |
-| `dir` | `compose` only: the folder with the Compose file. |
-| `unit` | `systemd` only: the unit name. |
-| `gate` | Start on its own, in order, before anything later. |
-| `srtl_depends` | SRTL pauses file work while this is not up. |
-| `self` | The stack SRTL runs in, with its database. It starts first, and it is the only stack that starts with auto-start off or a held boot. SRTL can restart and update it but never stop it, and an ordered stop leaves it running. |
-| `down_all` | `false` leaves it running on an ordered stop. Default `true`. |
-| `health` | `healthy` (default) or `running`: ignore container health checks. |
-| `url` | An `http` or `https` address that must answer 200. |
-| `[[stack.mounts]]` | Mount checks: `path`, `fstype` (a regular expression), `mountpoint` (the path itself must be the mount), `not_empty`. |
 
 ## Command line
 
@@ -265,7 +340,10 @@ srtl-stack-helper check-updates
 srtl-stack-helper logs STACK [--container NAME] [--lines N]
                                            read-only; N is 1 to 2000, default 200
 srtl-stack-helper stats [--json]           read-only; CPU and memory, host memory and swap
-srtl-stack-helper validate-config
+srtl-stack-helper stacks [--json]          the stack list, in start order
+srtl-stack-helper candidates [--json]      read-only; what the stack list may hold
+srtl-stack-helper validate-config          the config, the secret, the stack list
+srtl-stack-helper version
 ```
 
 `logs` prints times in the host's time zone.
@@ -282,10 +360,14 @@ actions from SRTL, and `journalctl -u srtl-stack-boot` for the boot.
 ## Security
 
 - The helper runs as root, so treat its config like any root-owned file. SRTL
-  cannot change it.
+  cannot change it. SRTL can change the stack list, but only within what the
+  config allows (`allowed_roots`, `extra_units`, the mount units systemd lists):
+  it picks projects and units by the helper's own IDs, and every other field is
+  a name, a label, a flag, an `http` or `https` URL, or a read-only mount check.
 - **Socket.** Mode 0660, root:`socket_group`. The helper logs the peer process of
   every connection.
-  - Each connection gets one request of at most 16 KiB, and a 10-second timeout.
+  - Each connection gets one request of at most 256 KiB (a whole stack list),
+    and a 10-second timeout.
   - The secret is checked first, in constant time. Then the request must match
     one action exactly: unknown fields, unknown stacks and unknown actions are
     refused.
@@ -296,7 +378,7 @@ actions from SRTL, and `journalctl -u srtl-stack-boot` for the boot.
 - **SRTL side.**
   - The routes sit under `/api/stacks`. They exist only with `SRTL_STACKS=true`
     and need the `stacks.manage` permission: owners and admins.
-  - Every action and boot change needs the account's password again. Reading
+  - Every action, boot change and stack list save needs the account's password again. Reading
     logs and CPU and memory figures does not. A wrong
     password is recorded in Settings > User settings > Security activity.
   - Actions are rate limited and recorded in the action audit.
@@ -317,6 +399,12 @@ it.
 **The page says the helper is not answering.** The socket is there but nothing
 answers: `systemctl status srtl-stack-helper`. SRTL pauses file work until it
 answers again.
+
+**Settings > Stacks says the helper needs updating.** See [Update](#update).
+
+**A project is missing from the list SRTL offers.** It has no containers yet, or
+its folder is outside `allowed_roots`. `srtl-stack-helper candidates` shows what
+the helper finds.
 
 **A stack shows as starting forever.** `srtl-stack-helper check` names the
 container or check that fails: a health check, a mount, a URL.

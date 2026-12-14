@@ -9389,6 +9389,45 @@ button.danger-button:hover:not(:disabled) {
   .stacks-panel .panel-title-actions button { white-space: nowrap; }
 }
 
+/* Settings > Stacks */
+.stack-helper-update { display: grid; gap: 8px; }
+.stack-helper-command { align-items: center; display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.stack-helper-command code { background: var(--surface); border: 1px solid var(--border); border-radius: 7px; flex: 1 1 320px; font-size: 12px; min-width: 0; overflow-wrap: anywhere; padding: 8px 10px; }
+.stack-editor-list { display: grid; gap: 10px; list-style: none; margin: 0; padding: 0; }
+.stack-editor-item { gap: 12px; }
+.stack-editor-head { align-items: center; display: flex; gap: 10px; min-width: 0; }
+.stack-editor-order { align-items: center; background: var(--pill-neutral-bg); border: 1px solid var(--border-soft); border-radius: 999px; color: var(--pill-neutral-text); display: inline-flex; flex: none; font-size: 11px; font-weight: 850; height: 22px; justify-content: center; width: 22px; }
+.stack-editor-title { display: grid; flex: 1 1 auto; gap: 2px; min-width: 0; }
+.stack-editor-title strong { color: var(--text-strong); font-size: 13px; overflow-wrap: anywhere; }
+.stack-editor-title small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.stack-editor-buttons { display: flex; flex: none; gap: 6px; }
+.stack-editor-buttons .icon-only, .stack-editor-mount .icon-only { align-items: center; display: inline-flex; height: 32px; justify-content: center; min-height: 32px; padding: 0; width: 32px; }
+.stack-editor-fields { display: grid; gap: 10px; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.stack-editor-field { display: grid; font-size: 12px; gap: 4px; min-width: 0; }
+.stack-editor-field > span, .stack-editor-subtitle { color: var(--muted-strong); font-size: 12px; font-weight: 700; }
+.stack-editor-field input, .stack-editor-field select { box-sizing: border-box; max-width: 100%; min-width: 0; width: 100%; }
+.stack-editor-wide { grid-column: span 2; }
+.stack-editor-flags { display: flex; flex-wrap: wrap; gap: 8px 18px; }
+.stack-editor-flags label, .stack-editor-check { align-items: center; display: inline-flex; font-size: 13px; gap: 6px; }
+.stack-editor-mounts { display: grid; gap: 8px; }
+.stack-editor-mounts > div > button { font-size: 13px; min-height: 32px; padding: 4px 10px; }
+.stack-editor-mounts ul { display: grid; gap: 8px; list-style: none; margin: 0; padding: 0; }
+.stack-editor-mount { align-items: end; display: grid; gap: 8px 12px; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto auto auto; }
+.stack-editor-mount .stack-editor-wide { grid-column: auto; }
+.stack-editor-mount .stack-editor-check { min-height: 32px; }
+.stack-editor-add { align-items: end; display: grid; gap: 8px 12px; grid-template-columns: minmax(0, 1fr) auto; }
+.stack-editor-add .stack-editor-wide { grid-column: auto; }
+@media (max-width: 820px) {
+  .stack-editor-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stack-editor-mount { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .stack-editor-mount .stack-editor-wide { grid-column: span 2; }
+}
+@media (max-width: 640px) {
+  .stack-editor-fields, .stack-editor-add { grid-template-columns: minmax(0, 1fr); }
+  .stack-editor-wide { grid-column: auto; }
+  .stack-editor-field input, .stack-editor-field select { font-size: 16px; min-height: 40px; }
+}
+
 /* Invites */
 .invite-dialog { max-width: 640px; }
 .invite-form { display: grid; gap: 14px; }

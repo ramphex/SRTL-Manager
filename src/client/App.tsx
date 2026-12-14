@@ -271,7 +271,7 @@ function RootLayout() {
   });
   const username = me.data?.user?.username ?? "Signed in";
   const { role, can } = useAccess();
-  const visibleSettingsSections = settingsSections.filter((item) => can(item.permission));
+  const visibleSettingsSections = settingsSections.filter((item) => can(item.permission) && (!("feature" in item) || me.data?.features?.[item.feature] === true));
   const pathname = location.pathname;
   const isHistoryActive = pathname === "/scans" || pathname === "/audits";
   const isSettingsActive = pathname === "/settings" || pathname.startsWith("/settings/");
@@ -299,6 +299,8 @@ function RootLayout() {
                 ? "Media servers"
                 : pathname === "/settings/integrations"
                   ? "Integration settings"
+                  : pathname === "/settings/stacks"
+                    ? "Stack settings"
                   : pathname === "/settings/accounts"
                     ? "Accounts"
                   : pathname === "/settings/user"
@@ -1691,6 +1693,7 @@ const settingsAdvancedRoute = createRoute({ getParentRoute: () => rootRoute, pat
 const settingsBackupsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/backups", component: () => <SettingsPage activeView="backups" /> });
 const settingsMediaServersRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/media-servers", component: () => <SettingsPage activeView="media-servers" /> });
 const settingsIntegrationsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/integrations", component: () => <SettingsPage activeView="integrations" /> });
+const settingsStacksRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/stacks", component: () => <SettingsPage activeView="stacks" /> });
 const settingsAccountsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/accounts", component: () => <SettingsPage activeView="accounts" /> });
 const settingsUserRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/user", component: () => <SettingsPage activeView="user" /> });
 const settingsAboutRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings/about", component: () => <SettingsPage activeView="about" /> });
@@ -1717,6 +1720,7 @@ const routeTree = rootRoute.addChildren([
   settingsIntegrationsRoute,
   settingsAdvancedRoute,
   settingsBackupsRoute,
+  settingsStacksRoute,
   settingsAccountsRoute,
   settingsUserRoute,
   settingsAboutRoute,

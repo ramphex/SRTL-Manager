@@ -438,7 +438,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
   registerPathConfigurationRoutes(app, database.db, jobs, config.paths);
   const stackHelper = options.stackHelper !== undefined ? options.stackHelper : stackHelperFor(config.stacks);
   if (config.stacks.enabled && stackHelper) {
-    registerStackRoutes(app, database.db, { helper: stackHelper, requiredMounts, activeStreams: () => nowPlayingStreamCount(nowPlaying), ...options.stackRouteTiming });
+    registerStackRoutes(app, database.db, { helper: stackHelper, appVersion: packageJson.version, requiredMounts, activeStreams: () => nowPlayingStreamCount(nowPlaying), ...options.stackRouteTiming });
   }
   if (config.invites.enabled) {
     registerInviteAdminRoutes(app, database.db, { joinOrigin: config.invites.joinOrigin });

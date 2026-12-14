@@ -1,8 +1,14 @@
 # /etc/srtl-stack-helper/config.toml
 #
-# The stacks srtl-stack-helper may act on, in start order. Nothing outside this
-# file can name a folder, a unit or a command: SRTL only sends a stack's name.
-# Check the file with:  srtl-stack-helper validate-config
+# Settings for srtl-stack-helper. Check the file with:  srtl-stack-helper validate-config
+#
+# The stacks themselves are not listed here: add, remove, order and edit them in
+# SRTL under Settings > Stacks. The helper keeps that list in state_dir/stacks.json.
+# SRTL can only pick what the helper finds on this host (see allowed_roots and
+# extra_units below), never send a folder, a unit name or a command of its own.
+#
+# A config from helper 1.x may still have [[stack]] tables. The helper copies them
+# into stacks.json once, on its first start, and ignores them after that.
 #
 # See docs/stack-management.md for installation and every setting.
 
@@ -12,7 +18,19 @@ socket = "/run/srtl-stack-helper/helper.sock"
 socket_group = 1000
 # Shared secret, at least 32 characters: root:SRTL_GID, mode 640.
 secret_file = "/etc/srtl-stack-helper/secret"
+# Boot settings, the stack list, update check results and the lock.
 state_dir = "/var/lib/srtl-stack-helper"
+
+# Compose projects SRTL may add: only those whose folder is inside one of these.
+# Empty: any project Docker knows on this host, stopped ones included.
+allowed_roots = []
+# allowed_roots = ["/opt/docker"]
+
+# systemd units SRTL may add besides the .mount and .automount units systemd lists
+# (system folders such as /, /boot, /run and /var/lib/docker are never offered).
+# A .service unit is only offered when it is listed here.
+extra_units = []
+# extra_units = ["media-server.service"]
 
 # Seconds one stack may take to come up in an ordered start, before it counts as failed.
 step_limit = 600
@@ -29,63 +47,3 @@ update_check_hours = 6
 # Containers outside every stack that should start at boot only if they were
 # running when the machine went down. Rarely needed.
 keep_as_before = []
-
-# Start order:
-#   1. SRTL's own stack (self = true) starts first, wherever it is in this file.
-#      It depends on nothing and nothing waits for it: SRTL pauses its own file
-#      work until its mounts are up (SRTL_REQUIRED_MOUNTS).
-#   2. Gates, one at a time in file order. Nothing later starts until a gate is
-#      up; if one never comes up, the stacks after it stay down.
-#   3. Everything else together, each checked on its own: one that fails never
-#      holds back the others.
-
-[[stack]]
-name = "srtl"
-label = "SRTL Manager"
-dir = "/opt/docker/srtl-manager"
-# The stack SRTL itself runs in, with its database. It starts first, and it is
-# the only stack that starts when auto-start is off or the boot is held. SRTL
-# can restart and update it but never stop it, and an ordered stop of
-# everything leaves it running.
-self = true
-
-[[stack]]
-name = "nas"
-label = "NAS mount"
-kind = "systemd"
-unit = "mnt-nas.mount"
-gate = true
-# SRTL pauses scans, copies and purges while this is not up.
-srtl_depends = true
-# Leave it mounted on an ordered stop of everything.
-down_all = false
-[[stack.mounts]]
-path = "/mnt/nas"
-mountpoint = true
-fstype = "^nfs4?$"
-not_empty = true
-
-[[stack]]
-name = "remote-mount"
-label = "Remote mount"
-dir = "/opt/docker/remote-mount"
-gate = true
-srtl_depends = true
-# The mount counts, not the container's own health check.
-health = "running"
-[[stack.mounts]]
-path = "/mnt/remote/library"
-fstype = "^fuse"
-not_empty = true
-
-[[stack]]
-name = "jellyfin"
-label = "Jellyfin"
-dir = "/opt/docker/jellyfin"
-health = "running"
-url = "http://127.0.0.1:8096/health"
-
-[[stack]]
-name = "arrs"
-label = "Radarr and Sonarr"
-dir = "/opt/docker/arrs"

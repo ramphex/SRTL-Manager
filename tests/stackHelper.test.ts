@@ -1,4 +1,5 @@
 import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
@@ -6,7 +7,7 @@ import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { SocketStackHelper, StackHelperError } from "../src/server/lib/stackHelper";
 import { holdReasonFromStatus } from "../src/server/lib/stackHold";
-import type { StackOperationPage } from "../src/shared/stacks";
+import type { StackDefinition, StackDefinitionInput, StackOperationPage } from "../src/shared/stacks";
 
 const run = promisify(execFile);
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -55,8 +56,9 @@ interface Harness {
   statePath: string;
   callsPath: string;
   socketPath: string;
-  dirs: { remote: string; media: string; srtl: string };
+  dirs: { remote: string; media: string; srtl: string; other: string; outside: string };
   env: NodeJS.ProcessEnv;
+  output: string;
   helper: ChildProcess | null;
   client: SocketStackHelper;
 }
@@ -66,11 +68,22 @@ function container(dir: string, service: string, extra: Partial<Container> = {})
   return { id: `${stack}-${service}`, service, name: `${stack}-${service}-1`, status: "running", image: `example/${service}:1`, imageId: `sha256:${stack}${service}`, ...extra };
 }
 
-async function makeHarness(): Promise<Harness> {
+interface HarnessOptions {
+  /** Lines added to [helper]. */
+  helperConfig?: (root: string) => string;
+  /** More Compose projects and units on the fake host, for discovery. */
+  discovery?: boolean;
+}
+
+function composeSource(directory: string): string {
+  return `compose:${createHash("sha256").update(directory).digest("hex").slice(0, 16)}`;
+}
+
+async function makeHarness(options: HarnessOptions = {}): Promise<Harness> {
   // Unix socket paths are short on macOS, so the folder lives directly under /tmp.
   // Resolved, because on macOS /tmp is a link and a process's working folder is reported without it.
   const root = await fs.realpath(await fs.mkdtemp("/tmp/srtl-sh-"));
-  const dirs = { remote: path.join(root, "stacks", "remote"), media: path.join(root, "stacks", "media"), srtl: path.join(root, "stacks", "srtl") };
+  const dirs = { remote: path.join(root, "stacks", "remote"), media: path.join(root, "stacks", "media"), srtl: path.join(root, "stacks", "srtl"), other: path.join(root, "stacks", "other"), outside: path.join(root, "elsewhere", "outside") };
   for (const dir of Object.values(dirs)) await fs.mkdir(dir, { recursive: true });
   const mountPath = path.join(root, "mnt", "remote");
   await fs.mkdir(mountPath, { recursive: true });
@@ -96,6 +109,7 @@ retry_start = 0.5
 io_timeout = 5
 stop_timeout = 10
 update_check_hours = 0
+${options.helperConfig?.(root) ?? ""}
 
 [[stack]]
 name = "nas"
@@ -148,23 +162,37 @@ self = true
       }
     }
   };
+  if (options.discovery) {
+    state.stacks[dirs.other] = { services: ["app"], containers: [container(dirs.other, "app", { status: "exited", exitCode: 0 })] };
+    state.stacks[dirs.outside] = { services: ["app"], containers: [container(dirs.outside, "app")] };
+    Object.assign(state.units, {
+      "-.mount": "active",
+      "boot.mount": "active",
+      "run-user-1000.mount": "active",
+      "var-lib-docker.mount": "active",
+      "mnt-backup.automount": "active",
+      "mnt-archive\\x2dold.mount": "inactive",
+      "sshd.service": "active",
+      "media-server.service": "active"
+    });
+  }
   const statePath = path.join(root, "docker-state.json");
   await fs.writeFile(statePath, JSON.stringify(state));
   const callsPath = path.join(root, "calls.jsonl");
   const env = { ...process.env, FAKE_DOCKER_STATE: statePath, FAKE_DOCKER_CALLS: callsPath, PYTHONDONTWRITEBYTECODE: "1" };
   const client = new SocketStackHelper({ socketPath, secretFile: path.join(root, "secret") }, 15_000);
-  return { root, configPath, statePath, callsPath, socketPath, dirs, env, helper: null, client };
+  return { root, configPath, statePath, callsPath, socketPath, dirs, env, helper: null, client, output: "" };
 }
 
 async function startHelper(harness: Harness): Promise<void> {
   const child = spawn("python3", [helperPath, "--config", harness.configPath, "serve"], { env: harness.env, stdio: ["ignore", "pipe", "pipe"] });
-  let output = "";
-  child.stdout?.on("data", (chunk: Buffer) => { output += chunk.toString(); });
-  child.stderr?.on("data", (chunk: Buffer) => { output += chunk.toString(); });
+  harness.output = "";
+  child.stdout?.on("data", (chunk: Buffer) => { harness.output += chunk.toString(); });
+  child.stderr?.on("data", (chunk: Buffer) => { harness.output += chunk.toString(); });
   harness.helper = child;
   const deadline = Date.now() + 10_000;
-  while (!output.includes("listening on")) {
-    if (child.exitCode !== null || Date.now() > deadline) throw new Error(`helper did not start: ${output}`);
+  while (!harness.output.includes("listening on")) {
+    if (child.exitCode !== null || Date.now() > deadline) throw new Error(`helper did not start: ${harness.output}`);
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 }
@@ -195,7 +223,7 @@ async function calls(harness: Harness): Promise<Array<{ args: string[]; cwd: str
 
 /** Calls that change something, as opposed to the reads every status makes. */
 async function changingCalls(harness: Harness): Promise<string[]> {
-  const reads = new Set(["info", "ps", "inspect", "image", "is-active", "show", "config", "logs", "stats", "journalctl"]);
+  const reads = new Set(["info", "ps", "inspect", "image", "is-active", "list-units", "show", "config", "logs", "stats", "journalctl"]);
   return (await calls(harness))
     .filter((call) => {
       const args = call.args[0] === "compose" ? call.args.filter((arg) => arg !== "--progress" && arg !== "plain").slice(1) : call.args[0] === "systemctl" ? call.args.slice(1) : call.args;
@@ -222,6 +250,11 @@ async function rawRequest(socketPath: string, payload: string): Promise<{ ok: bo
 
 function request(fields: Record<string, unknown>): string {
   return `${JSON.stringify({ v: 1, secret, ...fields })}\n`;
+}
+
+function asInput(stack: StackDefinition): StackDefinitionInput {
+  const { kind: _kind, target: _target, project: _project, ...input } = stack;
+  return input;
 }
 
 async function waitForOperation(harness: Harness, id: string): Promise<StackOperationPage> {
@@ -301,7 +334,7 @@ describe.skipIf(!hasPython)("srtl-stack-helper over its socket", () => {
       [{ action: "operation", operation: "../../etc/passwd" }, "bad_request"],
       [{ action: "stop", stack: "srtl" }, "not_allowed"],
       [{ action: "update", stack: "nas" }, "not_allowed"],
-      [{ action: "restart", stack: "media", v: 2 }, "bad_request"]
+      [{ action: "restart", stack: "media", v: 3 }, "bad_request"]
     ];
     for (const [fields, code] of refusals) {
       const answer = await rawRequest(harness.socketPath, request(fields));
@@ -682,5 +715,196 @@ describe("SRTL's helper client without a helper", () => {
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe.skipIf(!hasPython)("srtl-stack-helper's stack list", () => {
+  let harness: Harness;
+  const stackFile = () => path.join(harness.root, "state", "stacks.json");
+  const cli = (...args: string[]) => run("python3", [helperPath, "--config", harness.configPath, ...args], { env: harness.env }).then(
+    (result) => ({ code: 0, ...result }),
+    (error: { code: number; stdout: string; stderr: string }) => ({ code: error.code, stdout: error.stdout, stderr: error.stderr })
+  );
+
+  beforeEach(async () => {
+    harness = await makeHarness({
+      discovery: true,
+      helperConfig: (root) => `allowed_roots = ["${path.join(root, "stacks")}"]\nextra_units = ["media-server.service"]`
+    });
+  });
+
+  afterEach(async () => {
+    await stopHelper(harness);
+    await fs.rm(harness.root, { recursive: true, force: true });
+  });
+
+  it("imports the [[stack]] tables once on first start, then ignores them", async () => {
+    const before = await cli("validate-config");
+    expect(before.code, before.stderr).toBe(0);
+    expect(before.stdout).toContain("stacks: 4 [[stack]] tables, imported into");
+    await startHelper(harness);
+    expect(harness.output).toMatch(/imported 4 stacks from .*config\.toml into .*stacks\.json; the \[\[stack\]\] tables in .* are ignored from now on/);
+    const saved = JSON.parse(await fs.readFile(stackFile(), "utf8")) as { version: number; importedFrom: string; stacks: Array<{ name: string; dir?: string; unit?: string }> };
+    expect(saved.version).toBe(1);
+    expect(saved.importedFrom).toBe(harness.configPath);
+    expect(saved.stacks.map((stack) => stack.name)).toEqual(["nas", "remote", "media", "srtl"]);
+    expect((await fs.stat(stackFile())).mode & 0o777).toBe(0o600);
+    const list = await harness.client.listStacks();
+    expect(list).toMatchObject({ importedFrom: harness.configPath, savedAt: null, problem: null, limits: { stacks: 40, mountChecks: 8 } });
+    expect(list.stacks.find((stack) => stack.name === "remote")).toMatchObject({ kind: "compose", target: harness.dirs.remote, source: composeSource(harness.dirs.remote), gate: true, srtlDepends: true, health: "running" });
+    expect(list.stacks.find((stack) => stack.name === "remote")!.mounts[0]).toMatchObject({ fstype: "^fuse\\.", notEmpty: true, mountpoint: false });
+    await stopHelper(harness);
+
+    // A later change to the config's [[stack]] tables does nothing.
+    const config = await fs.readFile(harness.configPath, "utf8");
+    await fs.writeFile(harness.configPath, config.replace('label = "Media server"', 'label = "Renamed in the config"'));
+    await startHelper(harness);
+    expect(harness.output).not.toContain("imported");
+    expect(harness.output).toContain("still has [[stack]] tables");
+    expect((await harness.client.status()).stacks.map((stack) => stack.label)).toContain("Media server");
+    const after = await cli("validate-config");
+    expect(after.stdout).toContain("stacks: 4 in");
+    expect(after.stdout).toContain("still has [[stack]] tables");
+  });
+
+  it("offers Compose projects inside allowed_roots and mount units, never system mounts or other services", async () => {
+    await startHelper(harness);
+    const found = await harness.client.stackCandidates();
+    expect(found).toMatchObject({ docker: true, systemd: true, allowedRoots: [path.join(harness.root, "stacks")] });
+    const byId = Object.fromEntries(found.candidates.map((candidate) => [candidate.id, candidate]));
+    expect(byId[composeSource(harness.dirs.other)]).toMatchObject({ kind: "compose", project: "other", target: harness.dirs.other, running: 0, total: 1, usedBy: null });
+    expect(byId[composeSource(harness.dirs.media)]).toMatchObject({ usedBy: "media", running: 1, total: 1 });
+    expect(byId[composeSource(harness.dirs.outside)]).toBeUndefined();
+    expect(found.candidates.filter((candidate) => candidate.kind === "systemd").map((candidate) => [candidate.target, candidate.state, candidate.usedBy])).toEqual([
+      ["mnt-archive\\x2dold.mount", "inactive", null],
+      ["mnt-backup.automount", "active", null],
+      ["test-nas.mount", "active", "nas"],
+      ["media-server.service", "active", null]
+    ]);
+    expect(await changingCalls(harness)).toEqual([]);
+    const text = await cli("candidates");
+    expect(text.stdout).toContain(`compose  other  ${harness.dirs.other}  0 of 1 running`);
+    expect(text.stdout).not.toContain("sshd.service");
+  });
+
+  it("saves a new list: adds, removes and reorders, and acts on the new list right away", async () => {
+    await startHelper(harness);
+    const list = await harness.client.listStacks();
+    const [nas, remote, , srtl] = list.stacks.map(asInput);
+    const next: StackDefinitionInput[] = [
+      srtl!,
+      nas!,
+      { name: "backup", label: "Backup mount", source: "systemd:mnt-backup.automount", self: false, gate: true, srtlDepends: true, downAll: false, health: "healthy", url: null, mounts: [{ path: "/mnt/backup", fstype: null, mountpoint: true, notEmpty: false }] },
+      remote!,
+      { name: "other", label: "Other app", source: composeSource(harness.dirs.other), self: false, gate: false, srtlDepends: false, downAll: true, health: "running", url: "http://127.0.0.1:9/health", mounts: [] },
+      { name: "media-svc", label: "Media service", source: "systemd:media-server.service", self: false, gate: false, srtlDepends: false, downAll: true, health: "healthy", url: null, mounts: [] }
+    ];
+    const saved = await harness.client.saveStacks(next, list.revision);
+    expect(saved.revision).not.toBe(list.revision);
+    expect(saved.savedAt).not.toBeNull();
+    expect(saved.importedFrom).toBe(harness.configPath);
+    expect(saved.stacks.map((stack) => [stack.name, stack.kind, stack.target])).toEqual([
+      ["srtl", "compose", harness.dirs.srtl],
+      ["nas", "systemd", "test-nas.mount"],
+      ["backup", "systemd", "mnt-backup.automount"],
+      ["remote", "compose", harness.dirs.remote],
+      ["other", "compose", harness.dirs.other],
+      ["media-svc", "systemd", "media-server.service"]
+    ]);
+    expect(saved.stacks.find((stack) => stack.name === "other")).toMatchObject({ project: "other", health: "running", url: "http://127.0.0.1:9/health" });
+    const file = JSON.parse(await fs.readFile(stackFile(), "utf8")) as { stacks: Array<Record<string, unknown>> };
+    expect(file.stacks.find((stack) => stack.name === "other")).toMatchObject({ kind: "compose", dir: harness.dirs.other, project: "other", health: "running" });
+    expect(file.stacks.find((stack) => stack.name === "backup")).toMatchObject({ kind: "systemd", unit: "mnt-backup.automount", gate: true, mounts: [{ path: "/mnt/backup", mountpoint: true, not_empty: false }] });
+    expect(harness.output).toContain("stack list saved");
+
+    // The status and the actions follow the new list without a restart.
+    expect((await harness.client.status()).stacks.map((stack) => stack.name)).toEqual(["srtl", "nas", "backup", "remote", "other", "media-svc"]);
+    await expect(harness.client.act("restart", "media")).rejects.toMatchObject({ code: "unknown_stack" });
+    await fs.rm(harness.callsPath, { force: true });
+    const page = await waitForOperation(harness, (await harness.client.act("start", "other")).id!);
+    expect(page.lines.map((line) => line.text)).toContain("Other app: starting existing containers");
+    expect((await changingCalls(harness))[0]).toBe("compose --progress plain start @other");
+    // The command line reads the same list.
+    const text = await cli("stacks");
+    expect(text.stdout).toMatch(/1\. SRTL Manager \[srtl\] compose .*\/stacks\/srtl \(SRTL\)\n/);
+    expect(text.stdout).toContain(" 3. Backup mount [backup] systemd mnt-backup.automount (gate, SRTL depends on it, left up by down-all)");
+  });
+
+  it("refuses anything the helper did not offer, a broken rule, or a stale read, and keeps the list", async () => {
+    await startHelper(harness);
+    const list = await harness.client.listStacks();
+    const current = list.stacks.map(asInput);
+    const fileBefore = await fs.readFile(stackFile(), "utf8");
+    const media = current[2]!;
+    const refusals: Array<[unknown[], string, RegExp]> = [
+      [[...current, { ...media, name: "outside", source: composeSource(harness.dirs.outside) }], "unknown_source", /not on this host/],
+      [[...current, { ...media, name: "sshd", source: "systemd:sshd.service" }], "unknown_source", /not on this host/],
+      [[...current, { ...media, name: "root", source: "systemd:-.mount" }], "unknown_source", /not on this host/],
+      [[...current, { ...media, name: "boot", source: "systemd:boot.mount" }], "unknown_source", /not on this host/],
+      [[...current, { ...media, name: "etc", source: "compose:/etc" }], "bad_request", /not valid/],
+      [[{ ...media, dir: "/etc" }], "bad_request", /unknown field 'dir'/],
+      [[{ ...media, command: ["sh"] }], "bad_request", /unknown field 'command'/],
+      [current.map((stack) => ({ ...stack, self: false })), "bad_request", /exactly one stack/],
+      [current.map((stack) => ({ ...stack, self: stack.name === "srtl" || stack.name === "media" })), "bad_request", /only one stack/],
+      [current.map((stack) => (stack.name === "srtl" ? { ...stack, gate: true } : stack)), "bad_request", /cannot be a gate/],
+      [current.map((stack) => (stack.name === "nas" ? { ...stack, self: true } : { ...stack, self: false })), "bad_request", /must be a compose stack/],
+      [current.map((stack) => (stack.name === "media" ? { ...stack, name: "nas" } : stack)), "bad_request", /used twice/],
+      [[...current, { ...media, name: "media-two" }], "bad_request", /same folder/],
+      [current.map((stack) => (stack.name === "media" ? { ...stack, url: "file:///etc/passwd" } : stack)), "bad_request", /http or https/],
+      [current.map((stack) => (stack.name === "media" ? { ...stack, mounts: [{ path: "relative/path", fstype: null, mountpoint: false, notEmpty: false }] } : stack)), "bad_request", /absolute path/],
+      [current.map((stack) => (stack.name === "media" ? { ...stack, mounts: [{ path: "/mnt/x", fstype: "(", mountpoint: false, notEmpty: false }] } : stack)), "bad_request", /regular expression/],
+      [current.map((stack) => (stack.name === "media" ? { ...stack, mounts: [{ path: "/mnt/x", fstype: null, mountpoint: false, notEmpty: false, run: "x" }] } : stack)), "bad_request", /unknown field/],
+      [current.map((stack) => (stack.name === "media" ? { ...stack, health: "never" } : stack)), "bad_request", /health/],
+      [current.map((stack) => (stack.name === "media" ? { ...stack, label: "" } : stack)), "bad_request", /label/],
+      [Array.from({ length: 41 }, () => media), "bad_request", /1 to 40/],
+      [[], "bad_request", /1 to 40/]
+    ];
+    for (const [stacks, code, message] of refusals) {
+      const answer = await rawRequest(harness.socketPath, `${JSON.stringify({ v: 2, secret, action: "save-stacks", revision: list.revision, stacks })}\n`);
+      expect(answer, JSON.stringify(stacks).slice(0, 200)).toMatchObject({ ok: false, error: code });
+      expect(answer.message, JSON.stringify(stacks).slice(0, 200)).toMatch(message);
+    }
+    await expect(harness.client.saveStacks(current, "00000000000000ff")).rejects.toMatchObject({ code: "conflict" });
+    // The stack list actions need protocol 2; the old actions still answer protocol 1.
+    expect(await rawRequest(harness.socketPath, request({ action: "save-stacks", revision: list.revision, stacks: current }))).toMatchObject({ ok: false, error: "bad_request" });
+    expect(await rawRequest(harness.socketPath, request({ action: "list-stacks" }))).toMatchObject({ ok: false, error: "bad_request" });
+    expect(await rawRequest(harness.socketPath, request({ action: "status" }))).toMatchObject({ ok: true, result: { helperVersion: "2.0.0", protocol: 2 } });
+    expect(await rawRequest(harness.socketPath, `${JSON.stringify({ v: 2, secret, action: "save-stacks", revision: "x", stacks: current })}\n`)).toMatchObject({ ok: false, error: "bad_request" });
+    expect(await rawRequest(harness.socketPath, `${JSON.stringify({ v: 2, secret, action: "save-stacks", revision: list.revision, stacks: "all" })}\n`)).toMatchObject({ ok: false, error: "bad_request" });
+    expect(await fs.readFile(stackFile(), "utf8")).toBe(fileBefore);
+    expect(await changingCalls(harness)).toEqual([]);
+    // Saving the same list again is fine, and keeps a stack whose project has no containers left.
+    await writeState(harness, (state) => { state.stacks[harness.dirs.media]!.containers = []; });
+    const again = await harness.client.saveStacks(current, list.revision);
+    expect(again.stacks.map((stack) => stack.name)).toEqual(["nas", "remote", "media", "srtl"]);
+  });
+
+  it("picks up a list changed on disk, and keeps the old one when the file is broken", async () => {
+    await startHelper(harness);
+    const file = JSON.parse(await fs.readFile(stackFile(), "utf8")) as { stacks: Array<{ name: string; label: string }> };
+    file.stacks[2]!.label = "Changed by hand";
+    await fs.writeFile(stackFile(), JSON.stringify(file));
+    expect((await harness.client.status()).stacks.map((stack) => stack.label)).toContain("Changed by hand");
+    await fs.writeFile(stackFile(), "{ not json");
+    const status = await harness.client.status();
+    expect(status.stacks.map((stack) => stack.label)).toContain("Changed by hand");
+    expect(harness.output).toContain("keeping the 4 stacks already loaded");
+    const check = await cli("validate-config");
+    expect(check.code).toBe(78);
+    expect(check.stderr).toContain("stacks.json cannot be read");
+  });
+
+  it("starts with no stacks when neither the config nor a saved list has any", async () => {
+    const config = await fs.readFile(harness.configPath, "utf8");
+    await fs.writeFile(harness.configPath, config.slice(0, config.indexOf("[[stack]]")));
+    expect((await cli("validate-config")).stdout).toContain("stacks: none yet");
+    await startHelper(harness);
+    expect((await harness.client.status()).stacks).toEqual([]);
+    expect((await harness.client.listStacks()).stacks).toEqual([]);
+    const found = await harness.client.stackCandidates();
+    const srtl = found.candidates.find((candidate) => candidate.target === harness.dirs.srtl)!;
+    const saved = await harness.client.saveStacks([{ name: "srtl", label: "SRTL Manager", source: srtl.id, self: true, gate: false, srtlDepends: false, downAll: false, health: "healthy", url: null, mounts: [] }], (await harness.client.listStacks()).revision);
+    expect(saved.stacks).toMatchObject([{ name: "srtl", self: true, target: harness.dirs.srtl }]);
+    expect((await cli("check")).stdout).toContain("PASS  SRTL Manager");
   });
 });

@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { DatabaseBackup, FolderCog, Gauge, Info, ListChecks, Monitor, Moon, Plug, Search, Server, Sun, UserCog, Users } from "lucide-react";
+import { Boxes, DatabaseBackup, FolderCog, Gauge, Info, ListChecks, Monitor, Moon, Plug, Search, Server, Sun, UserCog, Users } from "lucide-react";
 import { api } from "./api";
 import { scanOptionsFromJob } from "./jobScopeLocks";
 import { mergeJobEventPages } from "./jobEvents";
@@ -12,7 +12,7 @@ export type ThemePreference = "light" | "dark" | "system";
 
 export type SymlinkKindFilter = Exclude<MediaLinkTreeKindFilter, "other" | "non_media"> | "all";
 
-export type SettingsView = "library" | "advanced" | "backups" | "media-servers" | "integrations" | "accounts" | "user" | "about";
+export type SettingsView = "library" | "advanced" | "backups" | "media-servers" | "integrations" | "stacks" | "accounts" | "user" | "about";
 
 export type SidebarGroup = "history" | "settings";
 
@@ -123,6 +123,8 @@ export const settingsSections = [
   { view: "backups", to: "/settings/backups", label: "Backups", icon: DatabaseBackup, permission: "settings.manage" },
   { view: "media-servers", to: "/settings/media-servers", label: "Media servers", icon: Server, permission: "settings.manage" },
   { view: "integrations", to: "/settings/integrations", label: "Integrations", icon: Plug, permission: "settings.manage" },
+  // Only where stack management is on (SRTL_STACKS).
+  { view: "stacks", to: "/settings/stacks", label: "Stacks", icon: Boxes, permission: "stacks.manage", feature: "stacks" },
   { view: "accounts", to: "/settings/accounts", label: "Accounts", icon: Users, permission: "moderators.manage" },
   { view: "user", to: "/settings/user", label: "User settings", icon: UserCog, permission: "account.self" },
   { view: "about", to: "/settings/about", label: "About", icon: Info, permission: "account.self" }

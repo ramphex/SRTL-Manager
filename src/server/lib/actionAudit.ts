@@ -38,6 +38,7 @@ export type ActionAuditAction =
   | "backup.run"
   | "stack.action"
   | "stack.boot_settings"
+  | "stack.list_saved"
   | "invite.create"
   | "invite.revoke"
   | "invite.remove_access"

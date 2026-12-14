@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """srtl-stack-helper: a small root helper for the Docker Compose stacks on one host.
 
-It runs a fixed list of actions on the stacks named in its own config file:
-status, start, stop, restart, update (pull, then up -d), an ordered start and
-stop of the whole set, and the boot start that honours the auto-start setting
-and a one-time hold for the next boot. The same actions are on the command line.
+It runs a fixed list of actions on the stacks in its stack list: status,
+start, stop, restart, update (pull, then up -d), an ordered start and stop of
+the whole set, and the boot start that honours the auto-start setting and a
+one-time hold for the next boot. The same actions are on the command line.
+
+The stack list lives in state_dir/stacks.json, owned by root. SRTL edits it from
+its Settings, but only by picking what the helper itself found on the host:
+Compose projects Docker knows (inside allowed_roots, when set) and systemd mount
+and automount units, plus any unit listed in extra_units. Older configs list
+their stacks as [[stack]] tables; those are imported into stacks.json once.
 
 SRTL Manager reaches it over a Unix socket and never gets the Docker socket.
 Every request carries the shared secret, names an action from the fixed list,
-and may only name a stack from this config. Paths, commands and compose
+and may only name a stack from the stack list. Paths, commands and compose
 arguments never come from a request.
 
 Standard library only. Python 3.11 or later (tomllib).
@@ -19,6 +25,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import grp
+import hashlib
 import hmac
 import json
 import os
@@ -37,17 +44,28 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-HELPER_VERSION = "1.2.0"
-PROTOCOL_VERSION = 1
+HELPER_VERSION = "2.0.0"
+# Version 2 adds the stack list actions. Requests for the version 1 actions may still say v 1.
+PROTOCOL_VERSION = 2
 DEFAULT_CONFIG = "/etc/srtl-stack-helper/config.toml"
 NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
-UNIT_RE = re.compile(r"^[A-Za-z0-9@._:\\-]{1,200}\.(?:service|mount)$")
+UNIT_RE = re.compile(r"^[A-Za-z0-9@._:\\-]{1,200}\.(?:service|mount|automount)$")
 OPERATION_ID_RE = re.compile(r"^[0-9a-f]{16}$")
-MAX_REQUEST_BYTES = 16 * 1024
+REVISION_RE = re.compile(r"^[0-9a-f]{16}$")
+SOURCE_RE = re.compile(r"^(?:compose:[0-9a-f]{16}|systemd:[A-Za-z0-9@._:\\-]{1,200}\.(?:service|mount|automount))$")
+# A saved stack list is one request, so the limit fits the largest list SRTL may send.
+MAX_REQUEST_BYTES = 256 * 1024
+MAX_STACKS = 40
+MAX_MOUNT_CHECKS = 8
+MAX_PATH_CHARS = 400
+MAX_FSTYPE_CHARS = 200
+# Mount units for these folders are never offered for the stack list, even though systemd lists them.
+SYSTEM_MOUNT_POINTS = frozenset({"/", "/etc", "/home", "/opt", "/root", "/srv", "/tmp", "/var", "/var/lib", "/var/log", "/var/tmp"})
+SYSTEM_MOUNT_ROOTS = ("/boot", "/dev", "/efi", "/proc", "/run", "/snap", "/sys", "/usr", "/var/lib/containerd", "/var/lib/docker")
 MIN_SECRET_LENGTH = 32
 MAX_CONNECTIONS = 16
 MAX_OPERATION_LINES = 4000
@@ -81,9 +99,13 @@ SOCKET_ACTIONS: dict[str, tuple[str, ...]] = {
     "hold-next-boot": ("value",),
     "logs": ("stack", "container", "lines"),
     "stats": (),
+    "list-stacks": (),
+    "stack-candidates": (),
+    "save-stacks": ("stacks", "revision"),
 }
+PROTOCOL_1_ACTIONS = frozenset(SOCKET_ACTIONS) - {"list-stacks", "stack-candidates", "save-stacks"}
 ENVELOPE_FIELDS = ("v", "secret", "action")
-REQUEST_FIELDS = frozenset(ENVELOPE_FIELDS + ("stack", "value", "operation", "since", "container", "lines"))
+REQUEST_FIELDS = frozenset(ENVELOPE_FIELDS + ("stack", "value", "operation", "since", "container", "lines", "stacks", "revision"))
 
 
 def now_iso() -> str:
@@ -119,6 +141,8 @@ class Stack:
     health: str  # "healthy" or "running"
     url: str | None
     mounts: tuple[MountCheck, ...]
+    # The Compose project name Docker reported when the stack was picked. Shown only.
+    project: str | None = None
 
 
 @dataclass(frozen=True)
@@ -141,7 +165,14 @@ class Config:
     stop_timeout: int
     update_check_hours: float
     keep_as_before: tuple[str, ...]
+    # Only Compose projects inside one of these folders are offered for the stack list. Empty: any project.
+    allowed_roots: tuple[str, ...]
+    # Units offered for the stack list on top of the mount and automount units systemd lists.
+    extra_units: tuple[str, ...]
+    # The stacks the helper acts on: from stacks.json (see load_stacks).
     stacks: tuple[Stack, ...]
+    # [[stack]] tables still in the config file. Only read to import them once.
+    config_stacks: tuple[Stack, ...] = ()
 
     def stack(self, name: str) -> Stack | None:
         return next((stack for stack in self.stacks if stack.name == name), None)
@@ -194,6 +225,110 @@ def _group_id(value: Any) -> int | None:
     raise ConfigError("[helper]: 'socket_group' must be a group name or number")
 
 
+def parse_stack(raw: Any, where: str, prefix: str, allow_project: bool = False) -> Stack:
+    """One stack, from a [[stack]] table or an entry of stacks.json (the same keys, plus 'project')."""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where} must be a table")
+    allowed = {"name", "label", "kind", "dir", "unit", "gate", "srtl_depends", "self", "down_all", "health", "url", "mounts"}
+    _only_keys(raw, allowed | ({"project"} if allow_project else set()), where)
+    name = _expect(raw, "name", str, where, required=True)
+    if not NAME_RE.fullmatch(name):
+        raise ConfigError(f"{where}: name must be 1 to 40 lowercase letters, digits or '-'")
+    where = f"{prefix} '{name}'"
+    label = _expect(raw, "label", str, where, name)
+    if not (0 < len(label) <= 60) or any(ord(char) < 32 or ord(char) == 127 for char in label):
+        raise ConfigError(f"{where}: label must be 1 to 60 printable characters")
+    kind = _expect(raw, "kind", str, where, "compose")
+    if kind not in ("compose", "systemd"):
+        raise ConfigError(f"{where}: kind must be 'compose' or 'systemd'")
+    directory = unit = None
+    if kind == "compose":
+        directory = _absolute(_expect(raw, "dir", str, where, required=True), where, "dir")
+        if "unit" in raw:
+            raise ConfigError(f"{where}: 'unit' is only for kind = 'systemd'")
+    else:
+        unit = _expect(raw, "unit", str, where, required=True)
+        if not UNIT_RE.fullmatch(unit):
+            raise ConfigError(f"{where}: unit must be a .service, .mount or .automount unit name")
+        if "dir" in raw:
+            raise ConfigError(f"{where}: 'dir' is only for kind = 'compose'")
+    project = _expect(raw, "project", str, where)
+    if project is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", project):
+        raise ConfigError(f"{where}: 'project' is not a Compose project name")
+    is_self = _expect(raw, "self", bool, where, False)
+    if is_self and kind != "compose":
+        raise ConfigError(f"{where}: the stack SRTL itself runs in must be a compose stack")
+    gate = _expect(raw, "gate", bool, where, False)
+    if is_self and gate:
+        raise ConfigError(f"{where}: the stack SRTL runs in cannot be a gate")
+    health = _expect(raw, "health", str, where, "healthy")
+    if health not in ("healthy", "running"):
+        raise ConfigError(f"{where}: health must be 'healthy' or 'running'")
+    url = _expect(raw, "url", str, where)
+    if url is not None and not re.fullmatch(r"https?://[^\s]{1,500}", url):
+        raise ConfigError(f"{where}: url must be an http or https address")
+    mounts_raw = _expect(raw, "mounts", list, where, [])
+    if len(mounts_raw) > MAX_MOUNT_CHECKS:
+        raise ConfigError(f"{where}: at most {MAX_MOUNT_CHECKS} mount checks")
+    mounts: list[MountCheck] = []
+    for mount_index, mount in enumerate(mounts_raw, start=1):
+        mount_where = f"{where} mount check {mount_index}"
+        if not isinstance(mount, dict):
+            raise ConfigError(f"{mount_where} must be a table")
+        _only_keys(mount, {"path", "fstype", "mountpoint", "not_empty"}, mount_where)
+        mount_path = _expect(mount, "path", str, mount_where, required=True)
+        if len(mount_path) > MAX_PATH_CHARS:
+            raise ConfigError(f"{mount_where}: 'path' is longer than {MAX_PATH_CHARS} characters")
+        fstype = _expect(mount, "fstype", str, mount_where)
+        if fstype is not None and not 0 < len(fstype) <= MAX_FSTYPE_CHARS:
+            raise ConfigError(f"{mount_where}: 'fstype' must be 1 to {MAX_FSTYPE_CHARS} characters")
+        mounts.append(
+            MountCheck(
+                path=_absolute(mount_path, mount_where, "path"),
+                fstype=_regex(fstype, mount_where, "fstype") if fstype is not None else None,
+                mountpoint=_expect(mount, "mountpoint", bool, mount_where, False),
+                not_empty=_expect(mount, "not_empty", bool, mount_where, False),
+            )
+        )
+    return Stack(
+        name=name,
+        label=label,
+        kind=kind,
+        dir=directory,
+        unit=unit,
+        gate=gate,
+        srtl_depends=_expect(raw, "srtl_depends", bool, where, False),
+        is_self=is_self,
+        down_all=_expect(raw, "down_all", bool, where, True),
+        health=health,
+        url=url,
+        mounts=tuple(mounts),
+        project=project,
+    )
+
+
+def parse_stacks(items: Any, prefix: str, allow_project: bool = False) -> tuple[Stack, ...]:
+    """A whole stack list, in start order: unique names, unique folders and units, at most one SRTL stack."""
+    if not isinstance(items, list):
+        raise ConfigError(f"{prefix} must be a list")
+    stacks: list[Stack] = []
+    names: set[str] = set()
+    targets: dict[str, str] = {}
+    for index, raw in enumerate(items, start=1):
+        stack = parse_stack(raw, f"{prefix} #{index}", prefix, allow_project)
+        if stack.name in names:
+            raise ConfigError(f"{prefix} #{index}: name '{stack.name}' is used twice")
+        names.add(stack.name)
+        target = f"{stack.kind}:{stack.dir or stack.unit}"
+        if target in targets:
+            raise ConfigError(f"{prefix} '{stack.name}': it is the same {'folder' if stack.kind == 'compose' else 'unit'} as '{targets[target]}'")
+        targets[target] = stack.name
+        stacks.append(stack)
+    if sum(1 for stack in stacks if stack.is_self) > 1:
+        raise ConfigError(f"{prefix}: only one stack can be the one SRTL runs in (self = true)")
+    return tuple(stacks)
+
+
 def parse_config(data: dict[str, Any], path: str = "<config>") -> Config:
     _only_keys(data, {"helper", "stack"}, "config")
     helper = data.get("helper", {})
@@ -201,7 +336,7 @@ def parse_config(data: dict[str, Any], path: str = "<config>") -> Config:
         raise ConfigError("[helper] must be a table")
     _only_keys(
         helper,
-        {"socket", "socket_group", "secret_file", "state_dir", "docker", "systemctl", "find", "journalctl", "mountinfo", "meminfo", "step_limit", "poll", "retry_start", "io_timeout", "stop_timeout", "update_check_hours", "keep_as_before"},
+        {"socket", "socket_group", "secret_file", "state_dir", "docker", "systemctl", "find", "journalctl", "mountinfo", "meminfo", "step_limit", "poll", "retry_start", "io_timeout", "stop_timeout", "update_check_hours", "keep_as_before", "allowed_roots", "extra_units"},
         "[helper]",
     )
     where = "[helper]"
@@ -209,85 +344,14 @@ def parse_config(data: dict[str, Any], path: str = "<config>") -> Config:
     keep = _expect(helper, "keep_as_before", list, where, [])
     if not all(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name) for name in keep):
         raise ConfigError(f"{where}: 'keep_as_before' must list container names")
-    stacks_raw = data.get("stack", [])
-    if not isinstance(stacks_raw, list) or not stacks_raw:
-        raise ConfigError("config: add at least one [[stack]]")
-    stacks: list[Stack] = []
-    seen: set[str] = set()
-    for index, raw in enumerate(stacks_raw, start=1):
-        if not isinstance(raw, dict):
-            raise ConfigError(f"[[stack]] #{index} must be a table")
-        where = f"[[stack]] #{index}"
-        _only_keys(raw, {"name", "label", "kind", "dir", "unit", "gate", "srtl_depends", "self", "down_all", "health", "url", "mounts"}, where)
-        name = _expect(raw, "name", str, where, required=True)
-        if not NAME_RE.fullmatch(name):
-            raise ConfigError(f"{where}: name must be 1 to 40 lowercase letters, digits or '-'")
-        if name in seen:
-            raise ConfigError(f"{where}: name '{name}' is used twice")
-        seen.add(name)
-        where = f"[[stack]] '{name}'"
-        label = _expect(raw, "label", str, where, name)
-        if not (0 < len(label) <= 60) or any(ord(char) < 32 for char in label):
-            raise ConfigError(f"{where}: label must be 1 to 60 printable characters")
-        kind = _expect(raw, "kind", str, where, "compose")
-        if kind not in ("compose", "systemd"):
-            raise ConfigError(f"{where}: kind must be 'compose' or 'systemd'")
-        directory = unit = None
-        if kind == "compose":
-            directory = _absolute(_expect(raw, "dir", str, where, required=True), where, "dir")
-            if "unit" in raw:
-                raise ConfigError(f"{where}: 'unit' is only for kind = 'systemd'")
-        else:
-            unit = _expect(raw, "unit", str, where, required=True)
-            if not UNIT_RE.fullmatch(unit):
-                raise ConfigError(f"{where}: unit must be a .service or .mount unit name")
-            if "dir" in raw:
-                raise ConfigError(f"{where}: 'dir' is only for kind = 'compose'")
-        is_self = _expect(raw, "self", bool, where, False)
-        if is_self and kind != "compose":
-            raise ConfigError(f"{where}: the stack SRTL itself runs in must be a compose stack")
-        health = _expect(raw, "health", str, where, "healthy")
-        if health not in ("healthy", "running"):
-            raise ConfigError(f"{where}: health must be 'healthy' or 'running'")
-        url = _expect(raw, "url", str, where)
-        if url is not None and not re.fullmatch(r"https?://[^\s]{1,500}", url):
-            raise ConfigError(f"{where}: url must be an http or https address")
-        mounts: list[MountCheck] = []
-        for mount_index, mount in enumerate(_expect(raw, "mounts", list, where, []), start=1):
-            mount_where = f"{where} mount #{mount_index}"
-            if not isinstance(mount, dict):
-                raise ConfigError(f"{mount_where} must be a table")
-            _only_keys(mount, {"path", "fstype", "mountpoint", "not_empty"}, mount_where)
-            fstype = _expect(mount, "fstype", str, mount_where)
-            mounts.append(
-                MountCheck(
-                    path=_absolute(_expect(mount, "path", str, mount_where, required=True), mount_where, "path"),
-                    fstype=_regex(fstype, mount_where, "fstype") if fstype is not None else None,
-                    mountpoint=_expect(mount, "mountpoint", bool, mount_where, False),
-                    not_empty=_expect(mount, "not_empty", bool, mount_where, False),
-                )
-            )
-        stacks.append(
-            Stack(
-                name=name,
-                label=label,
-                kind=kind,
-                dir=directory,
-                unit=unit,
-                gate=_expect(raw, "gate", bool, where, False),
-                srtl_depends=_expect(raw, "srtl_depends", bool, where, False),
-                is_self=is_self,
-                down_all=_expect(raw, "down_all", bool, where, True),
-                health=health,
-                url=url,
-                mounts=tuple(mounts),
-            )
-        )
-    if sum(1 for stack in stacks if stack.is_self) > 1:
-        raise ConfigError("config: only one stack can be marked self = true")
-    if any(stack.is_self and stack.gate for stack in stacks):
-        raise ConfigError("config: the stack SRTL runs in cannot be a gate")
-    where = "[helper]"
+    roots = _expect(helper, "allowed_roots", list, where, [])
+    if not all(isinstance(root, str) for root in roots):
+        raise ConfigError(f"{where}: 'allowed_roots' must list folders")
+    allowed_roots = tuple(_absolute(root, where, "allowed_roots") for root in roots)
+    extra_units = _expect(helper, "extra_units", list, where, [])
+    if not all(isinstance(unit, str) and UNIT_RE.fullmatch(unit) for unit in extra_units):
+        raise ConfigError(f"{where}: 'extra_units' must list .service, .mount or .automount unit names")
+    stacks = parse_stacks(data.get("stack", []), "[[stack]]")
     step_limit = float(_expect(helper, "step_limit", number, where, 600))
     poll = float(_expect(helper, "poll", number, where, 5))
     retry_start = float(_expect(helper, "retry_start", number, where, 30))
@@ -318,7 +382,10 @@ def parse_config(data: dict[str, Any], path: str = "<config>") -> Config:
         stop_timeout=stop_timeout,
         update_check_hours=update_hours,
         keep_as_before=tuple(keep),
-        stacks=tuple(stacks),
+        allowed_roots=allowed_roots,
+        extra_units=tuple(extra_units),
+        stacks=(),
+        config_stacks=stacks,
     )
 
 
@@ -433,15 +500,280 @@ class StateStore:
             return current
 
 
-def write_json_atomic(path: str, value: Any) -> None:
+def write_json_atomic(path: str, value: Any, indent: int | None = None) -> None:
     directory = os.path.dirname(path)
     temporary = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.{threading.get_ident()}.tmp")
     with open(temporary, "w", encoding="utf-8") as handle:
-        json.dump(value, handle)
+        json.dump(value, handle, indent=indent)
         handle.flush()
         os.fsync(handle.fileno())
     os.chmod(temporary, 0o600)
     os.replace(temporary, path)
+
+
+# --------------------------------------------------------------------------- the stack list
+
+
+def compose_source(directory: str) -> str:
+    """The ID SRTL picks a Compose project by. It names the folder without sending it."""
+    return "compose:" + hashlib.sha256(directory.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def stack_source(stack: Stack) -> str:
+    return compose_source(stack.dir) if stack.kind == "compose" and stack.dir else f"systemd:{stack.unit}"
+
+
+def stack_record(stack: Stack) -> dict[str, Any]:
+    """A stack in the shape of a [[stack]] table, as stacks.json keeps it."""
+    record: dict[str, Any] = {"name": stack.name, "label": stack.label, "kind": stack.kind}
+    if stack.kind == "compose":
+        record["dir"] = stack.dir
+        if stack.project:
+            record["project"] = stack.project
+    else:
+        record["unit"] = stack.unit
+    record.update({"self": stack.is_self, "gate": stack.gate, "srtl_depends": stack.srtl_depends, "down_all": stack.down_all, "health": stack.health})
+    if stack.url:
+        record["url"] = stack.url
+    if stack.mounts:
+        record["mounts"] = [
+            {"path": check.path, **({"fstype": check.fstype.pattern} if check.fstype else {}), "mountpoint": check.mountpoint, "not_empty": check.not_empty} for check in stack.mounts
+        ]
+    return record
+
+
+def stack_revision(stacks: tuple[Stack, ...]) -> str:
+    """Changes whenever the list does, so a save made from an older read is refused."""
+    text = json.dumps([stack_record(stack) for stack in stacks], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def wire_stack(stack: Stack) -> dict[str, Any]:
+    """A stack as SRTL's Settings edit it. 'source' is what SRTL sends back; 'target' is shown only."""
+    return {
+        "name": stack.name,
+        "label": stack.label,
+        "source": stack_source(stack),
+        "kind": stack.kind,
+        "target": stack.dir if stack.kind == "compose" else stack.unit,
+        "project": stack.project,
+        "self": stack.is_self,
+        "gate": stack.gate,
+        "srtlDepends": stack.srtl_depends,
+        "downAll": stack.down_all,
+        "health": stack.health,
+        "url": stack.url,
+        "mounts": [{"path": check.path, "fstype": check.fstype.pattern if check.fstype else None, "mountpoint": check.mountpoint, "notEmpty": check.not_empty} for check in stack.mounts],
+    }
+
+
+class StackStore:
+    """The stack list in state_dir/stacks.json: root's file, written atomically, mode 600."""
+
+    def __init__(self, state_dir: str) -> None:
+        self.path = os.path.join(state_dir, "stacks.json")
+
+    def signature(self) -> tuple[int, int, int] | None:
+        try:
+            info = os.stat(self.path)
+        except OSError:
+            return None
+        return (info.st_mtime_ns, info.st_size, info.st_ino)
+
+    def read(self) -> tuple[tuple[Stack, ...], dict[str, str | None]]:
+        """The stacks and where they came from. FileNotFoundError when there is no list yet."""
+        try:
+            with open(self.path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            raise
+        except (OSError, ValueError) as error:
+            raise ConfigError(f"{self.path} cannot be read: {error}") from error
+        if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("stacks"), list):
+            raise ConfigError(f"{self.path} is not a stack list this helper knows")
+        stacks = parse_stacks(data["stacks"], f"{self.path}: stack", allow_project=True)
+        meta = {key: data.get(key) if isinstance(data.get(key), str) else None for key in ("importedFrom", "importedAt", "savedAt")}
+        return stacks, meta
+
+    def write(self, stacks: tuple[Stack, ...], meta: dict[str, str | None]) -> None:
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        body = {"version": 1, **{key: value for key, value in meta.items() if value}, "stacks": [stack_record(stack) for stack in stacks]}
+        write_json_atomic(self.path, body, indent=2)
+
+
+def load_stacks(cfg: Config, note: Callable[[str], None], *, import_now: bool = True, remind: bool = False) -> tuple[Config, dict[str, str | None]]:
+    """The config with its stack list: from stacks.json, or the [[stack]] tables imported into it once.
+
+    `note` gets one line for an import or a broken list. With `remind`, it also gets one when the
+    config file still has [[stack]] tables that stacks.json already replaced.
+    """
+    store = StackStore(cfg.state_dir)
+    try:
+        stacks, meta = store.read()
+    except FileNotFoundError:
+        pass
+    except ConfigError as error:
+        fallback = f"the [[stack]] tables in {cfg.path}" if cfg.config_stacks else "no stacks"
+        note(f"{error}; using {fallback} until it is fixed or saved again from SRTL")
+        return replace(cfg, stacks=cfg.config_stacks), {"error": str(error)}
+    else:
+        if remind and cfg.config_stacks:
+            note(f"{cfg.path} still has [[stack]] tables; {store.path} replaced them, so they are ignored. Manage stacks in SRTL under Settings > Stacks.")
+        return replace(cfg, stacks=stacks), meta
+    if not cfg.config_stacks:
+        return replace(cfg, stacks=()), {}
+    if import_now:
+        meta = {"importedFrom": cfg.path, "importedAt": now_iso()}
+        try:
+            store.write(cfg.config_stacks, meta)
+        except OSError as error:
+            note(f"could not write {store.path} ({error.strerror}); using the [[stack]] tables in {cfg.path}")
+        else:
+            note(f"imported {len(cfg.config_stacks)} stacks from {cfg.path} into {store.path}; the [[stack]] tables in {cfg.path} are ignored from now on")
+            return replace(cfg, stacks=cfg.config_stacks), meta
+    return replace(cfg, stacks=cfg.config_stacks), {}
+
+
+def unit_mount_path(unit: str) -> str | None:
+    """The folder a .mount or .automount unit is for, from its escaped name (mnt-nas.mount is /mnt/nas)."""
+    base, _, suffix = unit.rpartition(".")
+    if suffix not in ("mount", "automount") or not base:
+        return None
+    if base == "-":
+        return "/"
+    path = "/" + "/".join(base.split("-"))
+    return re.sub(r"\\x([0-9a-fA-F]{2})", lambda match: chr(int(match.group(1), 16)), path)
+
+
+def offered_mount_unit(unit: str) -> bool:
+    """Mount units the stack list may use without extra_units: none for the system's own folders."""
+    path = unit_mount_path(unit)
+    if path is None or path in SYSTEM_MOUNT_POINTS:
+        return False
+    return not any(path == root or path.startswith(root + "/") for root in SYSTEM_MOUNT_ROOTS)
+
+
+def within_roots(path: str, roots: tuple[str, ...]) -> bool:
+    return not roots or any(path == root or path.startswith(root.rstrip("/") + "/") for root in roots)
+
+
+def compose_projects(cfg: Config) -> dict[str, dict[str, Any]] | None:
+    """Every Compose project Docker knows, by folder, stopped containers included. None when Docker does not answer."""
+    code, output = run_command([cfg.docker, "ps", "-a", "-q", "--no-trunc", "--filter", "label=com.docker.compose.project"], timeout=cfg.io_timeout)
+    if code != 0:
+        return None
+    ids = output.split()
+    if not ids:
+        return {}
+    code, output = run_command([cfg.docker, "inspect", *ids], timeout=cfg.io_timeout)
+    if code != 0:
+        return None
+    try:
+        raw = json.loads(output)
+    except ValueError:
+        return None
+    projects: dict[str, dict[str, Any]] = {}
+    for item in raw if isinstance(raw, list) else []:
+        labels = (item.get("Config") or {}).get("Labels") or {}
+        project = labels.get("com.docker.compose.project")
+        directory = labels.get("com.docker.compose.project.working_dir")
+        if not isinstance(project, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", project):
+            continue
+        if not isinstance(directory, str) or not directory.startswith("/") or len(directory) > MAX_PATH_CHARS or any(ord(char) < 32 for char in directory):
+            continue
+        directory = os.path.normpath(directory)
+        entry = projects.setdefault(directory, {"project": project, "running": 0, "total": 0})
+        entry["total"] += 1
+        if (item.get("State") or {}).get("Status") == "running":
+            entry["running"] += 1
+    return projects
+
+
+def systemd_units(cfg: Config) -> dict[str, str] | None:
+    """Every mount and automount unit systemd has loaded, with its state. None when systemctl fails."""
+    code, output = run_command([cfg.systemctl, "list-units", "--all", "--type=mount,automount", "--plain", "--no-legend", "--no-pager", "--full"], timeout=cfg.io_timeout)
+    if code != 0:
+        return None
+    units: dict[str, str] = {}
+    for line in output.splitlines():
+        parts = [part for part in line.split() if part not in ("●", "*")]
+        if len(parts) >= 3 and UNIT_RE.fullmatch(parts[0]) and re.fullmatch(r"[a-z-]{1,20}", parts[2]):
+            units[parts[0]] = parts[2]
+    return units
+
+
+def discover(cfg: Config) -> dict[str, Any]:
+    """What the stack list may hold: Compose projects (inside allowed_roots) and mount units, plus extra_units."""
+    projects = compose_projects(cfg)
+    units = systemd_units(cfg)
+    candidates: list[dict[str, Any]] = []
+    for directory, project in sorted((projects or {}).items(), key=lambda item: (item[1]["project"], item[0])):
+        if within_roots(directory, cfg.allowed_roots):
+            candidates.append({"id": compose_source(directory), "kind": "compose", "project": project["project"], "target": directory, "running": project["running"], "total": project["total"], "state": None})
+    for unit, state in sorted((units or {}).items()):
+        if unit in cfg.extra_units or offered_mount_unit(unit):
+            candidates.append({"id": f"systemd:{unit}", "kind": "systemd", "project": None, "target": unit, "running": None, "total": None, "state": state})
+    for unit in cfg.extra_units:
+        if units is None or unit not in units:
+            candidates.append({"id": f"systemd:{unit}", "kind": "systemd", "project": None, "target": unit, "running": None, "total": None, "state": unit_state(cfg, unit)})
+    return {"docker": projects is not None, "systemd": units is not None, "allowedRoots": list(cfg.allowed_roots), "candidates": candidates, "checkedAt": now_iso()}
+
+
+SAVED_STACK_FIELDS = frozenset({"name", "label", "source", "self", "gate", "srtlDepends", "downAll", "health", "url", "mounts"})
+SAVED_MOUNT_FIELDS = frozenset({"path", "fstype", "mountpoint", "notEmpty"})
+
+
+def build_stack_list(raw: Any, current: tuple[Stack, ...], candidates: list[dict[str, Any]]) -> tuple[Stack, ...]:
+    """A stack list SRTL sent, checked against what the helper found and the same rules as the config file.
+
+    Each stack names its project or unit only by a source ID from `candidates`, or one a stack in the
+    current list already has. Everything else is a flag, a label, a URL or a read-only mount check.
+    """
+    if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_STACKS:
+        raise RequestError("bad_request", f"Send 1 to {MAX_STACKS} stacks.")
+    known: dict[str, tuple[str, str, str | None]] = {stack_source(stack): (stack.kind, stack.dir or stack.unit or "", stack.project) for stack in current}
+    for candidate in candidates:
+        known[candidate["id"]] = (candidate["kind"], candidate["target"], candidate["project"])
+    records: list[dict[str, Any]] = []
+    for index, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            raise RequestError("bad_request", f"Stack {index} is not an object.")
+        unknown = sorted(str(key) for key in item if key not in SAVED_STACK_FIELDS)
+        if unknown:
+            raise RequestError("bad_request", f"Stack {index}: unknown field '{unknown[0][:40]}'.")
+        source = item.get("source")
+        if not isinstance(source, str) or not SOURCE_RE.fullmatch(source):
+            raise RequestError("bad_request", f"Stack {index}: the project or unit is not valid.")
+        if source not in known:
+            raise RequestError("unknown_source", f"Stack {index}: that project or unit is not on this host, or may not be managed here.")
+        kind, target, project = known[source]
+        record: dict[str, Any] = {"kind": kind, ("dir" if kind == "compose" else "unit"): target}
+        if project:
+            record["project"] = project
+        for wire, key in (("name", "name"), ("label", "label"), ("self", "self"), ("gate", "gate"), ("srtlDepends", "srtl_depends"), ("downAll", "down_all"), ("health", "health"), ("url", "url")):
+            if item.get(wire) is not None:
+                record[key] = item[wire]
+        mounts = item.get("mounts", [])
+        if mounts is not None:
+            if not isinstance(mounts, list):
+                raise RequestError("bad_request", f"Stack {index}: mount checks must be a list.")
+            checks = []
+            for mount in mounts:
+                if not isinstance(mount, dict) or any(key not in SAVED_MOUNT_FIELDS for key in mount):
+                    raise RequestError("bad_request", f"Stack {index}: a mount check has an unknown field.")
+                check = {"path": mount.get("path"), "mountpoint": mount.get("mountpoint", False), "not_empty": mount.get("notEmpty", False)}
+                if mount.get("fstype") not in (None, ""):
+                    check["fstype"] = mount["fstype"]
+                checks.append(check)
+            record["mounts"] = checks
+        records.append(record)
+    try:
+        stacks = parse_stacks(records, "Stack", allow_project=True)
+    except ConfigError as error:
+        raise RequestError("bad_request", f"{error}.") from error
+    if sum(1 for stack in stacks if stack.is_self) != 1:
+        raise RequestError("bad_request", "Mark exactly one stack as the one SRTL runs in.")
+    return stacks
 
 
 # --------------------------------------------------------------------------- checks
@@ -1447,10 +1779,11 @@ def validate_request(cfg: Config, request: Any, secret: str) -> tuple[str, dict[
     unknown = sorted(str(key) for key in request if key not in REQUEST_FIELDS)
     if unknown:
         raise RequestError("bad_request", f"Unknown field: {unknown[0][:40]}")
-    if request.get("v") != PROTOCOL_VERSION or isinstance(request.get("v"), bool):
-        raise RequestError("bad_request", f"Unsupported protocol version; this helper speaks version {PROTOCOL_VERSION}.")
+    version = request.get("v")
+    if type(version) is not int or not 1 <= version <= PROTOCOL_VERSION:
+        raise RequestError("bad_request", f"Unsupported protocol version; this helper speaks versions 1 to {PROTOCOL_VERSION}.")
     action = request.get("action")
-    if not isinstance(action, str) or action not in SOCKET_ACTIONS:
+    if not isinstance(action, str) or action not in SOCKET_ACTIONS or (version < 2 and action not in PROTOCOL_1_ACTIONS):
         raise RequestError("bad_request", "Unknown action.")
     allowed = SOCKET_ACTIONS[action]
     extra = [key for key in request if key not in ENVELOPE_FIELDS and key not in allowed]
@@ -1493,11 +1826,20 @@ def validate_request(cfg: Config, request: Any, secret: str) -> tuple[str, dict[
             raise RequestError("bad_request", "'since' must be a whole number.")
         fields["operation"] = operation
         fields["since"] = since
+    if "stacks" in allowed:
+        # Checked in full by build_stack_list, against what the helper finds on the host.
+        if not isinstance(request.get("stacks"), list):
+            raise RequestError("bad_request", "'stacks' must be a list.")
+        revision = request.get("revision")
+        if not isinstance(revision, str) or not REVISION_RE.fullmatch(revision):
+            raise RequestError("bad_request", "The list revision is not valid.")
+        fields["stacks"] = request["stacks"]
+        fields["revision"] = revision
     return action, fields
 
 
 class Helper:
-    def __init__(self, cfg: Config, echo: Callable[[str], None] | None = None) -> None:
+    def __init__(self, cfg: Config, echo: Callable[[str], None] | None = None, stack_meta: dict[str, str | None] | None = None) -> None:
         self.cfg = cfg
         self.runner = Runner(cfg)
         self.state = StateStore(cfg.state_dir)
@@ -1510,6 +1852,75 @@ class Helper:
         self.status_lock = threading.Lock()
         self.status_cache: tuple[float, dict[str, Any]] | None = None
         self.stats = StatsReader(cfg)
+        self.store = StackStore(cfg.state_dir)
+        self.stack_meta: dict[str, str | None] = dict(stack_meta or {})
+        self.stacks_signature = self.store.signature()
+        self.stacks_lock = threading.Lock()
+
+    # The stack list ----------------------------------------------------------
+
+    def use_stacks(self, stacks: tuple[Stack, ...]) -> None:
+        """Every part of the helper acts on the new list from the next request on."""
+        cfg = replace(self.cfg, stacks=stacks)
+        self.cfg = cfg
+        self.runner.cfg = cfg
+        self.stats.cfg = cfg
+        self.updates.cfg = cfg
+        self.status_cache = None
+        self.stats.cache = None
+
+    def reload_stacks(self) -> None:
+        """Picks up stacks.json when something else changed it: the command line's first import, or root by hand."""
+        signature = self.store.signature()
+        if signature == self.stacks_signature or signature is None:
+            return
+        with self.stacks_lock:
+            signature = self.store.signature()
+            if signature == self.stacks_signature or signature is None:
+                return
+            self.stacks_signature = signature
+            try:
+                stacks, meta = self.store.read()
+            except (OSError, ConfigError) as error:
+                log_line(f"{error}; keeping the {len(self.cfg.stacks)} stacks already loaded")
+                return
+            self.stack_meta = meta
+            self.use_stacks(stacks)
+            log_line(f"stack list reloaded from {self.store.path}: {len(stacks)} stacks")
+
+    def stack_list(self) -> dict[str, Any]:
+        stacks = self.cfg.stacks
+        return {
+            "revision": stack_revision(stacks),
+            "stacks": [wire_stack(stack) for stack in stacks],
+            "importedFrom": self.stack_meta.get("importedFrom"),
+            "importedAt": self.stack_meta.get("importedAt"),
+            "savedAt": self.stack_meta.get("savedAt"),
+            "problem": self.stack_meta.get("error"),
+            "limits": {"stacks": MAX_STACKS, "mountChecks": MAX_MOUNT_CHECKS},
+        }
+
+    def candidates(self) -> dict[str, Any]:
+        found = discover(self.cfg)
+        used = {stack_source(stack): stack.name for stack in self.cfg.stacks}
+        for candidate in found["candidates"]:
+            candidate["usedBy"] = used.get(candidate["id"])
+        return found
+
+    def save_stacks(self, raw: list[Any], revision: str, peer: str = "") -> dict[str, Any]:
+        with self.stacks_lock:
+            if self.busy():
+                raise RequestError("busy", "Another stack action is running. Wait for it to finish.")
+            if revision != stack_revision(self.cfg.stacks):
+                raise RequestError("conflict", "The stack list changed since it was read. Reload it and make the change again.")
+            stacks = build_stack_list(raw, self.cfg.stacks, discover(self.cfg)["candidates"])
+            meta = {"importedFrom": self.stack_meta.get("importedFrom"), "importedAt": self.stack_meta.get("importedAt"), "savedAt": now_iso()}
+            self.store.write(stacks, meta)
+            self.stacks_signature = self.store.signature()
+            self.stack_meta = meta
+            self.use_stacks(stacks)
+        log_line(f"stack list saved{peer}: {', '.join(stack.name for stack in stacks)}")
+        return self.stack_list()
 
     # Status ------------------------------------------------------------------
 
@@ -1607,6 +2018,10 @@ class Helper:
 
     def handle(self, request: Any, peer: str = "") -> dict[str, Any]:
         try:
+            self.reload_stacks()
+        except Exception as error:  # noqa: BLE001 - the list already loaded stays in use
+            log_line(f"could not look at the stack list: {error}")
+        try:
             secret = read_secret(self.cfg)
         except ConfigError as error:
             log_line(f"refused a request{peer}: {error}")
@@ -1637,6 +2052,12 @@ class Helper:
             return self.stats.read(self.container_names)
         if action == "boot-settings":
             return self.boot_settings()
+        if action == "list-stacks":
+            return self.stack_list()
+        if action == "stack-candidates":
+            return self.candidates()
+        if action == "save-stacks":
+            return self.save_stacks(fields["stacks"], fields["revision"], peer)
         if action == "operation":
             operation = self.operations.get(fields["operation"])
             if operation is None:
@@ -1766,9 +2187,9 @@ def prepare_socket(cfg: Config) -> None:
         pass
 
 
-def serve(cfg: Config) -> int:
+def serve(cfg: Config, stack_meta: dict[str, str | None]) -> int:
     read_secret(cfg)  # refuses to start with a missing or unsafe secret
-    helper = Helper(cfg, echo=log_line)
+    helper = Helper(cfg, echo=log_line, stack_meta=stack_meta)
     helper.state.ensure_dir()
     prepare_socket(cfg)
     old_umask = os.umask(0o177)
@@ -1807,7 +2228,7 @@ def serve(cfg: Config) -> int:
 
         threading.Thread(target=check_loop, name="update-check", daemon=True).start()
 
-    log_line(f"srtl-stack-helper {HELPER_VERSION} listening on {cfg.socket} with {len(cfg.stacks)} stacks")
+    log_line(f"srtl-stack-helper {HELPER_VERSION} (protocol {PROTOCOL_VERSION}) listening on {cfg.socket} with {len(cfg.stacks)} stacks")
     try:
         server.serve_forever(poll_interval=0.5)
     finally:
@@ -1917,6 +2338,8 @@ def print_check(cfg: Config) -> int:
         print("FAIL  Docker daemon answers")
         failed = True
     mounts = read_mounts(cfg)
+    if not cfg.stacks:
+        print("No stacks yet: add them in SRTL under Settings > Stacks.")
     for stack in cfg.stacks:
         assessment = assess(cfg, stack, mounts)
         if assessment.up:
@@ -1934,8 +2357,45 @@ def print_check(cfg: Config) -> int:
     return 1 if failed else 0
 
 
+def print_stacks(cfg: Config, meta: dict[str, str | None], as_json: bool) -> int:
+    helper = Helper(cfg, stack_meta=meta)
+    body = helper.stack_list()
+    if as_json:
+        print(json.dumps(body, indent=2))
+        return 0
+    if not cfg.stacks:
+        print("No stacks yet: add them in SRTL under Settings > Stacks.")
+    for index, stack in enumerate(body["stacks"], start=1):
+        flags = ", ".join(flag for flag, on in (("SRTL", stack["self"]), ("gate", stack["gate"]), ("SRTL depends on it", stack["srtlDepends"]), ("left up by down-all", not stack["downAll"])) if on)
+        print(f"{index:>2}. {stack['label']} [{stack['name']}] {stack['kind']} {stack['target']}{' (' + flags + ')' if flags else ''}")
+    origin = f"imported from {body['importedFrom']}" if body["importedFrom"] else None
+    saved = f"last saved {body['savedAt']}" if body["savedAt"] else None
+    print(f"\n{StackStore(cfg.state_dir).path}" + (f": {'; '.join(item for item in (origin, saved) if item)}" if origin or saved else ""))
+    return 0
+
+
+def print_candidates(cfg: Config, as_json: bool) -> int:
+    body = Helper(cfg).candidates()
+    if as_json:
+        print(json.dumps(body, indent=2))
+        return 0
+    if not body["docker"]:
+        print("Docker is not answering, so no Compose projects are listed")
+    if not body["systemd"]:
+        print("systemctl list-units failed, so only extra_units are listed")
+    if body["allowedRoots"]:
+        print(f"Compose projects only inside: {', '.join(body['allowedRoots'])}")
+    for candidate in body["candidates"]:
+        used = f"  (stack {candidate['usedBy']})" if candidate["usedBy"] else ""
+        if candidate["kind"] == "compose":
+            print(f"compose  {candidate['project']}  {candidate['target']}  {candidate['running']} of {candidate['total']} running{used}")
+        else:
+            print(f"systemd  {candidate['target']}  {candidate['state']}{used}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="srtl-stack-helper", description="Fixed stack actions for the stacks in the helper's config.")
+    parser = argparse.ArgumentParser(prog="srtl-stack-helper", description="Fixed stack actions for the stacks in the helper's stack list.")
     parser.add_argument("--config", default=os.environ.get("SRTL_STACK_HELPER_CONFIG", DEFAULT_CONFIG), help=f"config file (default {DEFAULT_CONFIG})")
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
     commands.add_parser("serve", help="listen on the socket for SRTL (what srtl-stack-helper.service runs)")
@@ -1959,38 +2419,66 @@ def main(argv: list[str] | None = None) -> int:
     logs.add_argument("--lines", type=int, default=LOG_DEFAULT_LINES, help=f"lines from the end, 1 to {LOG_MAX_LINES} (default {LOG_DEFAULT_LINES})")
     stats = commands.add_parser("stats", help="CPU and memory per stack and container, and the host's memory and swap")
     stats.add_argument("--json", action="store_true")
-    commands.add_parser("validate-config", help="check the config file and the secret file")
+    stacks = commands.add_parser("stacks", help="the stack list in start order (edit it in SRTL under Settings > Stacks)")
+    stacks.add_argument("--json", action="store_true")
+    candidates = commands.add_parser("candidates", help="what the stack list may hold: Compose projects and mount units on this host")
+    candidates.add_argument("--json", action="store_true")
+    commands.add_parser("validate-config", help="check the config file, the secret file and the stack list")
+    commands.add_parser("version", help="the helper's version and protocol")
     args = parser.parse_args(argv)
 
+    command = args.command
+    if command == "version":
+        print(f"srtl-stack-helper {HELPER_VERSION} (protocol {PROTOCOL_VERSION})")
+        return 0
     try:
         cfg = load_config(args.config)
     except ConfigError as error:
         print(f"config error: {error}", file=sys.stderr)
         return 78
 
-    command = args.command
     if command == "validate-config":
         try:
             read_secret(cfg)
         except ConfigError as error:
             print(f"secret: {error}", file=sys.stderr)
             return 78
-        tools = {"docker": cfg.docker, "find": cfg.find}
-        if any(stack.kind == "systemd" for stack in cfg.stacks):
-            tools["systemctl"] = cfg.systemctl
-            tools["journalctl"] = cfg.journalctl
+        tools = {"docker": cfg.docker, "find": cfg.find, "systemctl": cfg.systemctl, "journalctl": cfg.journalctl}
         missing = [f"{key} = \"{value}\"" for key, value in tools.items() if not (os.path.isfile(value) and os.access(value, os.X_OK))]
         if missing:
             print(f"config error: not found or not executable: {', '.join(missing)}. Set the path in [helper].", file=sys.stderr)
             return 78
-        print(f"{cfg.path}: {len(cfg.stacks)} stacks, order: {', '.join(stack.name for stack in cfg.stacks)}")
+        problems: list[str] = []
+        checked, checked_meta = load_stacks(cfg, problems.append, import_now=False, remind=True)
+        store = StackStore(cfg.state_dir)
+        if checked_meta.get("error"):
+            print(f"stack list: {checked_meta['error']}", file=sys.stderr)
+            return 78
+        print(f"{cfg.path}: valid")
+        if store.signature() is not None:
+            print(f"stacks: {len(checked.stacks)} in {store.path}" + (f": {', '.join(stack.name for stack in checked.stacks)}" if checked.stacks else ""))
+        elif cfg.config_stacks:
+            print(f"stacks: {len(cfg.config_stacks)} [[stack]] tables, imported into {store.path} on the helper's first start")
+        else:
+            print("stacks: none yet; add them in SRTL under Settings > Stacks")
+        for line in problems:
+            print(line)
         return 0
+
+    def note(text: str) -> None:
+        print(text, file=sys.stdout if command == "serve" else sys.stderr, flush=True)
+
+    cfg, stack_meta = load_stacks(cfg, note, remind=command == "serve")
     if command == "serve":
         try:
-            return serve(cfg)
+            return serve(cfg, stack_meta)
         except ConfigError as error:
             print(f"cannot start: {error}", file=sys.stderr)
             return 78
+    if command == "stacks":
+        return print_stacks(cfg, stack_meta, args.json)
+    if command == "candidates":
+        return print_candidates(cfg, args.json)
     if command == "status":
         return print_status(cfg, args.json)
     if command == "check":

@@ -52,7 +52,11 @@ def main(argv):
         return 0
     if argv[:2] == ["ps", "-a"]:
         prefix = "label=com.docker.compose.project.working_dir="
-        directory = next(arg[len(prefix):] for arg in argv if arg.startswith(prefix))
+        directory = next((arg[len(prefix):] for arg in argv if arg.startswith(prefix)), None)
+        if directory is None and "label=com.docker.compose.project" in argv:
+            # Every container of every Compose project, as the helper's discovery asks.
+            print("\n".join(container["id"] for stack in state["stacks"].values() for container in stack["containers"]))
+            return 0
         stack = state["stacks"].get(directory, {"containers": []})
         print("\n".join(container["id"] for container in stack["containers"]))
         return 0
@@ -74,7 +78,7 @@ def main(argv):
                             "Image": container.get("imageId", "sha256:0"),
                             "State": {"Status": container["status"], "ExitCode": container.get("exitCode", 0), "StartedAt": "2026-01-01T00:00:00Z", **({"Health": {"Status": container["health"]}} if container.get("health") else {})},
                             "HostConfig": {"RestartPolicy": {"Name": container.get("restartPolicy", "unless-stopped")}},
-                            "Config": {"Image": container.get("image", "example/app:1"), "Labels": {"com.docker.compose.service": container["service"], "com.docker.compose.project.working_dir": stack_dir}},
+                            "Config": {"Image": container.get("image", "example/app:1"), "Labels": {"com.docker.compose.service": container["service"], "com.docker.compose.project": stack.get("project", os.path.basename(stack_dir)), "com.docker.compose.project.working_dir": stack_dir}},
                         }
                     )
         print(json.dumps(found))

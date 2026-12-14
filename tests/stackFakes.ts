@@ -1,5 +1,5 @@
 import { StackHelperError, type StackHelper } from "../src/server/lib/stackHelper";
-import type { StackAction, StackHelperStatus, StackLogs, StackOperationSummary, StackRecord, StackState, StackStats } from "../src/shared/stacks";
+import type { StackAction, StackCandidate, StackCandidates, StackDefinition, StackDefinitionInput, StackHelperStatus, StackList, StackLogs, StackOperationSummary, StackRecord, StackState, StackStats } from "../src/shared/stacks";
 
 export function fakeStack(name: string, overrides: Partial<StackRecord> = {}): StackRecord {
   return {
@@ -23,6 +23,31 @@ export interface FakeHelperCall {
   value?: boolean;
   container?: string | null;
   lines?: number;
+  stacks?: StackDefinitionInput[];
+  revision?: string;
+}
+
+/** The ID the fake helper gives a stack's project or unit: the real helper hashes the Compose folder. */
+export function fakeSource(stack: Pick<StackRecord, "name" | "kind">): string {
+  return stack.kind === "systemd" ? `systemd:${stack.name}.mount` : `compose:${Buffer.from(stack.name).toString("hex").padEnd(16, "0").slice(0, 16)}`;
+}
+
+export function fakeDefinition(stack: StackRecord): StackDefinition {
+  return {
+    name: stack.name,
+    label: stack.label,
+    source: fakeSource(stack),
+    kind: stack.kind,
+    target: stack.kind === "systemd" ? `${stack.name}.mount` : `/srv/stacks/${stack.name}`,
+    project: stack.kind === "compose" ? stack.name : null,
+    self: stack.self,
+    gate: stack.gate,
+    srtlDepends: stack.srtlDepends,
+    downAll: stack.downAll,
+    health: "healthy",
+    url: null,
+    mounts: []
+  };
 }
 
 /** An in-memory stand-in for srtl-stack-helper: records calls and lets a test set its answers. */
@@ -33,6 +58,15 @@ export class FakeStackHelper implements StackHelper {
   failWith: StackHelperError | null = null;
   autostart = true;
   holdNext = false;
+  helperVersion = "2.0.0";
+  protocol = 2;
+  /** Projects and units the fake finds on the host besides the ones already in the list. */
+  extraCandidates: StackCandidate[] = [
+    { id: "compose:6e65770000000000", kind: "compose", project: "new", target: "/srv/stacks/new", running: 1, total: 1, state: null, usedBy: null },
+    { id: "systemd:mnt-backup.mount", kind: "systemd", project: null, target: "mnt-backup.mount", running: null, total: null, state: "active", usedBy: null }
+  ];
+  definitions: StackDefinition[] | null = null;
+  revision = 1;
   private nextId = 1;
   /** Called when act() is asked, so a test can look at SRTL's state at that moment. */
   onAct: ((action: string, stack: string | null) => Promise<void> | void) | null = null;
@@ -50,7 +84,8 @@ export class FakeStackHelper implements StackHelper {
     this.calls.push({ action: "status" });
     if (this.failWith) throw this.failWith;
     return {
-      helperVersion: "1",
+      helperVersion: this.helperVersion,
+      protocol: this.protocol,
       docker: true,
       stacks: this.stacks.map((stack) => ({ ...stack })),
       updatesCheckedAt: null,
@@ -133,8 +168,50 @@ export class FakeStackHelper implements StackHelper {
     };
   }
 
+  private revisionText(): string {
+    return String(this.revision).padStart(16, "0");
+  }
+
+  private currentDefinitions(): StackDefinition[] {
+    return this.definitions ?? this.stacks.map(fakeDefinition);
+  }
+
+  async listStacks(): Promise<StackList> {
+    this.calls.push({ action: "list-stacks" });
+    if (this.failWith) throw this.failWith;
+    return { revision: this.revisionText(), stacks: this.currentDefinitions(), importedFrom: null, importedAt: null, savedAt: null, problem: null, limits: { stacks: 40, mountChecks: 8 } };
+  }
+
+  async stackCandidates(): Promise<StackCandidates> {
+    this.calls.push({ action: "stack-candidates" });
+    if (this.failWith) throw this.failWith;
+    const listed = this.currentDefinitions().map((stack) => ({ id: stack.source, kind: stack.kind, project: stack.project, target: stack.target, running: stack.kind === "compose" ? 1 : null, total: stack.kind === "compose" ? 1 : null, state: stack.kind === "systemd" ? "active" : null, usedBy: stack.name }));
+    return { docker: true, systemd: true, allowedRoots: [], candidates: [...listed, ...this.extraCandidates], checkedAt: new Date().toISOString() };
+  }
+
+  async saveStacks(stacks: StackDefinitionInput[], revision: string): Promise<StackList> {
+    this.calls.push({ action: "save-stacks", stacks, revision });
+    if (this.failWith) throw this.failWith;
+    if (revision !== this.revisionText()) throw new StackHelperError("rejected", "The stack list changed since it was read. Reload it and make the change again.", "conflict");
+    const known = new Map<string, { kind: StackDefinition["kind"]; target: string; project: string | null }>([
+      ...this.currentDefinitions().map((stack) => [stack.source, stack] as const),
+      ...this.extraCandidates.map((candidate) => [candidate.id, candidate] as const)
+    ]);
+    const saved: StackDefinition[] = [];
+    for (const stack of stacks) {
+      const found = known.get(stack.source);
+      if (!found) throw new StackHelperError("rejected", "That project or unit is not on this host, or may not be managed here.", "unknown_source");
+      const kind = found.kind;
+      saved.push({ ...stack, kind, target: found.target, project: found.project });
+    }
+    if (saved.filter((stack) => stack.self).length !== 1) throw new StackHelperError("rejected", "Mark exactly one stack as the one SRTL runs in.", "bad_request");
+    this.definitions = saved;
+    this.revision += 1;
+    return this.listStacks();
+  }
+
   /** Calls that change something on the host. */
   changes(): FakeHelperCall[] {
-    return this.calls.filter((call) => !["status", "operation", "logs", "stats"].includes(call.action));
+    return this.calls.filter((call) => !["status", "operation", "logs", "stats", "list-stacks", "stack-candidates"].includes(call.action));
   }
 }

@@ -11,7 +11,9 @@ import { readStackHold, setStackHold } from "../src/server/lib/stackHold";
 import { markOnboardingCompleteForExistingInstall } from "../src/server/lib/onboarding";
 import { createTestDatabase, type TestDatabaseHandle } from "./testDb";
 import { readSetupToken } from "./authHelpers";
-import { FakeStackHelper, fakeStack } from "./stackFakes";
+import { FakeStackHelper, fakeDefinition, fakeStack } from "./stackFakes";
+import { stackListChange } from "../src/server/routes/stackRoutes";
+import type { StackDefinitionInput, StackListSettings } from "../src/shared/stacks";
 
 const password = "fixture-password-123";
 
@@ -99,7 +101,7 @@ describe("stack routes", () => {
 
   it("need a signed-in admin", async () => {
     const h = await setup();
-    for (const [method, url] of [["GET", "/api/stacks"], ["GET", "/api/stacks/impact"], ["GET", "/api/stacks/stats"], ["GET", "/api/stacks/media/logs"], ["POST", "/api/stacks/media/restart"], ["POST", "/api/stacks/ordered-stop"], ["PUT", "/api/stacks/boot"]] as const) {
+    for (const [method, url] of [["GET", "/api/stacks"], ["GET", "/api/stacks/impact"], ["GET", "/api/stacks/stats"], ["GET", "/api/stacks/media/logs"], ["POST", "/api/stacks/media/restart"], ["POST", "/api/stacks/ordered-stop"], ["PUT", "/api/stacks/boot"], ["GET", "/api/stacks/list"], ["PUT", "/api/stacks/list"]] as const) {
       expect((await h.app.app.inject({ method, url, payload: method === "GET" ? undefined : { password } })).statusCode, `${method} ${url}`).toBe(401);
     }
     expect(h.helper.changes()).toEqual([]);
@@ -124,7 +126,7 @@ describe("stack routes", () => {
   it("say when the helper is not set up, and hold nothing", async () => {
     const h = await setup();
     h.helper.failWith = new StackHelperError("not_configured", "The stack helper is not set up on this server");
-    expect((await call(h, "GET", "/api/stacks")).json()).toEqual({ configured: false, problem: "not_configured", message: "The stack helper is not set up on this server", status: null, hold: { held: false, reason: null }, mounts: [] });
+    expect((await call(h, "GET", "/api/stacks")).json()).toEqual({ configured: false, problem: "not_configured", message: "The stack helper is not set up on this server", status: null, hold: { held: false, reason: null }, mounts: [], helper: null });
   });
 
   it("say when the helper does not answer, and hold file work", async () => {
@@ -368,5 +370,117 @@ describe("stack routes", () => {
     await setStackHold(h.app.database.db, { action: "restart", stack: "remote", label: "Remote mount" }, Date.now() - 60_000);
     expect((await call(h, "GET", "/api/stacks")).json()).toMatchObject({ hold: { held: false } });
     expect(await readStackHold(h.app.database.db)).toBeNull();
+  });
+});
+
+describe("the stack list in Settings", () => {
+  const inputs = (h: Harness): StackDefinitionInput[] =>
+    h.helper.stacks.map(fakeDefinition).map(({ kind: _kind, target: _target, project: _project, ...input }) => input);
+
+  it("reads the saved list and what can be added, without a password or an audit entry", async () => {
+    const h = await setup();
+    const response = await call(h, "GET", "/api/stacks/list");
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["cache-control"]).toBe("no-store");
+    const body = response.json() as StackListSettings;
+    expect(body).toMatchObject({ configured: true, problem: null, helper: { upToDate: true, version: "2.0.0", protocol: 2 } });
+    expect(body.list!.stacks.map((stack) => stack.name)).toEqual(["nas", "remote", "media", "srtl"]);
+    expect(body.candidates!.candidates.filter((candidate) => !candidate.usedBy).map((candidate) => candidate.id)).toEqual(["compose:6e65770000000000", "systemd:mnt-backup.mount"]);
+    expect(h.helper.changes()).toEqual([]);
+    expect(await listActionAudit(h.app.database.db)).toEqual([]);
+  });
+
+  it("saves the list with the password, passes only names, flags and picked IDs, and records what changed", async () => {
+    const h = await setup();
+    const { list } = (await call(h, "GET", "/api/stacks/list")).json() as StackListSettings;
+    const stacks = inputs(h);
+    // Remove media, add a new project, move srtl first, give nas a mount check and a URL.
+    const next: StackDefinitionInput[] = [
+      stacks[3]!,
+      { ...stacks[0]!, url: "http://127.0.0.1:8080/health", mounts: [{ path: "/mnt/library", fstype: "^nfs4?$", mountpoint: true, notEmpty: true }] },
+      stacks[1]!,
+      { name: "new", label: "New", source: "compose:6e65770000000000", self: false, gate: false, srtlDepends: false, downAll: true, health: "running", url: null, mounts: [] }
+    ];
+    const wrong = await call(h, "PUT", "/api/stacks/list", { password: "not-it", revision: list!.revision, stacks: next });
+    expect(wrong.statusCode).toBe(401);
+    expect(h.helper.changes()).toEqual([]);
+    const response = await call(h, "PUT", "/api/stacks/list", { password, revision: list!.revision, stacks: next });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json().list.stacks.map((stack: { name: string; target: string }) => [stack.name, stack.target])).toEqual([
+      ["srtl", "/srv/stacks/srtl"],
+      ["nas", "nas.mount"],
+      ["remote", "/srv/stacks/remote"],
+      ["new", "/srv/stacks/new"]
+    ]);
+    const saves = h.helper.changes();
+    expect(saves).toHaveLength(1);
+    expect(saves[0]).toMatchObject({ action: "save-stacks", revision: list!.revision });
+    expect(JSON.stringify(saves[0]!.stacks)).not.toMatch(/"(dir|unit|target|kind|project)"/);
+    const audits = await listActionAudit(h.app.database.db);
+    const saved = audits.find((audit) => audit.action === "stack.list_saved");
+    expect(saved?.summary).toBe("Saved the stack list: added new; removed media; changed nas; changed the order");
+  });
+
+  it("refuses a list that names a path, a command or something the helper did not offer", async () => {
+    const h = await setup();
+    const { list } = (await call(h, "GET", "/api/stacks/list")).json() as StackListSettings;
+    const stacks = inputs(h);
+    const bad: Array<Record<string, unknown>> = [
+      { ...stacks[2]!, dir: "/etc" },
+      { ...stacks[2]!, source: "compose:/etc" },
+      { ...stacks[2]!, source: "systemd:sshd" },
+      { ...stacks[2]!, name: "Media Server" },
+      { ...stacks[2]!, url: "file:///etc/passwd" },
+      { ...stacks[2]!, mounts: [{ path: "relative", fstype: null, mountpoint: false, notEmpty: false }] },
+      { ...stacks[2]!, health: "whatever" }
+    ];
+    for (const item of bad) {
+      const response = await call(h, "PUT", "/api/stacks/list", { password, revision: list!.revision, stacks: [stacks[3]!, item] });
+      expect(response.statusCode, JSON.stringify(item)).toBe(400);
+    }
+    expect(h.helper.changes()).toEqual([]);
+    // Well-formed, but not on the host: the helper refuses it.
+    const unknown = await call(h, "PUT", "/api/stacks/list", { password, revision: list!.revision, stacks: [stacks[3]!, { ...stacks[2]!, source: "systemd:sshd.service" }] });
+    expect(unknown.statusCode).toBe(400);
+    expect(unknown.json()).toMatchObject({ code: "unknown_source" });
+  });
+
+  it("refuses a save made from an older read", async () => {
+    const h = await setup();
+    const response = await call(h, "PUT", "/api/stacks/list", { password, revision: "00000000000000ff", stacks: inputs(h) });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({ code: "conflict" });
+  });
+
+  it("asks for a helper update instead of the list when the helper is too old, and refuses to save", async () => {
+    const h = await setup();
+    h.helper.helperVersion = "1.2.0";
+    h.helper.protocol = 1;
+    const body = (await call(h, "GET", "/api/stacks/list")).json() as StackListSettings;
+    expect(body).toMatchObject({ configured: true, list: null, candidates: null, helper: { upToDate: false, version: "1.2.0", requiredVersion: "2.0.0" } });
+    expect(body.helper!.updateCommand).toMatch(/^sudo curl -fsSL -o \/usr\/local\/sbin\/srtl-stack-helper https:\/\/raw\.githubusercontent\.com\/.+\/v\d+\.\d+\.\d+[^/]*\/host\/stack-helper\/srtl-stack-helper && sudo systemctl restart srtl-stack-helper$/);
+    expect(h.helper.calls.map((item) => item.action)).toEqual(["status"]);
+    // The Stacks page keeps working and says the same.
+    const stacksPage = (await call(h, "GET", "/api/stacks")).json();
+    expect(stacksPage).toMatchObject({ helper: { upToDate: false }, status: { stacks: [{ name: "nas" }, { name: "remote" }, { name: "media" }, { name: "srtl" }] } });
+    const save = await call(h, "PUT", "/api/stacks/list", { password, revision: "0000000000000001", stacks: inputs(h) });
+    expect(save.statusCode).toBe(409);
+    expect(save.json()).toMatchObject({ code: "helper_outdated" });
+    expect(h.helper.changes()).toEqual([]);
+  });
+
+  it("says when the helper is not set up or not answering", async () => {
+    const h = await setup();
+    h.helper.failWith = new StackHelperError("not_configured", "The stack helper's socket is not there.");
+    expect((await call(h, "GET", "/api/stacks/list")).json()).toMatchObject({ configured: false, problem: "not_configured", list: null });
+    h.helper.failWith = new StackHelperError("unreachable", "The stack helper is not running.");
+    expect((await call(h, "GET", "/api/stacks/list")).json()).toMatchObject({ configured: true, problem: "unreachable", message: "The stack helper is not running.", list: null });
+  });
+
+  it("describes a save for the audit", () => {
+    const before = [fakeStack("a"), fakeStack("b"), fakeStack("c")].map(fakeDefinition);
+    expect(stackListChange(before, before).summary).toBe("Saved the stack list unchanged");
+    expect(stackListChange(before, [before[1]!, before[0]!, before[2]!])).toMatchObject({ reordered: true, added: [], removed: [], changed: [] });
+    expect(stackListChange(before, [before[0]!, { ...before[1]!, label: "B2" }])).toMatchObject({ removed: ["c"], changed: ["b"], reordered: false });
   });
 });

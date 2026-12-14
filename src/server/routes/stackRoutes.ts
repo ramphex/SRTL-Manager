@@ -10,7 +10,25 @@ import { clearStackHold, evaluateStackHold, readStackHold, setStackHold } from "
 import { StackHelperError, type StackHelper } from "../lib/stackHelper";
 import type { NowPlayingHub } from "../lib/nowPlaying/hub";
 import { recordSecurityEvent } from "../securityEvents";
-import { stackActions, stackHeldJobTypes, stackLogDefaultLines, stackLogMaxLines, stackOperationLabels, type StackAction, type StackHelperStatus, type StackImpact, type StackOperationSummary, type StacksState } from "../../shared/stacks";
+import {
+  stackActions,
+  stackHelperCompatibility,
+  stackHeldJobTypes,
+  stackListLimits,
+  stackLogDefaultLines,
+  stackLogMaxLines,
+  stackNamePattern,
+  stackOperationLabels,
+  stackSourcePattern,
+  type StackAction,
+  type StackDefinition,
+  type StackDefinitionInput,
+  type StackHelperStatus,
+  type StackImpact,
+  type StackListSettings,
+  type StackOperationSummary,
+  type StacksState
+} from "../../shared/stacks";
 import type { JobType } from "../../shared/types";
 import { stackForMount, type RequiredMountMonitor } from "../lib/requiredMounts";
 
@@ -33,10 +51,41 @@ const logQuery = z
   })
   .strict();
 const operationQuery = z.object({ since: z.coerce.number().int().min(0).max(10_000_000).optional() });
+const mountCheckInput = z
+  .object({
+    path: z.string().trim().min(1, "Enter the mount check's folder").max(stackListLimits.pathChars).regex(/^\/[^\0\n\r]*$/, "A mount check's folder must start with /"),
+    fstype: z.string().trim().max(stackListLimits.fstypeChars).nullable(),
+    mountpoint: z.boolean(),
+    notEmpty: z.boolean()
+  })
+  .strict();
+const stackInput = z
+  .object({
+    name: z.string().regex(stackNamePattern, "A stack name is 1 to 40 lowercase letters, digits or dashes"),
+    label: z.string().trim().min(1, "Enter a label for every stack").max(stackListLimits.labelChars),
+    source: z.string().regex(stackSourcePattern, "Pick a project or unit for every stack"),
+    self: z.boolean(),
+    gate: z.boolean(),
+    srtlDepends: z.boolean(),
+    downAll: z.boolean(),
+    health: z.enum(["healthy", "running"]),
+    url: z.string().trim().max(stackListLimits.urlChars).regex(/^https?:\/\/\S+$/, "A URL check must be an http or https address").nullable(),
+    mounts: z.array(mountCheckInput).max(stackListLimits.mountChecks)
+  })
+  .strict();
+const stackListBody = z
+  .object({
+    password: passwordField,
+    revision: z.string().regex(/^[0-9a-f]{16}$/, "Reload the stack list and try again"),
+    stacks: z.array(stackInput).min(1, "Keep at least one stack").max(stackListLimits.stacks)
+  })
+  .strict();
 const actionRateLimit = { rateLimit: { max: 10, timeWindow: "1 minute" } };
 
 export interface StackRouteOptions {
   helper: StackHelper;
+  /** SRTL's own version, for the command that installs the matching helper. */
+  appVersion: string;
   /** SRTL_REQUIRED_MOUNTS, shown next to the stack that holds each one. */
   requiredMounts?: RequiredMountMonitor;
   /** Active Now Playing streams, or null when the media servers did not answer in time. */
@@ -73,7 +122,14 @@ export function nowPlayingStreamCount(hub: NowPlayingHub, timeoutMs = 8_000): Pr
 
 function helperFailure(error: unknown): never {
   if (error instanceof StackHelperError) {
-    const status = error.code === "busy" ? 409 : error.code === "unknown_stack" || error.code === "unknown_container" || error.code === "not_found" ? 404 : error.code === "not_allowed" || error.code === "bad_request" ? 400 : 503;
+    const status =
+      error.code === "busy" || error.code === "conflict"
+        ? 409
+        : error.code === "unknown_stack" || error.code === "unknown_container" || error.code === "not_found"
+          ? 404
+          : error.code === "not_allowed" || error.code === "bad_request" || error.code === "unknown_source"
+            ? 400
+            : 503;
     throw new AppError(error.message, status, { code: error.code ?? error.problem });
   }
   throw error;
@@ -89,10 +145,30 @@ async function runningHeldJobs(db: Db, now = Date.now()): Promise<Array<{ id: nu
   return rows.map((row) => ({ id: row.id, type: row.type as JobType }));
 }
 
+/** What a save changed, by stack name, for the audit entry. */
+export function stackListChange(before: StackDefinition[], after: StackDefinition[]): { added: string[]; removed: string[]; changed: string[]; reordered: boolean; summary: string } {
+  const comparable = (stack: StackDefinition) =>
+    JSON.stringify([stack.label, stack.source, stack.self, stack.gate, stack.srtlDepends, stack.downAll, stack.health, stack.url, stack.mounts.map((mount) => [mount.path, mount.fstype, mount.mountpoint, mount.notEmpty])]);
+  const previous = new Map(before.map((stack) => [stack.name, stack]));
+  const names = new Set(after.map((stack) => stack.name));
+  const added = after.filter((stack) => !previous.has(stack.name)).map((stack) => stack.name);
+  const removed = before.filter((stack) => !names.has(stack.name)).map((stack) => stack.name);
+  const changed = after.filter((stack) => previous.has(stack.name) && comparable(previous.get(stack.name)!) !== comparable(stack)).map((stack) => stack.name);
+  const kept = after.map((stack) => stack.name).filter((name) => previous.has(name));
+  const reordered = kept.join("\n") !== before.map((stack) => stack.name).filter((name) => names.has(name)).join("\n");
+  const parts = [
+    added.length ? `added ${added.join(", ")}` : null,
+    removed.length ? `removed ${removed.join(", ")}` : null,
+    changed.length ? `changed ${changed.join(", ")}` : null,
+    reordered ? "changed the order" : null
+  ].filter(Boolean);
+  return { added, removed, changed, reordered, summary: parts.length ? `Saved the stack list: ${parts.join("; ")}` : "Saved the stack list unchanged" };
+}
+
 export function registerStackRoutes(app: FastifyInstance, db: Db, options: StackRouteOptions): void {
   const { helper, requiredMounts } = options;
   const requiredMountPaths = requiredMounts?.mounts.map((mount) => mount.path) ?? [];
-  /** SRTL needs this stack up: marked so in the helper's config, or its mount checks cover a required mount. */
+  /** SRTL needs this stack up: marked so in the helper's stack list, or its mount checks cover a required mount. */
   const srtlNeeds = (stack: StackHelperStatus["stacks"][number]) =>
     stack.srtlDepends || requiredMountPaths.some((mountPath) => stackForMount(mountPath, [stack]) !== null);
   const drainTimeoutMs = options.drainTimeoutMs ?? 90_000;
@@ -203,8 +279,56 @@ export function registerStackRoutes(app: FastifyInstance, db: Db, options: Stack
       message,
       status,
       hold,
-      mounts: mounts.map((mount) => ({ ...mount, stack: status ? stackForMount(mount.path, status.stacks) : null }))
+      mounts: mounts.map((mount) => ({ ...mount, stack: status ? stackForMount(mount.path, status.stacks) : null })),
+      helper: status ? stackHelperCompatibility(status, options.appVersion) : null
     };
+  });
+
+  // Settings > Stacks. Reading the list and what can be added is not an action: no password, no audit entry.
+  app.get(`${stacksRoutePrefix}/list`, async (_request, reply): Promise<StackListSettings> => {
+    reply.header("Cache-Control", "no-store");
+    const empty = { list: null, candidates: null, candidatesError: null };
+    let status: StackHelperStatus;
+    try {
+      status = await helper.status();
+    } catch (error) {
+      if (!(error instanceof StackHelperError)) throw error;
+      return { configured: error.problem !== "not_configured", problem: error.problem, message: error.message, helper: null, ...empty };
+    }
+    const compatibility = stackHelperCompatibility(status, options.appVersion);
+    if (!compatibility.upToDate) return { configured: true, problem: null, message: null, helper: compatibility, ...empty };
+    const [list, candidates] = await Promise.allSettled([helper.listStacks(), helper.stackCandidates()]);
+    if (list.status === "rejected") {
+      if (!(list.reason instanceof StackHelperError)) throw list.reason;
+      return { configured: list.reason.problem !== "not_configured", problem: list.reason.problem, message: list.reason.message, helper: compatibility, ...empty };
+    }
+    const candidatesError = candidates.status === "rejected" ? (candidates.reason instanceof StackHelperError ? candidates.reason.message : "The stack helper could not list the projects and units on the host.") : null;
+    return { configured: true, problem: null, message: null, helper: compatibility, list: list.value, candidates: candidates.status === "fulfilled" ? candidates.value : null, candidatesError };
+  });
+
+  app.put(`${stacksRoutePrefix}/list`, { config: actionRateLimit }, async (request, reply) => {
+    const body = stackListBody.parse(request.body ?? {});
+    if (!(await confirmPassword(request, reply, body.password, "stacks.list"))) return reply;
+    const compatibility = stackHelperCompatibility(await loadStatus(), options.appVersion);
+    if (!compatibility.upToDate) throw new AppError(`The stack helper is version ${compatibility.version}; editing stacks needs ${compatibility.requiredVersion} or newer.`, 409, { code: "helper_outdated" });
+    const stacks: StackDefinitionInput[] = body.stacks.map((stack) => ({
+      ...stack,
+      url: stack.url || null,
+      mounts: stack.mounts.map((mount) => ({ ...mount, fstype: mount.fstype || null }))
+    }));
+    try {
+      const before = (await helper.listStacks()).stacks;
+      const saved = await helper.saveStacks(stacks, body.revision);
+      const change = stackListChange(before, saved.stacks);
+      await recordActionAudit(db, request, {
+        action: "stack.list_saved",
+        summary: change.summary,
+        targets: { stacks: saved.stacks.map((stack) => stack.name), added: change.added, removed: change.removed, changed: change.changed, reordered: change.reordered, revision: saved.revision }
+      });
+      return { list: saved };
+    } catch (error) {
+      return helperFailure(error);
+    }
   });
 
   app.get(`${stacksRoutePrefix}/impact`, async (_request, reply): Promise<StackImpact> => {

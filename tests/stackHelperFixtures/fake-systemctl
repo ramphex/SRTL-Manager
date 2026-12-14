@@ -18,13 +18,19 @@ def main(argv):
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         state = json.load(handle)
         units = state.setdefault("units", {})
+        if args[:1] == ["list-units"]:
+            # Loaded mount and automount units: UNIT LOAD ACTIVE SUB DESCRIPTION.
+            for unit, value in sorted(units.items()):
+                if unit.endswith((".mount", ".automount")):
+                    print(f"{unit} loaded {value} {'mounted' if value == 'active' else 'dead'} {unit}")
+            return 0
         if args[:1] == ["is-active"]:
             value = units.get(args[1], "inactive")
             print(value)
             return 0 if value == "active" else 3
         if args[:1] == ["show"] and "Id" in args:
             blocks = []
-            for unit in [arg for arg in args[1:] if arg.endswith((".service", ".mount"))]:
+            for unit in [arg for arg in args[1:] if arg.endswith((".service", ".mount", ".automount"))]:
                 usage = state.get("unitUsage", {}).get(unit, {})
                 blocks.append("\n".join([f"Id={unit}", f"CPUUsageNSec={usage.get('cpu', '[not set]')}", f"MemoryCurrent={usage.get('memory', '[not set]')}", f"MemoryMax={usage.get('max', 'infinity')}"]))
             print("\n\n".join(blocks))

@@ -8,6 +8,14 @@ All notable changes are documented here. The project follows Semantic Versioning
 
 - **Invitations (optional, off by default).** An Invites page creates links that let people join your Plex and Jellyfin servers. Each link has an expiry, a use limit, the servers and libraries it grants, and optionally how many days the access lasts. The public `/join/<code>` page works on a phone. On Jellyfin the person picks a username and password and gets an account that sees only the invited libraries. On Plex they sign in with their own Plex account and the invited libraries are shared with it. If any step fails, what was already done is undone. Afterwards they see a Get started page whose text you edit (headings, lists and links, never HTML). The page lists everyone who joined, with **Remove access**, which disables the Jellyfin account and unshares the Plex server. When access runs out, a worker job does the same, and tries again later if a server is offline. Someone who joins both servers gets a watch sync pair, waiting for your preview and approval. The join routes take no session, have their own request limits, slow down an address that tries wrong codes, compare codes in constant time and keep them out of the logs. Turn it on with `SRTL_INVITES=true` and give the join page its own hostname with `SRTL_JOIN_ORIGIN`. See [Invitations](docs/invitations.md).
 
+### Changed
+
+- **Stacks are managed in Settings.** Owners and admins add, remove, reorder and edit the stacks under Settings > Stacks: the label, the project or unit, whether it runs SRTL, is a gate, is one SRTL depends on, or is stopped by Stop all, when it counts as up, a URL check and mount checks. Saving asks for the password again and is recorded in the action audit. SRTL can only pick what `srtl-stack-helper` finds on the host: Compose projects Docker knows (optionally only inside `allowed_roots`) and systemd mount units, plus units listed in `extra_units`, so it still never sends a folder, a unit name or a command of its own. The helper keeps the list itself, so the boot order works without SRTL. The Stacks page stays the place to start, stop, update and read logs. See [Stack management](docs/stack-management.md#the-stack-list).
+
+### Upgrade notes
+
+- **Stack helper 2.0.0.** Settings > Stacks needs helper 2.0.0. With an older helper, the Stacks page and Settings > Stacks show the one line that updates it; everything else keeps working. On its first start, helper 2 copies the `[[stack]]` tables in `config.toml` into its own stack list once and ignores them after that.
+
 ## [0.1.6-beta.6] - 2026-12-14
 
 SRTL can optionally manage the Docker stacks on its host from a new Stacks page, and pauses file work while a stack or a required mount it depends on is down. Browsers stay signed in longer by default. Both new features are off until set up. There is no database migration.
