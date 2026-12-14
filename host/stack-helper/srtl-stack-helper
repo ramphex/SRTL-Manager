@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-HELPER_VERSION = "1.0.0"
+HELPER_VERSION = "1.1.0"
 PROTOCOL_VERSION = 1
 DEFAULT_CONFIG = "/etc/srtl-stack-helper/config.toml"
 NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
@@ -859,19 +859,17 @@ class Runner:
         return True
 
     def ordered_up(self, op: Operation, stacks: tuple[Stack, ...] | None = None) -> bool:
+        """SRTL's own stack first, depending on nothing; then the gates in order; then the rest together.
+
+        SRTL starts first so its page is there to start whatever does not come up. It pauses its own file
+        work until its mounts are up, so nothing waits for it and it waits for nothing.
+        """
         stacks = stacks if stacks is not None else self.cfg.stacks
         if not self.wait_docker(op):
             return False
-        gates = [stack for stack in stacks if stack.gate]
-        rest = [stack for stack in stacks if not stack.gate]
-        for index, gate in enumerate(gates):
-            if not self.step(gate, op):
-                left = [stack.label for stack in gates[index + 1 :] + rest]
-                op.log(f"stopped at {gate.label}. Left down: {', '.join(left) or 'nothing'}")
-                return False
-        if not rest:
-            return True
-        op.log(f"starting together: {', '.join(stack.label for stack in rest)}")
+        own = [stack for stack in stacks if stack.is_self]
+        gates = [stack for stack in stacks if stack.gate and not stack.is_self]
+        rest = [stack for stack in stacks if not stack.gate and not stack.is_self]
         results: dict[str, bool] = {}
 
         def run(stack: Stack) -> None:
@@ -881,16 +879,36 @@ class Runner:
                 op.log(f"{stack.label}: FAILED: {error}")
                 results[stack.name] = False
 
-        threads = [threading.Thread(target=run, args=(stack,), daemon=True) for stack in rest]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        failed = [stack.label for stack in rest if not results.get(stack.name)]
-        if failed:
-            op.log(f"these never came up: {', '.join(failed)}; everything else was started")
-            return False
-        return True
+        def launch(group: list[Stack]) -> list[threading.Thread]:
+            threads = [threading.Thread(target=run, args=(stack,), daemon=True) for stack in group]
+            for thread in threads:
+                thread.start()
+            return threads
+
+        own_threads: list[threading.Thread] = []
+        if own:
+            op.log(f"starting first: {', '.join(stack.label for stack in own)}")
+            own_threads = launch(own)
+
+        def finish(ok: bool, group: list[Stack]) -> bool:
+            for thread in own_threads:
+                thread.join()
+            failed = [stack.label for stack in own + group if not results.get(stack.name)]
+            if failed and ok:
+                op.log(f"these never came up: {', '.join(failed)}; everything else was started")
+            return ok and not failed
+
+        for index, gate in enumerate(gates):
+            if not self.step(gate, op):
+                left = [stack.label for stack in gates[index + 1 :] + rest]
+                op.log(f"stopped at {gate.label}. Left down: {', '.join(left) or 'nothing'}")
+                return finish(False, [])
+            results[gate.name] = True
+        if rest:
+            op.log(f"starting together: {', '.join(stack.label for stack in rest)}")
+            for thread in launch(rest):
+                thread.join()
+        return finish(True, rest)
 
     def ordered_down(self, op: Operation) -> bool:
         gates = [stack for stack in self.cfg.stacks if stack.gate]
@@ -1243,6 +1261,7 @@ class Helper:
                     "state": assessment.state,
                     "problem": assessment.problem,
                     "containers": containers,
+                    "mounts": [check.path for check in stack.mounts],
                 }
             )
         return {"helperVersion": HELPER_VERSION, "protocol": PROTOCOL_VERSION, "docker": docker_ok, "stacks": stacks, "updatesCheckedAt": self.updates.checked_at, "checkedAt": now_iso()}

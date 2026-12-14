@@ -41,6 +41,7 @@ import {
   reRequestStatus,
   securityStatus,
   sortDashboardStatusRows,
+  storageStatus,
   systemStatus,
   watchSyncStatus,
   type DashboardStatusRow
@@ -130,6 +131,7 @@ const statusLinks: Record<DashboardStatusRow["key"], { to: string; label: string
   backups: { to: "/settings/backups", label: "Open" },
   accounts: { to: "/settings/accounts", label: "Open" },
   security: { to: "/settings/user", label: "Open" },
+  storage: { to: "/logs", label: "Logs" },
   system: { to: "/logs", label: "Logs" }
 };
 
@@ -138,6 +140,8 @@ type NowPlayingFeed = ReturnType<typeof useNowPlayingFeed>;
 function StatusBox({ nowPlaying }: { nowPlaying: NowPlayingFeed }) {
   const { can } = useAccess();
   const queryClient = useQueryClient();
+  const me = useQuery({ queryKey: ["me"], queryFn: api.me });
+  const stacksPage = me.data?.features?.stacks === true && can("stacks.manage");
   const activeJobs = useQuery({ queryKey: ["jobs", "active"], queryFn: () => api.jobs({ activeOnly: true }), refetchInterval: 3000 });
   const recentJobs = useRecentJobs();
   const radarr = useQuery({ queryKey: ["dashboard", "radarr"], queryFn: api.getRadarrOverview, enabled: can("settings.manage"), refetchInterval: 60_000 });
@@ -163,6 +167,7 @@ function StatusBox({ nowPlaying }: { nowPlaying: NowPlayingFeed }) {
       can("settings.manage") ? backupStatus(backups.data) : null,
       can("moderators.manage") ? accountsStatus(accounts.data) : null,
       can("activity.view") ? securityStatus(security.data) : null,
+      storageStatus(health.data),
       systemStatus(health.data, nowPlaying.host.samples.at(-1))
     ].filter((row): row is DashboardStatusRow => row !== null)
   );
@@ -183,8 +188,8 @@ function StatusBox({ nowPlaying }: { nowPlaying: NowPlayingFeed }) {
               {retryReRequests.isPending ? "Retrying" : "Retry"}
             </button>
           ) : (
-            <Link to={row.key === "mediaServers" && can("settings.manage") ? "/settings/media-servers" : statusLinks[row.key].to} className="dash-link">
-              {row.key === "arr" && row.tone === "warn" ? "Review" : statusLinks[row.key].label}
+            <Link to={row.key === "mediaServers" && can("settings.manage") ? "/settings/media-servers" : row.key === "storage" && stacksPage ? "/stacks" : statusLinks[row.key].to} className="dash-link">
+              {row.key === "arr" && row.tone === "warn" ? "Review" : row.key === "storage" && stacksPage ? "Stacks" : statusLinks[row.key].label}
             </Link>
           )}
         </div>

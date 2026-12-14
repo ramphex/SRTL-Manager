@@ -4,6 +4,7 @@ import { nowIso, setSetting } from "../db/database";
 import * as schema from "../db/schema";
 import { stackOperationLabels, type StackHelperStatus, type StackHoldState, type StackOperationAction } from "../../shared/stacks";
 import { StackHelperError, type StackHelper } from "./stackHelper";
+import type { RequiredMountMonitor } from "./requiredMounts";
 
 /**
  * SRTL's own record that it is about to change a stack it depends on. It is written before the
@@ -76,12 +77,20 @@ export const helperSilentReason = "The stack helper is not answering, so SRTL ca
 
 /**
  * Whether SRTL holds its scans, copies and purges now. Holds while its own record of a stack
- * action is current, while a stack it depends on is not up, and while the installed helper does
- * not answer. With the feature off, or the helper never set up, nothing is held.
+ * action is current, while a required mount is down, while a stack it depends on is not up, and
+ * while the installed helper does not answer. With no required mounts and the helper off or never
+ * set up, nothing is held.
  */
-export async function evaluateStackHold(db: Db, helper: StackHelper | null, status?: () => Promise<StackHelperStatus>): Promise<StackHoldState> {
+export async function evaluateStackHold(
+  db: Db,
+  helper: StackHelper | null,
+  status?: () => Promise<StackHelperStatus>,
+  mounts?: RequiredMountMonitor | null
+): Promise<StackHoldState> {
   const stored = await readStackHold(db);
   if (stored) return { held: true, reason: storedHoldReason(stored) };
+  const mountReason = mounts ? await mounts.reason() : null;
+  if (mountReason) return { held: true, reason: mountReason };
   if (!helper) return { held: false, reason: null };
   try {
     const reason = holdReasonFromStatus(await (status ?? (() => helper.status()))());
@@ -99,11 +108,15 @@ export interface StackHoldMonitorOptions {
   storedTtlMs?: number;
   now?: () => number;
   onChange?: (reason: string | null) => void;
+  /** SRTL's required mounts, checked directly; works with stack management off. */
+  mounts?: RequiredMountMonitor | null;
 }
 
 /**
  * The worker's view of the hold, asked before every claim and twice a second by every running job,
- * so the helper is asked at most once per `statusTtlMs` and the database once per `storedTtlMs`.
+ * so the helper is asked at most once per `statusTtlMs`, the database once per `storedTtlMs`, and
+ * the required mounts as often as their monitor allows. `fresh` asks everything again, for the last
+ * look before a scan writes its results.
  */
 export class StackHoldMonitor {
   private readonly statusTtlMs: number;
@@ -125,8 +138,9 @@ export class StackHoldMonitor {
   }
 
   /** The reason SRTL's file work waits, or null. */
-  async reason(): Promise<string | null> {
-    const reason = (await this.storedReason()) ?? (await this.statusReason());
+  async reason(options: { fresh?: boolean } = {}): Promise<string | null> {
+    if (options.fresh) this.invalidate();
+    const reason = (await this.storedReason()) ?? (await this.mountReason(options.fresh === true)) ?? (await this.statusReason());
     if (reason !== this.lastReason) {
       this.lastReason = reason;
       this.options.onChange?.(reason);
@@ -138,6 +152,16 @@ export class StackHoldMonitor {
   invalidate(): void {
     this.statusCache = null;
     this.storedCache = null;
+  }
+
+  private async mountReason(fresh: boolean): Promise<string | null> {
+    const mounts = this.options.mounts;
+    if (!mounts?.configured) return null;
+    try {
+      return await mounts.reason({ fresh });
+    } catch {
+      return "SRTL could not check its required mounts";
+    }
   }
 
   private async storedReason(): Promise<string | null> {

@@ -24,6 +24,7 @@ import { loadAndInstallSecretKey } from "./lib/secretBox";
 import { headerCheckLimits, runHeaderBackfillPass } from "./lib/headerChecks";
 import { stackHelperFor } from "./lib/stackHelper";
 import { StackHoldMonitor } from "./lib/stackHold";
+import { RequiredMountMonitor, runOnceMountsUp, type DeferredUntilMountsUp } from "./lib/requiredMounts";
 
 // Media outputs must remain readable by services running under a different account.
 process.umask(0o022);
@@ -36,10 +37,36 @@ configureExtraSymlinkFolders(config.extraSymlinkFolders);
 const database = await openDatabase({ databaseUrl: config.databaseUrl, migrate: config.autoMigrate, discardUnreadableCredentials: config.discardUnreadableCredentials });
 const workerProcessLock = await database.pool.connect();
 let workerProcessLockAcquired = false;
+// SRTL_REQUIRED_MOUNTS: file work waits while any of them is down, with or without stack management.
+const requiredMounts = new RequiredMountMonitor(config.requiredMounts);
+// With stack management on, file work also waits while a stack SRTL depends on is down (docs/stack-management.md).
+const stackHelper = stackHelperFor(config.stacks);
+const stackHold = stackHelper || requiredMounts.configured
+  ? new StackHoldMonitor(database.db, stackHelper, {
+      mounts: requiredMounts,
+      onChange: (reason) => {
+        if (reason) console.warn(`Pausing scans, copies and purges: ${reason}.`);
+        else console.warn("Resuming scans, copies and purges: the storage SRTL needs is up.");
+      }
+    })
+  : null;
+// Set once the storage paths were checked with every required mount up.
+let storagePaths: DeferredUntilMountsUp | null = null;
+const storagePathsWait = "Waiting for the required mounts before checking the storage paths";
+async function fileWorkHold(options?: { fresh?: boolean }): Promise<string | null> {
+  const reason = stackHold ? await stackHold.reason(options) : null;
+  return reason ?? (storagePaths && !storagePaths.done() ? storagePathsWait : null);
+}
 async function runDataMaintenance(): Promise<void> {
   await pruneWorkerHeartbeatHistory(database.db);
   await pruneExpiredSessions(database.db);
   await pruneTerminalJobHistory(database.db, config.jobHistoryRetentionDays);
+  // Held orphans are files on the storage; with a mount down they wait for the next pass.
+  const held = await fileWorkHold();
+  if (held) {
+    console.warn(`Held orphans are not checked for expiry now: ${held}.`);
+    return;
+  }
   const expired = await expireHeldOrphans(database.db, await getJsonSetting<PathsSettings>(database.db, "paths", config.paths), Date.now(), (error, operationId) => {
     console.error(`Held orphan #${operationId} was not deleted at the end of its holding period: ${error instanceof Error ? error.message : String(error)}`);
   });
@@ -51,8 +78,14 @@ try {
   if (!workerProcessLockAcquired) {
     throw new Error("Another SRTL worker process is already active. Scale safe job slots with SRTL_WORKER_COUNT inside one worker container; do not scale the worker service.");
   }
+  // A required mount that is not up yet would look like a moved storage root, so the storage paths are only
+  // checked once every one of them is up; until then file work waits and everything else runs.
+  storagePaths = await runOnceMountsUp(requiredMounts, () => reconcileEnvironmentPaths(database.db, config.paths), {
+    onWaiting: (reason) => console.warn(`${storagePathsWait}: ${reason}.`),
+    onReady: () => console.warn("Required mounts are up; storage paths checked."),
+    onError: (error) => console.error("Storage paths could not be checked; retrying.", error)
+  });
   await runDataMaintenance();
-  await reconcileEnvironmentPaths(database.db, config.paths);
 } catch (error) {
   if (workerProcessLockAcquired) {
     await workerProcessLock.query("select pg_advisory_unlock($1)", [workerProcessLockKey]).catch(() => undefined);
@@ -67,16 +100,6 @@ const bootId = randomUUID();
 const workerId = `${workerBaseId}:${bootId}`;
 const copyTransferLimiter = new CopyTransferLimiter(config.jobConcurrency.maxActiveCopyFiles);
 const startedAt = nowIso();
-// With stack management on, file work waits while a stack SRTL depends on is down (docs/stack-management.md).
-const stackHelper = stackHelperFor(config.stacks);
-const stackHold = stackHelper
-  ? new StackHoldMonitor(database.db, stackHelper, {
-      onChange: (reason) => {
-        if (reason) console.warn(`Pausing scans, copies and purges: ${reason}.`);
-        else console.warn("Resuming scans, copies and purges: every stack SRTL depends on is up.");
-      }
-    })
-  : null;
 const backupRuntime = { databaseUrl: config.databaseUrl, defaultLocation: config.backupDir, pgBinDir: config.pgBinDir, paths: config.paths };
 const worker = new JobWorker(database.db, {
   workerId,
@@ -84,7 +107,7 @@ const worker = new JobWorker(database.db, {
   concurrency: config.jobConcurrency,
   copyTransferLimiter,
   dispatchConcurrency: config.jobConcurrency.maxRunningJobs,
-  ...(stackHold ? { stackHold: () => stackHold.reason() } : {}),
+  ...(stackHold ? { stackHold: fileWorkHold } : {}),
   // A folder belongs to a Radarr or a Sonarr instance, never both, so at most one of them answers.
   mediaExpectations: async (link) => await radarrMediaExpectation(database.db, link) ?? await sonarrMediaExpectation(database.db, link),
   copiedTitles: async (copy, titles) => {
@@ -184,7 +207,7 @@ try {
     headerBackfillTimer = setInterval(() => {
       if (shuttingDown || headerBackfillRun) return;
       // The pass reads media files, so it waits with the jobs while a storage stack is down.
-      headerBackfillRun = (stackHold ? stackHold.reason() : Promise.resolve(null))
+      headerBackfillRun = fileWorkHold()
         .then((held) => (held ? undefined : runHeaderBackfillPass(database.db)))
         .then(() => undefined)
         .catch((error: unknown) => { console.error("A file header check pass could not finish; it will be retried.", error); })
@@ -265,6 +288,7 @@ try {
   }
 } finally {
   shutdown();
+  storagePaths?.stop();
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   if (maintenanceTimer) clearInterval(maintenanceTimer);
   if (radarrTimer) clearInterval(radarrTimer);

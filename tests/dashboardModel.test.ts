@@ -12,6 +12,7 @@ import {
   reRequestStatus,
   securityStatus,
   sortDashboardStatusRows,
+  storageStatus,
   systemStatus,
   watchSyncStatus,
   type DashboardStatusRow
@@ -93,6 +94,15 @@ describe("dashboard status rows", () => {
     expect(securityStatus(page, now)).toMatchObject({ tone: "warn", value: "1 failed sign-in" });
     const account = (disabledAt: string | null, mustChangePassword: boolean) => ({ disabledAt, mustChangePassword }) as never;
     expect(accountsStatus({ accounts: [account(null, true), account(null, false), account("x", false)], activity: [] })).toMatchObject({ value: "2 accounts", detail: "1 must change password" });
+  });
+
+  it("shows a Storage line only when required mounts are set", () => {
+    const health = { worker: "ready", expectedWorkerCount: 1, readyWorkerCount: 1 };
+    expect(storageStatus(health)).toBeNull();
+    expect(storageStatus({ ...health, storage: { configured: 2, down: 0 } })).toMatchObject({ key: "storage", tone: "ok", value: "Mounts up", detail: null });
+    expect(storageStatus({ ...health, storage: { configured: 1, down: 1 } })).toMatchObject({ tone: "bad", value: "1 mount down", detail: null });
+    const checkedAt = "2026-12-01T15:00:00.000Z";
+    expect(storageStatus({ ...health, storage: { configured: 2, down: 1, mounts: [{ path: "/mnt/nas", sentinel: null, up: false, problem: "Not mounted", checkedAt }, { path: "/mnt/remote", sentinel: null, up: true, problem: null, checkedAt }] } })).toMatchObject({ tone: "bad", value: "1 mount down", detail: "/mnt/nas not mounted" });
   });
 
   it("reports the worker and host load on the System line", () => {

@@ -47,6 +47,8 @@ import { registerNowPlayingRoutes } from "./routes/nowPlayingRoutes";
 import { registerBackupRoutes } from "./routes/backupRoutes";
 import { nowPlayingStreamCount, registerStackRoutes, type StackRouteOptions } from "./routes/stackRoutes";
 import { stackHelperFor, type StackHelper } from "./lib/stackHelper";
+import { RequiredMountMonitor, runOnceMountsUp } from "./lib/requiredMounts";
+import type { RequiredMountsHealth } from "../shared/mounts";
 import { getBackupState } from "./lib/backups";
 import { authenticateRadarrWebhook } from "./lib/radarr";
 import { authenticateSonarrWebhook } from "./lib/sonarr";
@@ -92,6 +94,10 @@ export interface CreateAppOptions {
   /** Replaces the stack helper reached over its socket. Tests pass a fake. */
   stackHelper?: StackHelper | null;
   stackRouteTiming?: Pick<StackRouteOptions, "drainTimeoutMs" | "drainMinimumMs" | "drainPollMs" | "watchPollMs" | "activeStreams">;
+  /** Replaces the check of SRTL_REQUIRED_MOUNTS. Tests pass one with a fake probe. */
+  requiredMounts?: RequiredMountMonitor;
+  /** How often SRTL looks again for its required mounts before it checks the storage paths. */
+  storagePathsPollMs?: number;
 }
 
 export async function createApp(overrides: Partial<AppConfig> = {}, options: CreateAppOptions = {}): Promise<AppContext> {
@@ -101,14 +107,27 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
   configureExtraSymlinkFolders(config.extraSymlinkFolders);
   const database = await openDatabase({ databaseUrl: config.databaseUrl, migrate: config.autoMigrate, discardUnreadableCredentials: config.discardUnreadableCredentials });
   await reconcileOnboardingState(database.db);
-  await reconcileEnvironmentPaths(database.db, config.paths, {
-    allowDirectAdoptionBeforeInventory: await canAdoptEnvironmentPathsBeforeInitialScan(database.db)
-  });
+  const requiredMounts = options.requiredMounts ?? new RequiredMountMonitor(config.requiredMounts);
+  // A required mount that is not up yet would look like a moved storage root, so the paths are checked once every
+  // one is up. The web page and API serve meanwhile, so the Stacks page can start what is missing.
+  let storagePathsWaiting: string | null = null;
+  const storagePaths = await runOnceMountsUp(
+    requiredMounts,
+    async () => reconcileEnvironmentPaths(database.db, config.paths, { allowDirectAdoptionBeforeInventory: await canAdoptEnvironmentPathsBeforeInitialScan(database.db) }),
+    {
+      pollMs: options.storagePathsPollMs,
+      onWaiting: (reason) => { storagePathsWaiting = reason; },
+      onReady: () => { app.log.warn("Required mounts are up; storage paths checked."); },
+      onError: (error) => { app.log.error({ err: error }, "Storage paths could not be checked; retrying."); }
+    }
+  );
   const jobs = new JobRunner(database.db);
 
   // Each request gets a short random ID. It is logged with every line for the request and sent back to the
   // client, so a user can quote it and the matching server log entry can be found.
   const app = fastify({ logger: options.logStream ? { stream: options.logStream } : true, trustProxy: config.trustProxy, bodyLimit: defaultBodyLimitBytes, genReqId: () => randomBytes(5).toString("hex") });
+  if (storagePathsWaiting) app.log.warn(`Waiting for the required mounts before checking the storage paths: ${storagePathsWaiting}.`);
+  app.addHook("onClose", async () => storagePaths.stop());
   if (secretKey.source === "generated") {
     app.log.warn(`Created the secret key for stored credentials at ${secretKey.path}. Back it up separately from database backups: without it, saved tokens and API keys cannot be read.`);
   }
@@ -354,7 +373,19 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
     const health = await workerHealth();
     return health.ok ? health : reply.code(503).send(health);
   });
-  app.get("/api/health", { config: { rateLimit: { max: 120, timeWindow: "1 minute" } } }, async () => ({ ...(await workerHealth()), ok: true }));
+  app.get("/api/health", { config: { rateLimit: { max: 120, timeWindow: "1 minute" } } }, async (request) => {
+    const health = await workerHealth();
+    if (!requiredMounts.configured) return { ...health, ok: true };
+    const statuses = await requiredMounts.statuses();
+    const role = request.adminSession?.role;
+    const storage: RequiredMountsHealth = {
+      configured: statuses.length,
+      down: statuses.filter((status) => !status.up).length,
+      // Paths only for people who see them in Settings anyway.
+      ...(role && roleHasPermission(role, "settings.manage") ? { mounts: statuses } : {})
+    };
+    return { ...health, ok: true, storage };
+  });
   const throttle = new LoginThrottle();
   registerAuthRoutes(app, database.db, {
     sessions,
@@ -386,7 +417,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
   registerPathConfigurationRoutes(app, database.db, jobs, config.paths);
   const stackHelper = options.stackHelper !== undefined ? options.stackHelper : stackHelperFor(config.stacks);
   if (config.stacks.enabled && stackHelper) {
-    registerStackRoutes(app, database.db, { helper: stackHelper, activeStreams: () => nowPlayingStreamCount(nowPlaying), ...options.stackRouteTiming });
+    registerStackRoutes(app, database.db, { helper: stackHelper, requiredMounts, activeStreams: () => nowPlayingStreamCount(nowPlaying), ...options.stackRouteTiming });
   }
 
   const indexPath = path.join(config.webRoot, "index.html");

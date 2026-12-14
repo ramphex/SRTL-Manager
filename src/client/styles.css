@@ -9360,6 +9360,9 @@ button.danger-button:hover:not(:disabled) {
 .stack-containers { display: grid; gap: 6px; list-style: none; margin: 0; padding: 0; }
 .stack-containers li { align-items: center; display: flex; flex-wrap: wrap; gap: 6px 8px; min-width: 0; }
 .stack-container-name { color: var(--text-strong); font-weight: 600; min-width: 90px; }
+.stack-mounts { display: grid; gap: 4px; list-style: none; margin: 6px 0 0; padding: 0; }
+.stack-mounts li { align-items: center; display: flex; flex-wrap: wrap; font-size: 12px; gap: 4px 8px; min-width: 0; }
+.stack-mount-path { color: var(--muted); font-family: var(--mono, ui-monospace, monospace); overflow-wrap: anywhere; }
 .stack-image { align-items: center; color: var(--muted); display: inline-flex; flex-wrap: wrap; font-size: 12px; gap: 6px; min-width: 0; }
 .stack-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
 .stack-actions button { font-size: 12px; min-height: 30px; padding: 4px 10px; }

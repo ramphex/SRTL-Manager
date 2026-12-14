@@ -210,6 +210,8 @@ export interface JobContext {
   withLeaseDb<T>(action: (db: DbExecutor) => Promise<T>): Promise<T>;
   finishCompleted(action: (db: DbExecutor) => Promise<void>): Promise<boolean>;
   finishCompletedIsolated(action: (db: DbExecutor) => Promise<void>): Promise<boolean>;
+  /** Checks the storage again, uncached, and pauses the job (requeued, not failed) when a stack or mount it needs is down. */
+  confirmStorageUp?(): Promise<void>;
 }
 
 export interface JobListOptions {
@@ -244,8 +246,9 @@ export interface JobWorkerOptions {
   // How a purge waits before it looks for another copy at a path it just deleted. Tests swap it.
   purgeSettleWait?: (ms: number, signal: AbortSignal) => Promise<void>;
   // Why file work must wait now, or null. While it gives a reason, jobs that read or change library files are
-  // not claimed and running ones are paused and requeued (stack management; see stackHeldJobTypes).
-  stackHold?: () => Promise<string | null>;
+  // not claimed and running ones are paused and requeued (required mounts and stack management; see
+  // stackHeldJobTypes). `fresh` asks without any cached answer.
+  stackHold?: (options?: { fresh?: boolean }) => Promise<string | null>;
 }
 
 const maxDeleteRoundsText = String(maxDeleteRounds);
@@ -3521,10 +3524,10 @@ export class JobWorker {
   }
 
   /** The reason file work waits for a stack, or null. A failing check holds, the safe reading. */
-  private async stackHoldReason(): Promise<string | null> {
+  private async stackHoldReason(options?: { fresh?: boolean }): Promise<string | null> {
     if (!this.stackHold) return null;
     try {
-      return await this.stackHold();
+      return await this.stackHold(options);
     } catch (error: unknown) {
       this.logger.warn(`SRTL worker ${this.workerId} could not check whether its storage stacks are up: ${errorMessage(error)}`);
       return "SRTL could not check whether its storage stacks are up";
@@ -4007,7 +4010,16 @@ export class JobWorker {
       withLease,
       withLeaseDb,
       finishCompleted,
-      finishCompletedIsolated
+      finishCompletedIsolated,
+      confirmStorageUp: async () => {
+        if (!watchesStackHold) return;
+        const reason = await this.stackHoldReason({ fresh: true });
+        if (!reason) return;
+        if (!stackPauseReason) stackPauseReason = reason;
+        const pause = new StackHoldPauseError(stackPauseReason);
+        if (!abortController.signal.aborted) abortController.abort(pause);
+        throw pause;
+      }
     };
 
     try {
@@ -4505,6 +4517,9 @@ export class JobWorker {
       const completionEvent = isTitleRescan
         ? "Targeted title rescan reconciled symlinks"
         : "Manual inventory scan indexed library links and storage files";
+      // A mount that dropped since the last look would make everything under it read as missing: look once more,
+      // uncached, before anything is written. A pause here requeues the scan and writes nothing.
+      await ctx.confirmStorageUp?.();
       const finalized = await ctx.finishCompleted(async (leaseDb) => {
         if (ctx.signal.aborted) throw (ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error("Scan indexing was cancelled"));
         const inventory = await persistScanResult(leaseDb, result, jobId, async () => ctx.signal.aborted, {
@@ -4542,6 +4557,14 @@ export class JobWorker {
       await ctx.event("warn", "Scan cancelled before inventory results were written");
     } catch (error: unknown) {
       if (error instanceof LeaseLostError || (error instanceof Error && error.name === "LeaseLostError")) throw error;
+      // Paused for storage that went down: nothing failed, and the job is requeued to run again.
+      const pause = error instanceof StackHoldPauseError ? error : ctx.signal.reason instanceof StackHoldPauseError ? ctx.signal.reason : null;
+      if (pause) {
+        await ctx.withLeaseDb(async (leaseDb) => {
+          await leaseDb.update(schema.scanRuns).set({ status: "cancelled", finishedAt: nowIso(), errorMessage: pause.message }).where(eq(schema.scanRuns.id, scanRun.id));
+        });
+        throw pause;
+      }
       if (await ctx.isCancelled()) {
         await ctx.withLeaseDb(async (leaseDb) => {
           await leaseDb.update(schema.scanRuns).set({ status: "cancelled", finishedAt: nowIso(), errorMessage: "Job terminated" }).where(eq(schema.scanRuns.id, scanRun.id));

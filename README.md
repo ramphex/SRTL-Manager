@@ -21,6 +21,7 @@ SRTL Manager is a local-first web app for inventorying and maintaining a symlink
 - Optional watch sync between Plex and Jellyfin: watched state and resume positions per user pair, one way or both ways, matched by exact SRTL path. See the [watch sync guide](docs/watch-sync.md).
 - Live Now Playing for connected Plex, Jellyfin and Dupelix servers: every stream with its play method, quality and SRTL storage source, next to the host's load. See the [Now Playing guide](docs/now-playing.md).
 - Optional stack management: status, start, stop, restart and update of the host's Docker Compose stacks, an ordered start and stop, and the boot order, through a small root helper instead of the Docker socket. Scans, copies and purges pause while a stack SRTL depends on is down. See [stack management](docs/stack-management.md).
+- Required mounts: with `SRTL_REQUIRED_MOUNTS`, scans, copies and purges wait while a storage mount is down, checked in a way a hung mount cannot block. See [required mounts](docs/required-mounts.md).
 - Postgres-backed API and worker services in a hardened container stack.
 - Dark, light, and system themes with responsive administration views.
 
@@ -56,6 +57,7 @@ Copy `.env.example` to `.env`, then edit these deployment values before starting
 - `SYMLINK_DIR`: the existing absolute path containing the managed symlinks.
 - `SRTL_LOCATION_1_PATH` and `SRTL_LOCATION_2_PATH`: existing absolute storage paths. Their friendly names are set during onboarding and can be changed later in Settings > Library.
 - `SRTL_POSTGRES_PASSWORD`: a database password you must set before Compose will start.
+- `SRTL_REQUIRED_MOUNTS` (optional): mounts SRTL's file work waits for, such as `/mnt/storage/nas,/mnt/storage/remote:library`. See [required mounts](docs/required-mounts.md).
 - `SRTL_EXTRA_SYMLINK_DIRS` (optional): folders of symlinks kept by other tools, checked before an orphan purge. Each also needs a read-only mount. See [Symlinks kept by other tools](docs/orphan-review.md#symlinks-kept-by-other-tools).
 - `SRTL_BACKUP_HOST_PATH`: the folder for scheduled database backups, outside your media roots and owned by `SRTL_UID`. Create it first, or Docker creates it as root and Settings > Backups will say it cannot be written. See [Database backups](docs/backups.md).
 - `SRTL_GEOIP_HOST_PATH`: the folder where SRTL keeps weekly updates of the GeoLite2 City database that places Now Playing clients, owned by `SRTL_UID`. The database itself comes with SRTL; no MaxMind account is needed. See [Now Playing](docs/now-playing.md#geolite2-city-database).

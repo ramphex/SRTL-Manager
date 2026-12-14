@@ -44,6 +44,7 @@ export interface EnvSettings {
   SRTL_STACKS?: string;
   SRTL_STACK_HELPER_SOCKET?: string;
   SRTL_STACK_HELPER_SECRET_FILE?: string;
+  SRTL_REQUIRED_MOUNTS?: string;
 }
 
 const supportedKeys = [
@@ -89,7 +90,8 @@ const supportedKeys = [
   "SRTL_OUTBOUND_ALLOW_CIDRS",
   "SRTL_STACKS",
   "SRTL_STACK_HELPER_SOCKET",
-  "SRTL_STACK_HELPER_SECRET_FILE"
+  "SRTL_STACK_HELPER_SECRET_FILE",
+  "SRTL_REQUIRED_MOUNTS"
 ] as const;
 
 export function parseEnvFile(content: string): EnvSettings {

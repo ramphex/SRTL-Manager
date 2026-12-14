@@ -369,7 +369,7 @@ describe.skipIf(!hasPython)("srtl-stack-helper over its socket", () => {
     try {
       const page = await waitForOperation(harness, (await harness.client.orderedStart()).id!);
       expect(page.state).toBe("failed");
-      expect(page.lines.map((line) => line.text)).toContain("stopped at Remote mount. Left down: Media server, SRTL Manager");
+      expect(page.lines.map((line) => line.text)).toContain("stopped at Remote mount. Left down: Media server");
       expect((await changingCalls(harness)).filter((call) => call.endsWith("@media"))).toEqual([]);
     } finally {
       await writeState(harness, (state) => {
@@ -378,6 +378,41 @@ describe.skipIf(!hasPython)("srtl-stack-helper over its socket", () => {
         state.stacks[harness.dirs.media]!.containers[0]!.status = "running";
       });
     }
+  });
+
+  it("starts SRTL first, depending on nothing, even when a gate never comes up", async () => {
+    await fs.rm(harness.callsPath, { force: true });
+    await writeState(harness, (state) => {
+      for (const item of state.stacks[harness.dirs.srtl]!.containers) if (item.service !== "migrate") item.status = "exited";
+      state.stacks[harness.dirs.remote]!.containers[0]!.status = "exited";
+      state.stacks[harness.dirs.remote]!.fail = "start";
+      state.stacks[harness.dirs.media]!.containers[0]!.status = "exited";
+    });
+    try {
+      const page = await waitForOperation(harness, (await harness.client.orderedStart()).id!);
+      const lines = page.lines.map((line) => line.text);
+      expect(page.state).toBe("failed");
+      expect(lines).toContain("starting first: SRTL Manager");
+      expect(lines.indexOf("starting first: SRTL Manager")).toBeLessThan(lines.findIndex((line) => line.startsWith("Remote mount: begin")));
+      expect(lines).toContain("stopped at Remote mount. Left down: Media server");
+      const calls = await changingCalls(harness);
+      expect(calls[0]).toBe("compose --progress plain start @srtl");
+      expect(calls.filter((call) => call.endsWith("@media"))).toEqual([]);
+      expect((await harness.client.status()).stacks.find((stack) => stack.name === "srtl")?.state).toBe("up");
+    } finally {
+      await writeState(harness, (state) => {
+        for (const item of state.stacks[harness.dirs.srtl]!.containers) if (item.service !== "migrate") item.status = "running";
+        delete state.stacks[harness.dirs.remote]!.fail;
+        state.stacks[harness.dirs.remote]!.containers[0]!.status = "running";
+        state.stacks[harness.dirs.media]!.containers[0]!.status = "running";
+      });
+    }
+  });
+
+  it("reports each stack's mount check paths", async () => {
+    const status = await harness.client.status();
+    expect(Object.fromEntries(status.stacks.map((stack) => [stack.name, stack.mounts]))).toMatchObject({ media: [], srtl: [] });
+    expect(status.stacks.find((stack) => stack.name === "remote")?.mounts?.length).toBeGreaterThan(0);
   });
 
   it("keeps the boot settings, which the command line reads too", async () => {

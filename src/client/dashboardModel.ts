@@ -1,3 +1,4 @@
+import type { RequiredMountsHealth } from "../shared/mounts";
 import type { AccountList, SecurityEventPage } from "../shared/auth";
 import type { BackupState } from "../shared/backups";
 import type { NowPlayingHostSample, NowPlayingServerState } from "../shared/nowPlaying";
@@ -24,7 +25,7 @@ export interface DashboardStatusRow {
   detail: string | null;
 }
 
-export type DashboardStatusKey = "jobs" | "arr" | "reRequests" | "mediaServers" | "watchSync" | "backups" | "accounts" | "security" | "system";
+export type DashboardStatusKey = "jobs" | "arr" | "reRequests" | "mediaServers" | "watchSync" | "backups" | "accounts" | "security" | "storage" | "system";
 export type DashboardActionKey = "scan" | "audit" | "watchSync" | "backup";
 
 /** The permission each Status row needs. It matches the permission of the endpoint the row reads. */
@@ -37,6 +38,7 @@ export const dashboardStatusPermissions: Record<DashboardStatusKey, Permission> 
   backups: "settings.manage",
   accounts: "moderators.manage",
   security: "activity.view",
+  storage: "library.view",
   system: "library.view"
 };
 
@@ -218,6 +220,22 @@ export interface DashboardHealth {
   worker: "ready" | "stale" | "not_started" | string;
   expectedWorkerCount: number;
   readyWorkerCount: number;
+  /** Only when SRTL_REQUIRED_MOUNTS lists any. */
+  storage?: RequiredMountsHealth;
+}
+
+/** SRTL's required mounts: one row, shown only when some are configured. */
+export function storageStatus(health: DashboardHealth | undefined): DashboardStatusRow | null {
+  const storage = health?.storage;
+  if (!storage || storage.configured === 0) return null;
+  const down = storage.mounts?.filter((mount) => !mount.up) ?? [];
+  return {
+    key: "storage",
+    label: "Storage",
+    tone: storage.down > 0 ? "bad" : "ok",
+    value: storage.down > 0 ? `${storage.down} ${storage.down === 1 ? "mount" : "mounts"} down` : storage.configured === 1 ? "Mount up" : "Mounts up",
+    detail: down.length > 0 ? down.map((mount) => `${mount.path} ${(mount.problem ?? "down").toLowerCase()}`).join(", ") : null
+  };
 }
 
 export function systemStatus(health: DashboardHealth | undefined, sample: NowPlayingHostSample | undefined): DashboardStatusRow | null {

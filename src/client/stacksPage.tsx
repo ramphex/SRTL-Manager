@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpCircle, Boxes, CircleAlert, LoaderCircle, Play, Power, RefreshCw, RotateCcw, Square, TriangleAlert, X } from "lucide-react";
 import type { StackAction, StackContainer, StackImpact, StackOperationPage, StackOperationSummary, StackRecord, StacksState, StackState } from "../shared/stacks";
 import { stackOperationLabels } from "../shared/stacks";
+import type { RequiredMountStatus } from "../shared/mounts";
 import { api, request } from "./api";
 import { Panel } from "./App";
 import { formatDate, formatTime, useModalLifecycle, useUserPreferences } from "./appShared";
@@ -39,7 +40,22 @@ function ImageCell({ container }: { container: StackContainer }) {
   );
 }
 
-function StackRow({ stack, busy, onAction }: { stack: StackRecord; busy: boolean; onAction: (action: StackAction, stack: StackRecord) => void }) {
+/** SRTL's required mounts, each with a short up or down label. */
+function MountList({ mounts, label }: { mounts: RequiredMountStatus[]; label: string }) {
+  if (mounts.length === 0) return null;
+  return (
+    <ul className="stack-mounts" aria-label={label}>
+      {mounts.map((mount) => (
+        <li key={mount.path}>
+          <span className="stack-mount-path">{mount.sentinel ? `${mount.path}/${mount.sentinel}` : mount.path}</span>
+          <span className={`pill ${mount.up ? "pill-completed" : "pill-failed"}`}>{mount.up ? "Up" : mount.problem ?? "Down"}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function StackRow({ stack, mounts, busy, onAction }: { stack: StackRecord; mounts: RequiredMountStatus[]; busy: boolean; onAction: (action: StackAction, stack: StackRecord) => void }) {
   const newer = stack.containers.some((container) => container.newerImage);
   const actions: Array<{ action: StackAction; icon: typeof Play; show: boolean }> = [
     { action: "start", icon: Play, show: stack.state !== "up" },
@@ -51,8 +67,9 @@ function StackRow({ stack, busy, onAction }: { stack: StackRecord; busy: boolean
     <tr>
       <td>
         <strong className="stack-name">{stack.label}</strong>
-        <small>{[stack.kind === "systemd" ? "System service" : null, stack.gate ? "Starts first" : null, stack.self ? "Runs SRTL" : null, stack.srtlDepends ? "SRTL storage" : null].filter(Boolean).join(" · ")}</small>
+        <small>{[stack.kind === "systemd" ? "System service" : null, stack.gate ? "Starts first" : null, stack.self ? "Runs SRTL" : null, stack.srtlDepends || mounts.length > 0 ? "SRTL storage" : null].filter(Boolean).join(" · ")}</small>
         {stack.problem ? <small className="stack-problem">{stack.problem}</small> : null}
+        <MountList mounts={mounts} label={`Mounts of ${stack.label}`} />
       </td>
       <td><span className={`pill ${stateTones[stack.state]}`}>{stateLabels[stack.state]}</span></td>
       <td>
@@ -318,6 +335,8 @@ export function StacksPage() {
   const status = state?.status ?? null;
   const busy = Boolean(status?.operation) || checkUpdates.isPending;
   const hold = state?.hold;
+  const stackNames = new Set(status?.stacks.map((stack) => stack.name) ?? []);
+  const looseMounts = (state?.mounts ?? []).filter((mount) => !mount.stack || !stackNames.has(mount.stack));
 
   return (
     <div className="page-stack">
@@ -353,6 +372,12 @@ export function StacksPage() {
           {hold?.held ? (
             <p className="verification-disabled-warning backup-alert" role="status"><TriangleAlert size={15} aria-hidden="true" /> <span>Scans, copies and purges are paused: {hold.reason}.</span></p>
           ) : null}
+          {looseMounts.length > 0 ? (
+            <section className="advanced-settings-section" aria-labelledby="stack-mounts-title">
+              <div className="advanced-settings-heading"><div><h3 id="stack-mounts-title">Required mounts</h3></div></div>
+              <MountList mounts={looseMounts} label="Required mounts" />
+            </section>
+          ) : null}
           {checkUpdates.error ? <p className="panel-message action-error" role="alert">{checkUpdates.error.message}</p> : null}
           {status && !status.docker ? <p className="panel-message action-error" role="alert">Docker is not answering on the host.</p> : null}
 
@@ -386,7 +411,7 @@ export function StacksPage() {
                   </thead>
                   <tbody>
                     {status.stacks.map((stack) => (
-                      <StackRow key={stack.name} stack={stack} busy={busy} onAction={(action, target) => setPending({ kind: "stack", action, stack: target })} />
+                      <StackRow key={stack.name} stack={stack} mounts={(state?.mounts ?? []).filter((mount) => mount.stack === stack.name)} busy={busy} onAction={(action, target) => setPending({ kind: "stack", action, stack: target })} />
                     ))}
                   </tbody>
                 </table>

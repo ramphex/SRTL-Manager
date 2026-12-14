@@ -4,6 +4,7 @@ import path from "node:path";
 import type { PathsSettings } from "../shared/types";
 import { mergeEnvSettings, readEnvFile, readProcessEnvSettings } from "./lib/env";
 import { parseExtraSymlinkFolders } from "./lib/extraSymlinkFolders";
+import { parseRequiredMounts, type RequiredMount } from "./lib/requiredMounts";
 import { isValidSetupToken } from "./setupToken";
 import { parseOutboundPolicy, type OutboundPolicy } from "./lib/outboundPolicy";
 import type { SecretKeyOptions } from "./lib/secretBox";
@@ -51,6 +52,8 @@ export interface AppConfig {
   geoipDir: string;
   /** The Stacks page and its host helper (SRTL_STACKS). Off by default. */
   stacks: StackSettings;
+  /** Mounts SRTL's file work waits for (SRTL_REQUIRED_MOUNTS). Empty by default. */
+  requiredMounts: RequiredMount[];
 }
 
 export interface StackSettings {
@@ -357,6 +360,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     dataDir,
     databaseUrl,
     stacks,
+    requiredMounts: overrides.requiredMounts ?? parseRequiredMounts(process.env.SRTL_REQUIRED_MOUNTS ?? envFile.SRTL_REQUIRED_MOUNTS),
     backupDir,
     pgBinDir,
     geoipDir,

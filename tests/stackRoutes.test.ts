@@ -124,7 +124,7 @@ describe("stack routes", () => {
   it("say when the helper is not set up, and hold nothing", async () => {
     const h = await setup();
     h.helper.failWith = new StackHelperError("not_configured", "The stack helper is not set up on this server");
-    expect((await call(h, "GET", "/api/stacks")).json()).toEqual({ configured: false, problem: "not_configured", message: "The stack helper is not set up on this server", status: null, hold: { held: false, reason: null } });
+    expect((await call(h, "GET", "/api/stacks")).json()).toEqual({ configured: false, problem: "not_configured", message: "The stack helper is not set up on this server", status: null, hold: { held: false, reason: null }, mounts: [] });
   });
 
   it("say when the helper does not answer, and hold file work", async () => {

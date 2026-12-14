@@ -21,8 +21,8 @@ with the same actions.
 - **Start, stop, restart, update.** Per stack. Update pulls the stack's images,
   runs `docker compose up -d`, and waits for health. Start, stop and restart never
   pull or recreate anything.
-- **Ordered start and stop.** Start brings the gates up one by one (see
-  [Order](#order)), then starts everything else together. Stop goes in reverse
+- **Ordered start and stop.** Start brings SRTL's own stack up first, then the
+  gates one by one (see [Order](#order)), then everything else together. Stop goes in reverse
   and leaves SRTL's own stack, and any stack marked `down_all = false`, running.
 - **Boot.**
   - **Auto-start:** on by default. With it off, a boot starts only SRTL and its
@@ -31,7 +31,9 @@ with the same actions.
     hold.
 - **Pause.** While a stack SRTL depends on is down, or is about to be stopped,
   restarted or updated, SRTL pauses its scans, audits, copies, purges and
-  restores. A missing mount is then never read as missing files.
+  restores. A missing mount is then never read as missing files. SRTL also
+  checks its [required mounts](required-mounts.md) itself, and shows each one
+  next to the stack that provides it.
 
 The helper runs one action at a time for the whole host. A second request, from
 the page or the command line, is refused as busy.
@@ -40,6 +42,10 @@ the page or the command line, is refused as busy.
 
 The helper reads the stacks in file order.
 
+- **SRTL's own stack** (`self = true`) starts first, wherever it is in the file.
+  It depends on nothing, and nothing waits for it: SRTL pauses its own file work
+  until its [required mounts](required-mounts.md) are up. Its page is then there
+  to start whatever does not come up.
 - **Gates** (`gate = true`) start on their own, one after the other. Nothing later
   starts until the gate is up. If a gate never comes up, the stacks after it stay
   down.
@@ -59,7 +65,9 @@ line also creates containers that are missing (`up -d --no-recreate --pull never
 ## The pause
 
 SRTL marks the stacks it depends on with `srtl_depends = true`. Mark the stacks
-that provide your library roots: the NAS mount, a remote mount, and so on.
+that provide your library roots: the NAS mount, a remote mount, and so on. A
+stack whose mount checks cover one of SRTL's
+[required mounts](required-mounts.md) counts too.
 
 - **Before SRTL stops, restarts or updates such a stack,** or stops everything, it
   first records a pause. It then waits until running file work has stepped back:
@@ -74,7 +82,9 @@ that provide your library roots: the NAS mount, a remote mount, and so on.
   stopped.
 - **If the helper is installed but does not answer,** SRTL cannot tell whether
   its storage is up, so it pauses too.
-- **If the helper was never set up** (no socket), nothing is paused.
+- **If the helper was never set up** (no socket), nothing is paused for it.
+- **While a required mount is down,** SRTL pauses the same way, from its own
+  check, with or without the helper. See [Required mounts](required-mounts.md).
 
 Paused job types:
 
@@ -151,7 +161,9 @@ are in [`host/stack-helper/`](../host/stack-helper/) in this repository.
    Apply it with `docker compose up -d`. **Stacks** appears in the sidebar for
    owners and admins.
 
-   The worker needs the socket too: it is what pauses file work.
+   The worker needs the socket too: it pauses file work while a stack is down.
+   Set [`SRTL_REQUIRED_MOUNTS`](required-mounts.md) as well, so SRTL checks the
+   mounts themselves.
 
 5. Optional: let the helper start the stacks at boot. Docker must then stop
    starting containers by itself, or it starts them all at once before the
@@ -168,9 +180,10 @@ are in [`host/stack-helper/`](../host/stack-helper/) in this repository.
    match your distribution's `docker.service`, with `--restart=false` added.
    A container that crashes is still restarted by its restart policy.
 
-   If SRTL's own Compose file makes the `api` wait for the storage mounts, the
-   page cannot load while those mounts are down, and with auto-start off they
-   stay down. Keep any such wait on the `worker` only.
+   SRTL starts first, before its mounts, so its containers must see a mount
+   that appears later, and neither `api` nor `worker` may wait for the mounts
+   in its `command`. See
+   [Mounts that come up after SRTL](required-mounts.md#mounts-that-come-up-after-srtl).
 
 ### Uninstall
 
@@ -221,7 +234,7 @@ error, not a silent default. See
 | `unit` | `systemd` only: the unit name. |
 | `gate` | Start on its own, in order, before anything later. |
 | `srtl_depends` | SRTL pauses file work while this is not up. |
-| `self` | The stack SRTL runs in. It starts even with auto-start off. SRTL can restart and update it but never stop it, and an ordered stop leaves it running. |
+| `self` | The stack SRTL runs in, with its database. It starts first, and it is the only stack that starts with auto-start off or a held boot. SRTL can restart and update it but never stop it, and an ordered stop leaves it running. |
 | `down_all` | `false` leaves it running on an ordered stop. Default `true`. |
 | `health` | `healthy` (default) or `running`: ignore container health checks. |
 | `url` | An `http` or `https` address that must answer 200. |

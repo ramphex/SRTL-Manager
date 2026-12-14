@@ -12,6 +12,7 @@ import type { NowPlayingHub } from "../lib/nowPlaying/hub";
 import { recordSecurityEvent } from "../securityEvents";
 import { stackActions, stackHeldJobTypes, stackOperationLabels, type StackAction, type StackHelperStatus, type StackImpact, type StackOperationSummary, type StacksState } from "../../shared/stacks";
 import type { JobType } from "../../shared/types";
+import { stackForMount, type RequiredMountMonitor } from "../lib/requiredMounts";
 
 /** Every route of the feature sits under this prefix, so a reverse proxy can refuse all of them with one rule. */
 export const stacksRoutePrefix = "/api/stacks";
@@ -29,6 +30,8 @@ const actionRateLimit = { rateLimit: { max: 10, timeWindow: "1 minute" } };
 
 export interface StackRouteOptions {
   helper: StackHelper;
+  /** SRTL_REQUIRED_MOUNTS, shown next to the stack that holds each one. */
+  requiredMounts?: RequiredMountMonitor;
   /** Active Now Playing streams, or null when the media servers did not answer in time. */
   activeStreams: () => Promise<number | null>;
   /** How long SRTL waits for its running file work to pause before a stack it depends on goes down. */
@@ -80,7 +83,11 @@ async function runningHeldJobs(db: Db, now = Date.now()): Promise<Array<{ id: nu
 }
 
 export function registerStackRoutes(app: FastifyInstance, db: Db, options: StackRouteOptions): void {
-  const { helper } = options;
+  const { helper, requiredMounts } = options;
+  const requiredMountPaths = requiredMounts?.mounts.map((mount) => mount.path) ?? [];
+  /** SRTL needs this stack up: marked so in the helper's config, or its mount checks cover a required mount. */
+  const srtlNeeds = (stack: StackHelperStatus["stacks"][number]) =>
+    stack.srtlDepends || requiredMountPaths.some((mountPath) => stackForMount(mountPath, [stack]) !== null);
   const drainTimeoutMs = options.drainTimeoutMs ?? 90_000;
   const drainPollMs = options.drainPollMs ?? 500;
   const drainMinimumMs = options.drainMinimumMs ?? 2_500;
@@ -173,11 +180,24 @@ export function registerStackRoutes(app: FastifyInstance, db: Db, options: Stack
       problem = error.problem;
       message = error.message;
     }
-    const hold = await evaluateStackHold(db, helper, async () => {
-      if (status) return status;
-      throw new StackHelperError(problem ?? "unreachable", message ?? "");
-    });
-    return { configured: problem !== "not_configured", problem, message, status, hold };
+    const hold = await evaluateStackHold(
+      db,
+      helper,
+      async () => {
+        if (status) return status;
+        throw new StackHelperError(problem ?? "unreachable", message ?? "");
+      },
+      requiredMounts
+    );
+    const mounts = (await requiredMounts?.statuses()) ?? [];
+    return {
+      configured: problem !== "not_configured",
+      problem,
+      message,
+      status,
+      hold,
+      mounts: mounts.map((mount) => ({ ...mount, stack: status ? stackForMount(mount.path, status.stacks) : null }))
+    };
   });
 
   app.get(`${stacksRoutePrefix}/impact`, async (_request, reply): Promise<StackImpact> => {
@@ -213,7 +233,7 @@ export function registerStackRoutes(app: FastifyInstance, db: Db, options: Stack
     const stack = status.stacks.find((item) => item.name === name);
     if (!stack) throw new AppError("No stack has that name.", 404, { code: "unknown_stack" });
     if (status.operation) throw new AppError("Another stack action is running. Wait for it to finish.", 409, { code: "busy" });
-    const takesStorageDown = stack.srtlDepends && action !== "start";
+    const takesStorageDown = srtlNeeds(stack) && action !== "start";
     if (takesStorageDown) await pauseFileWork(stack.label, stack.name, action);
     let operation: StackOperationSummary;
     try {
@@ -237,7 +257,7 @@ export function registerStackRoutes(app: FastifyInstance, db: Db, options: Stack
       if (!(await confirmPassword(request, reply, password, `stacks.${action}`))) return reply;
       const status = await loadStatus();
       if (status.operation) throw new AppError("Another stack action is running. Wait for it to finish.", 409, { code: "busy" });
-      const takesStorageDown = action === "down-all" && status.stacks.some((stack) => stack.srtlDepends && stack.downAll);
+      const takesStorageDown = action === "down-all" && status.stacks.some((stack) => srtlNeeds(stack) && stack.downAll);
       if (takesStorageDown) await pauseFileWork("every stack", null, action);
       let operation: StackOperationSummary;
       try {

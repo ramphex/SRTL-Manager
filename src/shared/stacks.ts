@@ -1,4 +1,5 @@
 import type { JobType } from "./types";
+import type { RequiredMountStatus } from "./mounts";
 
 /** What srtl-stack-helper reports for one container, or for the unit of a systemd stack. */
 export interface StackContainer {
@@ -32,6 +33,8 @@ export interface StackRecord {
   state: StackState;
   problem: string | null;
   containers: StackContainer[];
+  /** The paths the helper's mount checks for this stack look at. Missing from helpers before 1.1. */
+  mounts?: string[];
 }
 
 export type StackOperationAction = "start" | "stop" | "restart" | "update" | "up-all" | "down-all" | "boot" | "unknown";
@@ -82,6 +85,8 @@ export interface StacksState {
   message: string | null;
   status: StackHelperStatus | null;
   hold: StackHoldState;
+  /** SRTL's required mounts (SRTL_REQUIRED_MOUNTS), each with the stack that holds it when the helper says. */
+  mounts: RequiredMountStatus[];
 }
 
 /** What would be interrupted by stopping, restarting or updating a stack. */

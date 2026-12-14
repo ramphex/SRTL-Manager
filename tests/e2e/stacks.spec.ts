@@ -28,6 +28,7 @@ function state(overrides: Partial<StacksState> = {}): StacksState {
     problem: null,
     message: null,
     hold: { held: false, reason: null },
+    mounts: [],
     status: {
       helperVersion: "1",
       docker: true,
@@ -112,6 +113,27 @@ test("lists stacks with their containers, images and boot settings", async ({ pa
   await expect(page.getByRole("checkbox", { name: /Hold the next boot/ })).not.toBeChecked();
 });
 
+test("shows each required mount next to its stack, and the rest on their own", async ({ page }) => {
+  await mockApi(page, {
+    stacks: state({
+      hold: { held: true, reason: "Storage mount /mnt/remote is down (library is empty)" },
+      mounts: [
+        { path: "/mnt/remote", sentinel: "library", up: false, problem: "library is empty", checkedAt: now, stack: "remote" },
+        { path: "/srv/extra", sentinel: null, up: true, problem: null, checkedAt: now, stack: null }
+      ]
+    })
+  });
+  await page.goto(`${baseUrl}/stacks`);
+  const remoteMounts = page.getByRole("list", { name: "Mounts of Remote mount" });
+  await expect(remoteMounts.getByText("/mnt/remote/library")).toBeVisible();
+  await expect(remoteMounts.getByText("library is empty")).toBeVisible();
+  const loose = page.getByRole("list", { name: "Required mounts" });
+  await expect(loose.getByText("/srv/extra")).toBeVisible();
+  await expect(loose.getByText("Up")).toBeVisible();
+  await expect(page.getByText(/Scans, copies and purges are paused: Storage mount \/mnt\/remote is down/)).toBeVisible();
+  await expect(page.getByRole("table", { name: "Stacks" }).locator("tbody tr").filter({ hasText: "Remote mount" }).getByRole("button", { name: "Restart" })).toBeVisible();
+});
+
 test("asks for the password, warns about running work, and follows the action", async ({ page }) => {
   const posts = await mockApi(page, { impact: { runningCopies: 2, pausedJobs: [{ id: 1, type: "copy" }, { id: 2, type: "copy" }, { id: 3, type: "scan" }], activeStreams: 1 } });
   await page.goto(`${baseUrl}/stacks`);
@@ -152,7 +174,7 @@ test("starting a stack needs the password but warns about nothing", async ({ pag
 });
 
 test("shows the pause and a helper that does not answer", async ({ page }) => {
-  await mockApi(page, { stacks: { configured: true, problem: "unreachable", message: "The stack helper did not answer.", status: null, hold: { held: true, reason: "The stack helper is not answering, so SRTL cannot tell whether its storage is up" } } });
+  await mockApi(page, { stacks: { configured: true, problem: "unreachable", message: "The stack helper did not answer.", status: null, mounts: [], hold: { held: true, reason: "The stack helper is not answering, so SRTL cannot tell whether its storage is up" } } });
   await page.goto(`${baseUrl}/stacks`);
   await expect(page.getByText("The stack helper did not answer.")).toBeVisible();
   await expect(page.getByText(/Scans, copies and purges are paused: The stack helper is not answering/)).toBeVisible();
@@ -160,7 +182,7 @@ test("shows the pause and a helper that does not answer", async ({ page }) => {
 });
 
 test("says when the helper is not set up", async ({ page }) => {
-  await mockApi(page, { stacks: { configured: false, problem: "not_configured", message: null, status: null, hold: { held: false, reason: null } } });
+  await mockApi(page, { stacks: { configured: false, problem: "not_configured", message: null, status: null, mounts: [], hold: { held: false, reason: null } } });
   await page.goto(`${baseUrl}/stacks`);
   await expect(page.getByText("The stack helper is not set up on this server.")).toBeVisible();
 });
