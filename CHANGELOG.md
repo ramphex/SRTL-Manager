@@ -4,6 +4,10 @@ All notable changes are documented here. The project follows Semantic Versioning
 
 ## [Unreleased]
 
+## [0.1.6-beta.6] - 2026-12-14
+
+SRTL can optionally manage the Docker stacks on its host from a new Stacks page, and pauses file work while a stack or a required mount it depends on is down. Browsers stay signed in longer by default. Both new features are off until set up. There is no database migration.
+
 ### Added
 
 - **Stack management (optional, off by default).** A Stacks page for owners and admins shows each Docker Compose stack on the host. It lists the containers, whether they run and are healthy, their image, and whether a newer image is out. It can start, stop, restart or update a stack, with live progress and health after an update. It can also start or stop the whole set in order, and set whether the stacks start at boot, or hold only the next boot. Every action asks for the password again. The page warns about running copies and active streams first. The work is done by `srtl-stack-helper`, a small root helper on the host that SRTL reaches over a Unix socket with a shared secret. SRTL never gets the Docker socket, and the helper acts only on the stacks in its own config. The helper also starts the stacks in order at boot (SRTL and its database first, then the mounts, then everything else together) and has a command line with the same actions. The page also shows each stack's recent logs, with a container picker, a refresh button and an optional auto-refresh, and CPU and memory per container and per stack, with the host's memory and swap at the top. Reading logs and figures needs no password. Turn it on with `SRTL_STACKS=true`. All routes sit under `/api/stacks`, so a reverse proxy can block them. See [Stack management](docs/stack-management.md).
@@ -13,6 +17,13 @@ All notable changes are documented here. The project follows Semantic Versioning
 ### Changed
 
 - **Staying signed in.** A browser is now signed out after 7 days without activity instead of 12 hours, and 30 days after sign-in instead of 14. Installs that set `SRTL_SESSION_IDLE_HOURS` or `SRTL_SESSION_MAX_AGE_DAYS` keep their own values.
+- **Recent jobs shows 25 rows at a time.** A folded run of repeated jobs counts as one row.
+- **Now Playing player names.** A card leaves the player's name off when it only repeats the app, such as an Apple TV app on an Apple TV; the hover still shows the device and platform.
+- **Dupelix client builds.** When a Dupelix app sends its build number, Now Playing shows it after the version.
+
+### Upgrade notes
+
+Upgrading from 0.1.6-beta.5 is an image change only: there is no database migration and no settings in `.env` need to change. Stack management stays off unless `SRTL_STACKS=true` is set and the host helper is installed, and required mounts are checked only when `SRTL_REQUIRED_MOUNTS` is set. Installs whose `api` and `worker` wait for their mounts in a shell loop keep working; `SRTL_REQUIRED_MOUNTS` can replace that wait, see [Required mounts](docs/required-mounts.md).
 
 ## [0.1.6-beta.5] - 2026-12-02
 
