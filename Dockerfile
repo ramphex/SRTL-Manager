@@ -3,7 +3,7 @@ FROM node:26-bookworm-slim@sha256:add5c17c14752c54d2f3d519ec46a3815684d41c33f198
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
-COPY index.html tsconfig.json vite.config.ts ./
+COPY index.html join.html tsconfig.json vite.config.ts ./
 COPY public ./public
 COPY scripts/build.mjs ./scripts/build.mjs
 COPY src ./src
