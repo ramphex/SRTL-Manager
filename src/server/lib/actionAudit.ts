@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { FastifyRequest } from "fastify";
 import { eq, sql } from "drizzle-orm";
 import { nowIso, type Db } from "../db/database";
@@ -30,9 +31,24 @@ export type ActionAuditAction =
   | "broken_link.delete"
   | "broken_link.rescan"
   | "re_request.retry"
+  | "media_server.add"
+  | "media_server.update"
+  | "media_server.plex_sign_in"
   | "media_server.remove"
+  | "radarr_instance.add"
+  | "radarr_instance.update"
   | "radarr_instance.remove"
+  | "sonarr_instance.add"
+  | "sonarr_instance.update"
   | "sonarr_instance.remove"
+  | "path_migration.apply"
+  | "settings.update"
+  | "watch_sync.settings_change"
+  | "watch_sync.pair_add"
+  | "watch_sync.pair_update"
+  | "watch_sync.pair_remove"
+  | "watch_sync.pair_approve"
+  | "watch_sync.pair_restore"
   | "now_playing.stop_stream"
   | "backup.settings_change"
   | "backup.run"
@@ -106,6 +122,27 @@ export function boundedTargets(targets: Record<string, unknown>): Record<string,
     }
   }
   return bounded;
+}
+
+/**
+ * The names of the fields that differ between two versions of a settings object, for records that say what was changed
+ * without saying what to. `sections` names objects whose own fields are listed instead, as `section.field`.
+ */
+export function changedFields(before: object, after: object, sections: readonly string[] = []): string[] {
+  const previous = before as Record<string, unknown>;
+  const next = after as Record<string, unknown>;
+  return Object.keys(next).flatMap((key) => {
+    if (isDeepStrictEqual(previous[key], next[key])) return [];
+    if (!sections.includes(key)) return [key];
+    return changedFields((previous[key] ?? {}) as object, (next[key] ?? {}) as object).map((field) => `${key}.${field}`);
+  });
+}
+
+/** Records a settings change by field name only. Nothing is written when nothing changed. */
+export async function recordFieldChanges(db: Db, request: FastifyRequest, input: Omit<ActionAuditInput, "jobId"> & { fields: string[] }): Promise<void> {
+  const { fields, ...entry } = input;
+  if (fields.length === 0) return;
+  await recordActionAudit(db, request, { ...entry, summary: `${input.summary}: ${fields.join(", ")}`, targets: { ...input.targets, fields } });
 }
 
 /** Audit actions that also appear in Settings > User settings > Security activity. */

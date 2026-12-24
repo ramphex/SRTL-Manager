@@ -1,10 +1,11 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { Db } from "../db/database";
-import { recordActionAudit } from "../lib/actionAudit";
+import { changedFields, recordActionAudit, recordFieldChanges } from "../lib/actionAudit";
 import {
   addMediaServer,
   checkPlexSignIn,
+  getMediaServer,
   listMediaServers,
   mediaServerCreateSchema,
   mediaServerIdSchema,
@@ -12,7 +13,8 @@ import {
   removeMediaServer,
   startPlexSignIn,
   testMediaServer,
-  updateMediaServer
+  updateMediaServer,
+  type MediaServerRecord
 } from "../lib/mediaServers";
 import { discoverWatchSyncUsers } from "../lib/watchSync";
 
@@ -32,11 +34,17 @@ export function registerMediaServerRoutes(app: FastifyInstance, db: Db): void {
   });
   app.post(base, async (request) => {
     const body = mediaServerCreateSchema.parse(request.body);
-    await addMediaServer(db, body.kind, body);
+    const added = await addMediaServer(db, body.kind, body);
+    await recordActionAudit(db, request, { action: "media_server.add", summary: "Added a media server", targets: { serverId: added.id, kind: added.kind } });
     return list();
   });
   app.put(`${base}/:serverId`, async (request) => {
-    await updateMediaServer(db, serverId(request), mediaServerInputSchema.parse(request.body));
+    const id = serverId(request);
+    const body = mediaServerInputSchema.parse(request.body);
+    const before = await getMediaServer(db, id);
+    const after = await updateMediaServer(db, id, body);
+    const editable = ({ name, url, token, prefixMappings }: MediaServerRecord) => ({ name, url, token, prefixMappings });
+    await recordFieldChanges(db, request, { action: "media_server.update", summary: "Changed media server settings", targets: { serverId: id }, fields: changedFields(editable(before), editable(after)) });
     return list();
   });
   app.delete(`${base}/:serverId`, async (request) => {
@@ -59,6 +67,10 @@ export function registerMediaServerRoutes(app: FastifyInstance, db: Db): void {
   // server's users so their access tokens follow the new sign-in.
   app.post(`${base}/:serverId/plex-pin/:pinId`, { config: { rateLimit: { max: 60, timeWindow: "1 minute" } } }, async (request) => {
     const params = pinParams.parse(request.params);
-    return checkPlexSignIn(db, params.serverId, params.pinId, (id) => discoverWatchSyncUsers(db, id));
+    // Runs once, for the poll that saved the sign-in, however many polls are answered as signed in.
+    return checkPlexSignIn(db, params.serverId, params.pinId, async (id) => {
+      await recordActionAudit(db, request, { action: "media_server.plex_sign_in", summary: "Signed a media server in with Plex", targets: { serverId: id } });
+      await discoverWatchSyncUsers(db, id);
+    });
   });
 }

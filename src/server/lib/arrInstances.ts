@@ -12,6 +12,7 @@ import * as schema from "../db/schema";
 import { withFilesystemTimeout } from "./filesystemSafety";
 import { isMediaFile } from "./media";
 import { openSecret, sealSecret, type SecretPurpose } from "./secretBox";
+import { changedFields } from "./actionAudit";
 import { storagePolicyKey } from "./storagePolicies";
 
 export const arrWebhookSecretSchema = z.string().min(24).max(256).regex(/^[A-Za-z0-9_-]+$/, "Webhook secret must use letters, numbers, hyphens, or underscores.");
@@ -27,6 +28,13 @@ export interface ArrStoredSettings extends Omit<ArrSettingsInput, "apiKey" | "we
   lastError: string | null;
   // Copy jobs up to this id predate the instance and never change its monitoring.
   copyJobFloor: number;
+}
+
+/** The settings an admin edits, by name, that differ between two saved versions. The secrets are only compared. */
+export function arrChangedFields(before: ArrStoredSettings, after: ArrStoredSettings): string[] {
+  const editable = ({ baseUrl, apiKey, webhookSecretHash, enabled, localTag, remoteTag, monitorOnCopy, mappingMode, mappings }: ArrStoredSettings) =>
+    ({ baseUrl, apiKey, webhookSecret: webhookSecretHash, enabled, localTag, remoteTag, monitorOnCopy, mappingMode, mappings });
+  return changedFields(editable(before), editable(after));
 }
 
 export interface ArrStoredInstances {

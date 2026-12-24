@@ -34,7 +34,7 @@ const fakeClient: BackupCommandRunner = async (command) => {
 };
 
 function runtime(overrides: Partial<BackupRuntime> = {}): BackupRuntime {
-  return { databaseUrl: database.databaseUrl, defaultLocation: backupDir, pgBinDir: null, paths: app.config.paths, runCommand: fakeClient, freeBytes: async () => 100 * 1024 ** 3, ...overrides };
+  return { databaseUrl: database.databaseUrl, defaultLocation: backupDir, pgBinDir: null, paths: app.config.paths, appFolders: { rootDir: app.config.rootDir, dataDir: app.config.dataDir, webRoot: app.config.webRoot }, runCommand: fakeClient, freeBytes: async () => 100 * 1024 ** 3, ...overrides };
 }
 
 function worker(overrides: Partial<BackupRuntime> = {}): JobWorker {
@@ -348,13 +348,24 @@ describe("backup routes", () => {
     expect(saved.statusCode).toBe(200);
     expect(saved.json()).toMatchObject({ settings: validSettings });
     const trail = (await app.app.inject({ method: "GET", url: "/api/system/action-audit", headers: { cookie } })).json<Array<{ action: string; actor: { username: string }; targets: Record<string, unknown> }>>();
-    expect(trail[0]).toMatchObject({ action: "backup.settings_change", actor: { username: "backup-admin" }, targets: { time: { from: "03:30", to: "02:15" }, keep: { from: 7, to: 5 } } });
+    expect(trail[0]).toMatchObject({ action: "backup.settings_change", actor: { username: "backup-admin" }, targets: { fields: ["time", "keep"] } });
+    expect(JSON.stringify(trail[0])).not.toContain("02:15");
   });
 
   it("drops a trailing slash from a saved location", async () => {
     const location = path.join(root, "elsewhere");
     const saved = await app.app.inject({ method: "PUT", url: "/api/backups/settings", headers: { cookie }, payload: { ...validSettings, location: `${location}/` } });
     expect(saved.json()).toMatchObject({ settings: { location }, location });
+  });
+
+  it("refuses to save the app's own folders as the location", async () => {
+    for (const location of [app.config.dataDir, app.config.webRoot]) {
+      const refused = await app.app.inject({ method: "PUT", url: "/api/backups/settings", headers: { cookie }, payload: { ...validSettings, location } });
+      expect(refused.statusCode, location).toBe(400);
+      expect(refused.json().error, location).toMatch(/SRTL Manager itself uses/);
+    }
+    const inside = await app.app.inject({ method: "PUT", url: "/api/backups/settings", headers: { cookie }, payload: { ...validSettings, location: path.join(app.config.dataDir, "backups") } });
+    expect(inside.statusCode).toBe(200);
   });
 
   it("does not audit a save that changed nothing", async () => {

@@ -1,7 +1,8 @@
 import { z } from "zod";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { getJsonSetting, getSectionSettings, setSetting, type Db } from "../db/database";
 import { userPreferencesKey } from "../accounts";
+import { changedFields, recordFieldChanges } from "../lib/actionAudit";
 import { isRestrictedRequest } from "../lib/restrictedView";
 import { parseSectionSettings, persistSectionSettings } from "../lib/sectionSettings";
 import { withQueueConfigurationGuard } from "../jobs/resourceMutationGuard";
@@ -27,6 +28,7 @@ import type {
   ScanOptions,
   SectionSettings,
   StorageLocationNamesUpdate,
+  StorageLocationsSettings,
   UserPreferences
 } from "../../shared/types";
 
@@ -135,6 +137,9 @@ function normalizeUserPreferences(value: unknown): UserPreferences {
 }
 
 export function registerSettingsRoutes(app: FastifyInstance, db: Db): void {
+  const recordChange = (request: FastifyRequest, page: string, fields: string[]) =>
+    recordFieldChanges(db, request, { action: "settings.update", summary: `Changed ${page} settings`, targets: { page }, fields });
+
   app.get("/api/settings/paths", async () => getJsonSetting<PathsSettings>(db, "paths", { symlinkDir: "", localDir: "", remoteDir: "" }));
 
   app.get("/api/settings/storage-locations", async (request) => {
@@ -144,15 +149,21 @@ export function registerSettingsRoutes(app: FastifyInstance, db: Db): void {
 
   app.put("/api/settings/storage-locations", async (request) => {
     const body: StorageLocationNamesUpdate = storageLocationNamesUpdateSchema.parse(request.body ?? {});
+    const nameOf = (settings: StorageLocationsSettings) => Object.fromEntries(settings.locations.map((location) => [`${location.key}.displayName`, location.displayName]));
+    const before = await getStorageLocationsSettings(db);
     await persistStorageLocationNames(db, body);
-    return getStorageLocationsSettings(db);
+    const after = await getStorageLocationsSettings(db);
+    await recordChange(request, "storage location", changedFields(nameOf(before), nameOf(after)));
+    return after;
   });
 
   app.get("/api/settings/sections", async () => getSectionSettings(db));
 
   app.put("/api/settings/sections", async (request) => {
     const body: SectionSettings = parseSectionSettings(request.body);
+    const before = await getSectionSettings(db);
     await withQueueConfigurationGuard(db, async (transaction) => persistSectionSettings(transaction, body));
+    await recordChange(request, "folder", changedFields(before, body));
     return body;
   });
 
@@ -164,7 +175,9 @@ export function registerSettingsRoutes(app: FastifyInstance, db: Db): void {
   app.put("/api/settings/scan", async (request) => {
     const configuredSections = (await getSectionSettings(db)).sections;
     const body = normalizeScanSettings(scanSettingsSchema.parse(request.body ?? {}), configuredSections);
+    const before = normalizeScanSettings(await getJsonSetting<unknown>(db, "scanSettings", {}), configuredSections);
     await setSetting(db, "scanSettings", body);
+    await recordChange(request, "scan", changedFields(before, body));
     return body;
   });
 
@@ -176,7 +189,9 @@ export function registerSettingsRoutes(app: FastifyInstance, db: Db): void {
   app.put("/api/settings/audit", async (request) => {
     const configuredSections = (await getSectionSettings(db)).sections;
     const body = normalizeAuditSettings(auditSettingsSchema.parse(request.body ?? {}), configuredSections);
+    const before = normalizeAuditSettings(await getJsonSetting<unknown>(db, "auditSettings", {}), configuredSections);
     await setSetting(db, "auditSettings", body);
+    await recordChange(request, "audit", changedFields(before, body));
     return body;
   });
 
@@ -184,7 +199,9 @@ export function registerSettingsRoutes(app: FastifyInstance, db: Db): void {
 
   app.put("/api/settings/advanced", async (request) => {
     const body: AdvancedSettings = normalizeAdvancedSettings(advancedSettingsSchema.parse(request.body ?? {}));
+    const before = normalizeAdvancedSettings(await getJsonSetting<unknown>(db, "advancedSettings", {}));
     await setSetting(db, "advancedSettings", body);
+    await recordChange(request, "advanced", changedFields(before, body, Object.keys(body)));
     return body;
   });
 

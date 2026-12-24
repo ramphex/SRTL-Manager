@@ -4,7 +4,7 @@ import { isBackupTime, maximumKeptBackups, minimumVerifiedBackups, type BackupSe
 import { setSetting, type Db } from "../db/database";
 import { AdmissionError } from "../errors";
 import type { JobRunner } from "../jobs/jobRunner";
-import { recordActionAudit } from "../lib/actionAudit";
+import { changedFields, recordActionAudit, recordFieldChanges } from "../lib/actionAudit";
 import { backupRefusal, backupScheduleAnchorKey, backupSettingsKey, getBackupSettings, getBackupState, type BackupRuntime } from "../lib/backups";
 
 const backupSettingsSchema = z.object({
@@ -32,14 +32,7 @@ export function registerBackupRoutes(app: FastifyInstance, db: Db, jobs: JobRunn
       // A start time already in the past when this was saved does not run.
       await setSetting(db, backupScheduleAnchorKey, new Date().toISOString());
     }
-    const changed = (Object.keys(body) as Array<keyof BackupSettings>).filter((key) => previous[key] !== body[key]);
-    if (changed.length > 0) {
-      await recordActionAudit(db, request, {
-        action: "backup.settings_change",
-        summary: `Changed database backup settings: ${changed.join(", ")}`,
-        targets: Object.fromEntries(changed.map((key) => [key, { from: previous[key], to: body[key] }]))
-      });
-    }
+    await recordFieldChanges(db, request, { action: "backup.settings_change", summary: "Changed database backup settings", targets: {}, fields: changedFields(previous, body) });
     return getBackupState(db, runtime);
   });
 
