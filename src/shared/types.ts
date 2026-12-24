@@ -301,6 +301,9 @@ export interface AuditOptions {
   relativePathPrefix?: string;
   // Set only on the nightly rolling audit, which picks local files oldest-checked first and stops at windowEnd.
   rolling?: { windowStart: string; windowEnd: string };
+  // Set by the server when it queues the audit: what makes two audits the same, and the account that asked.
+  scopeKey?: string;
+  requestedBy?: number;
 }
 
 export interface AuditEstimateBucket {

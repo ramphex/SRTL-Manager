@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
@@ -24,7 +25,7 @@ import type { MediaExpectation } from "../lib/mediaIntegrity";
 import { deletedTitleLinksForJob, executeOrphanPurgeOperation, extraSymlinksForPurge, findCameBack, KeepsComingBackError, linkToFolderAbove, markCameBack, maxDeleteRounds, noteListedOnly, operationsForJob, recheckCandidates, restoreHeldOrphan, purgeableDamagedFiles, purgeableLeftoverFolders, purgeableOrphans, queueReRequestsForJob, rootPathFor, symlinkInventoryStaleness, titleRelativePath } from "./orphanPurge";
 import { queueRescansForJob, queueSearchesForRemovedLinks, rescanSummaryText, titlesWithReRequest, type DeletedTitleLinks } from "../lib/reRequests";
 import type { ArrRescanSummary } from "../../shared/reRequests";
-import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, canonicalPathForClaim, withFilesystemTimeout } from "../lib/filesystemSafety";
+import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, canonicalPathForClaim, sameEntry, withFilesystemTimeout } from "../lib/filesystemSafety";
 import { isMediaFile, isPathInside } from "../lib/media";
 import { isPathConfigurationBlocked, runPathMigration } from "../lib/pathConfiguration";
 import { completeOnboardingScan } from "../lib/onboarding";
@@ -46,6 +47,7 @@ import { currentLinkRow, removeExpectedSymlink, resolveCopyFailures } from "./sy
 import { arrDiskCheckConfigured, runArrDiskCheck } from "../lib/arrDiskCheck";
 import { brokenLinkMountChecks, brokenLinkRows, brokenLinkSafety, brokenLinkTargetRoot, brokenTargetState, linkFileName, mountWarning, outsideTargetProblem } from "../lib/brokenLinks";
 import { extraLinkCovering, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
+import { admissionErrorFrom, jobErrorMessage as errorMessage } from "./jobErrors";
 import { currentLinkCounts, EmptiedSectionsError, recordLinkDrops } from "../lib/linkDrops";
 import { assertStorageMounted } from "../lib/storageMounts";
 import { runWatchSyncJob, type WatchSyncJobOptions } from "../lib/watchSyncEngine";
@@ -355,10 +357,6 @@ function scanProgressPayload(
   };
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function parseJson(raw: string): unknown {
   try {
     return JSON.parse(raw);
@@ -588,6 +586,30 @@ function relativePathMatchesPrefix(relativePath: string, prefix: string): boolea
 
 function hasScopedAuditOptions(options: Pick<AuditOptions, "linkIds" | "storageFileIds" | "section" | "itemName" | "relativePathPrefix">): boolean {
   return Boolean(options.linkIds !== undefined || options.storageFileIds !== undefined || options.section || options.itemName || options.relativePathPrefix);
+}
+
+/** How many audits one person may have waiting. */
+export const maxQueuedAuditsPerUser = 20;
+
+function auditScopeKey(options: AuditOptions): string {
+  const sorted = (ids: number[] | undefined) => (ids ? [...ids].sort((left, right) => left - right) : null);
+  return createHash("sha256")
+    .update(JSON.stringify([options.mode, options.byteCompare ?? null, [...(options.targets ?? [])].sort(), options.section ?? null, options.itemName ?? null, options.relativePathPrefix ?? null, sorted(options.linkIds), sorted(options.storageFileIds)]))
+    .digest("hex");
+}
+
+/** Refuses an audit that already waits in the queue, and more waiting audits than one person needs. */
+async function assertAuditMayQueue(db: DbExecutor, options: AuditOptions): Promise<void> {
+  const queued = (await db.select({ id: schema.jobs.id, options: schema.jobs.options }).from(schema.jobs).where(and(eq(schema.jobs.type, "audit"), eq(schema.jobs.status, "queued")))).map((job) => {
+    const stored = parseJson(job.options);
+    return { id: job.id, options: isRecord(stored) ? stored : {} };
+  });
+  const same = queued.find((job) => job.options.scopeKey === options.scopeKey);
+  if (same) throw new ConflictError(`${options.scopeKey === "library" ? "A library audit" : "The same audit"} is already waiting as job #${same.id}.`);
+  if (options.requestedBy === undefined) return;
+  if (queued.filter((job) => job.options.requestedBy === options.requestedBy).length >= maxQueuedAuditsPerUser) {
+    throw new AdmissionError(`You already have ${maxQueuedAuditsPerUser} audits waiting. Let some finish first.`);
+  }
 }
 
 interface AuditTarget {
@@ -1443,6 +1465,7 @@ async function deleteVerifiedRemoteSource(db: DbExecutor, paths: PathsSettings, 
   if (!source || !copy || (source.dev === copy.dev && source.ino === copy.ino) || realSource === (await fs.realpath(operation.destinationPath))) {
     throw new Error("the copy and the source are the same file");
   }
+  if (!sameEntry(stat, await fs.lstat(sourcePath))) throw new Error("source was replaced while it was being checked");
   await withFilesystemTimeout(fs.unlink(sourcePath), `Deleting remote source ${sourcePath}`);
   const timestamp = nowIso();
   await db.update(schema.storageFiles).set({ missingSince: timestamp, updatedAt: timestamp }).where(eq(schema.storageFiles.filePath, sourcePath));
@@ -2821,7 +2844,7 @@ export class JobRunner {
       }
       const pathClaim = async (root: string | null, target: string, label: string) =>
         managedPathResourceClaims(root, target, label, "exclusive", true).catch((error: unknown) => {
-          throw new AdmissionError(errorMessage(error));
+          throw admissionErrorFrom(error, `${label} is not safely inside its storage folder, or could not be checked.`);
         });
       for (let offset = 0; offset < rows.length; offset += 16) {
         const batch = rows.slice(offset, offset + 16);
@@ -2999,19 +3022,26 @@ export class JobRunner {
     }
   }
 
-  async startAudit(input: AuditMode | AuditOptions): Promise<number> {
+  async startAudit(input: AuditMode | AuditOptions, requestedBy: number | null = null): Promise<number> {
     const normalizedOptions = await normalizeAuditOptions(this.db, input);
     const advancedSettings = normalizeAdvancedSettings(await getJsonSetting<unknown>(this.db, "advancedSettings", {}));
     // Every new job stores its byte compare choice; the setting only supplies the default for this run.
-    const optionsWithDefaults: AuditOptions = {
+    const auditOptions: AuditOptions = {
       ...normalizedOptions,
       byteCompare: normalizedOptions.byteCompare ?? advancedSettings.audit.byteCompareWhenSourceKnown
     };
-    const scoped = hasScopedAuditOptions(optionsWithDefaults);
-    if (!scoped) return this.enqueueJob("audit", { options: optionsWithDefaults }, true, []);
+    const scoped = hasScopedAuditOptions(auditOptions);
+    const optionsWithDefaults: AuditOptions = { ...auditOptions, scopeKey: scoped ? auditScopeKey(auditOptions) : "library", ...(requestedBy === null ? {} : { requestedBy }) };
+    if (!scoped) {
+      return this.enqueuePreparedJob("audit", async (transaction) => {
+        await assertAuditMayQueue(transaction, optionsWithDefaults);
+        return { progress: { options: optionsWithDefaults }, options: optionsWithDefaults, exclusive: true, claims: [] };
+      });
+    }
     if (optionsWithDefaults.storageFileIds) {
       const storageFileIds = optionsWithDefaults.storageFileIds;
       return this.enqueuePreparedJob("audit", async (transaction) => {
+        await assertAuditMayQueue(transaction, optionsWithDefaults);
         const files = await currentStorageFilesById(transaction, storageFileIds);
         if (files.length === 0) throw new AdmissionError("None of the selected files are in the current inventory");
         const paths = await getJsonSetting<PathsSettings>(transaction, "paths", { symlinkDir: "", localDir: "", remoteDir: "" });
@@ -3029,6 +3059,8 @@ export class JobRunner {
       });
     }
     return this.enqueuePreparedJob("audit", async (transaction) => {
+      // Before the library is read, so a refused request costs little.
+      await assertAuditMayQueue(transaction, optionsWithDefaults);
       const auditLinks = filterAuditLinks(await listMediaLinks(transaction, undefined, "current"), optionsWithDefaults);
       const paths = await getJsonSetting<PathsSettings>(transaction, "paths", { symlinkDir: "", localDir: "", remoteDir: "" });
       if (!paths.symlinkDir || !paths.localDir || !paths.remoteDir) throw new Error("Path settings are incomplete");
@@ -3261,9 +3293,7 @@ export class JobRunner {
     return this.enqueuePreparedJob("orphan_purge", async (transaction) => {
       const staleness = await symlinkInventoryStaleness(transaction);
       if (staleness.warning) throw new AdmissionError(staleness.warning);
-      const extra = await extraSymlinksForPurge(transaction, paths).catch((error: unknown) => {
-        throw new AdmissionError(errorMessage(error));
-      });
+      const extra = await extraSymlinksForPurge(transaction, paths);
       const { eligible, rejected } = requested.length > 0 ? await purgeableOrphans(transaction, rootType, requested, undefined, extra, includeRecent) : { eligible: [], rejected: [] };
       const folders = await purgeableLeftoverFolders(transaction, rootType, requestedFolders, undefined, extra, includeRecent);
       const allRejected = [...rejected, ...folders.rejected];
