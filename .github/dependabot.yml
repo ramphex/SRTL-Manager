@@ -6,6 +6,9 @@ updates:
     target-branch: beta
     schedule:
       interval: weekly
+    # Skips brand-new releases, which is when a hijacked package is most likely to be caught. Security updates do not wait.
+    cooldown:
+      default-days: 7
     groups:
       npm-non-major:
         applies-to: version-updates
@@ -32,11 +35,24 @@ updates:
         update-types:
           - version-update:semver-major
 
+  # The Postgres image in docker-compose.yml. A new major version needs a database upgrade, so it is never proposed.
+  - package-ecosystem: docker-compose
+    directory: /
+    target-branch: beta
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: postgres
+        update-types:
+          - version-update:semver-major
+
   - package-ecosystem: github-actions
     directory: /
     target-branch: beta
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       codeql:
         patterns:
