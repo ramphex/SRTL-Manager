@@ -25,7 +25,7 @@ import {
   writeCursor
 } from "../src/server/lib/watchSync";
 import { decideWatchSync, runWatchSyncJob, runWatchSyncTick, scheduleWatchSyncReconcile, toSrtlPath, watchSyncPacing, type WatchSyncJobOptions } from "../src/server/lib/watchSyncEngine";
-import { watchSyncHttpTiming } from "../src/server/lib/watchSyncHttp";
+import { WatchSyncError, watchSyncHttpTiming } from "../src/server/lib/watchSyncHttp";
 import { openSecret, secretPurposes } from "../src/server/lib/secretBox";
 import type { MediaServerList } from "../src/shared/mediaServers";
 import type { WatchSyncDirection, WatchSyncSideState, WatchSyncState } from "../src/shared/watchSync";
@@ -263,6 +263,21 @@ describe("watch sync user pairing", () => {
       { id: "1", title: "Tom & \"Jerry\"" },
       { id: "2" }
     ]);
+  });
+
+  it("reads names that look like XML, and bad character codes, as they are", () => {
+    expect(xmlElements(`<Users><User id="7" title="a > b" data-id="8" thumb='x'/><UserGroup id="9"/><User id="10" title="&#x110000;">x</User></Users>`, "User")).toEqual([
+      { attributes: { id: "7", title: "a > b", "data-id": "8" }, inner: "" },
+      { attributes: { id: "10", title: "\ufffd" }, inner: "x" }
+    ]);
+  });
+
+  it("refuses unfinished plex.tv XML instead of reading a shorter list, and in one pass", () => {
+    for (const xml of [`<A><User id="1"/><User id="2"`, `<A><User id="1"/><User id="2`, `<A><User id="1"><Server/>`, `<A><User`]) expect(() => xmlElements(xml, "User"), xml).toThrow(WatchSyncError);
+    const started = process.cpuUsage();
+    expect(() => xmlElements("<User ".repeat(300_000), "User")).toThrow(WatchSyncError);
+    expect(() => xmlElements("<User x>".repeat(300_000), "User")).toThrow(WatchSyncError);
+    expect(process.cpuUsage(started).user / 1000).toBeLessThan(2000);
   });
 
   it("suggests the owner and a friend for the Jellyfin users once both servers are connected", async () => {
