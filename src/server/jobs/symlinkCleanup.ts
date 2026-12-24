@@ -6,6 +6,7 @@ import type { DbExecutor } from "../db/database";
 import * as schema from "../db/schema";
 import { ConflictError } from "../errors";
 import { assertPathParentInside, withFilesystemTimeout } from "../lib/filesystemSafety";
+import { StorageNotMountedError } from "../lib/storageMounts";
 import { unresolvedCopyReconciliation } from "./copyReconciliation";
 
 type CopyOperationRow = typeof schema.copyOperations.$inferSelect;
@@ -322,6 +323,18 @@ export interface RemoveSymlinkOptions {
   beforeUnlink?: () => Promise<void>;
 }
 
+/**
+ * Throws when a link that was not found may only be out of reach, because the library folder it was in is not mounted.
+ * The link's own folder, or anything else in its section folder, shows that the library is there.
+ */
+export async function assertLibraryMounted(symlinkRoot: string, linkPath: string): Promise<void> {
+  const parts = path.relative(path.resolve(symlinkRoot), path.dirname(path.resolve(linkPath))).split(path.sep).filter(Boolean);
+  if (parts.length > 1 && (await withFilesystemTimeout(fs.lstat(path.dirname(linkPath)), "Library folder check").then((stat) => stat.isDirectory(), () => false))) return;
+  const section = path.join(symlinkRoot, parts[0] ?? "");
+  const names = await withFilesystemTimeout(fs.readdir(section), "Library folder check").catch(() => []);
+  if (names.length === 0) throw new StorageNotMountedError("The library folder of this symlink is empty, missing or cannot be read; it may not be mounted. Nothing was changed.");
+}
+
 export async function removeExpectedSymlink(symlinkRoot: string, linkPath: string, expectedTargetPath: string, options: RemoveSymlinkOptions = {}): Promise<"removed" | "already_missing"> {
   const label = options.label ?? "Failed-copy symlink";
   const lower = label.charAt(0).toLowerCase() + label.slice(1);
@@ -330,8 +343,9 @@ export async function removeExpectedSymlink(symlinkRoot: string, linkPath: strin
   try {
     firstStat = await withFilesystemTimeout(fs.lstat(linkPath), `Inspection of ${lower} ${linkPath}`);
   } catch (error: unknown) {
-    if (errorCode(error) === "ENOENT") return "already_missing";
-    throw error;
+    if (errorCode(error) !== "ENOENT") throw error;
+    await assertLibraryMounted(symlinkRoot, linkPath);
+    return "already_missing";
   }
   if (!firstStat.isSymbolicLink()) throw new ConflictError("Managed library path is no longer a symlink; nothing was removed");
   const rawTarget = await withFilesystemTimeout(fs.readlink(linkPath), `Target read for ${lower} ${linkPath}`);

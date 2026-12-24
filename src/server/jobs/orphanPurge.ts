@@ -10,11 +10,12 @@ import { parseEpisodeNumbers } from "../lib/episodeNumbers";
 import { extraLinkCovering, extraLinkTouchingFolder, extraSymlinkFolders, extraSymlinkRefusal, readExtraSymlinks, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
 import { assertExistingPathInside, assertPathParentInside, withFilesystemTimeout } from "../lib/filesystemSafety";
 import { openAndClose, openErrorCode, type OpenCheck } from "../lib/openCheck";
-import { assertStillInside, deleteHoldingEntry, moveIntoHoldingArea, moveOutOfHoldingArea, removeEmptyHoldingFolders } from "../lib/holdingArea";
+import { assertStillInside, deleteHoldingEntry, inspectHoldingEntry, moveIntoHoldingArea, moveOutOfHoldingArea, removeEmptyHoldingFolders } from "../lib/holdingArea";
 import { removeExpectedSymlink } from "./symlinkCleanup";
 import { holdingFolderName, isCoveredByPath, isMediaFile, isPathInside, pathAndAncestors } from "../lib/media";
 import { effectiveIntegrity } from "../lib/mediaIntegrity";
 import { buildTitleIndex, matchReleaseTitles, releaseKeyOf, releaseNameOf, type IndexedTitle, type TitleIndex } from "../lib/releaseTitles";
+import { assertStorageMounted } from "../lib/storageMounts";
 import { completeSymlinkScanTimes, getInventoryScanTimestamps } from "../lib/scanner";
 import { unresolvedCopyReconciliation } from "./copyReconciliation";
 import { withResourceMutationGuard } from "./resourceMutationGuard";
@@ -840,6 +841,11 @@ function holdingAreaError(error: unknown, heldPath: string | null): unknown {
   return error;
 }
 
+// "Not found" only means "already gone" on storage that is there: an unmounted share answers the same for every file on it.
+function assertGoneFromMountedStorage(db: DbExecutor, paths: PathsSettings, operation: PurgeOperation, missingPath = operation.filePath): Promise<void> {
+  return assertStorageMounted(db, paths, operation.rootType as StorageRootType, { nearPath: missingPath, missing: true });
+}
+
 type FolderContents = { files: string[]; directories: string[] };
 
 // Re-walks a folder right before it is purged; anything that could be someone's media stops the purge.
@@ -1031,6 +1037,7 @@ async function executeLeftoverFolderPurge(db: DbExecutor, operation: PurgeOperat
     stat = await withFilesystemTimeout(fs.lstat(directory), `Inspection of ${directory}`);
   } catch (error) {
     if (errorCode(error) !== "ENOENT") throw error;
+    await assertGoneFromMountedStorage(db, paths, operation);
     await db.delete(schema.storageLeftoverFolders).where(eq(schema.storageLeftoverFolders.id, folder.id));
     return { stage: "already_missing", heldPath: null, extras: [], removedLinks: [], linkErrors: [], ...once };
   }
@@ -1110,6 +1117,7 @@ export async function executeOrphanPurgeOperation(db: DbExecutor, operation: Pur
     stat = await withFilesystemTimeout(fs.lstat(operation.filePath), `Inspection of ${operation.filePath}`);
   } catch (error) {
     if (errorCode(error) !== "ENOENT") throw error;
+    await assertGoneFromMountedStorage(db, context.paths, operation);
     await db.update(schema.storageFiles).set({ missingSince: nowIso(), updatedAt: nowIso() }).where(eq(schema.storageFiles.id, operation.storageFileId));
     return { stage: "already_missing", heldPath: null, extras: [], removedLinks: [], linkErrors: [], ...once };
   }
@@ -1250,6 +1258,7 @@ async function executeDamagedFilePurge(db: DbExecutor, operation: PurgeOperation
     stat = await withFilesystemTimeout(fs.lstat(operation.filePath), `Inspection of ${operation.filePath}`);
   } catch (error) {
     if (errorCode(error) !== "ENOENT") throw error;
+    await assertGoneFromMountedStorage(db, context.paths, operation);
     const links = await removeLinksToFile(db, operation.filePath, operation.storageFileId, symlinkDir, titleFolder);
     await db.update(schema.storageFiles).set({ missingSince: nowIso(), updatedAt: nowIso() }).where(eq(schema.storageFiles.id, operation.storageFileId));
     return { stage: "already_missing", heldPath: null, extras: [], removedLinks: links.removed, linkErrors: links.errors, ...once };
@@ -1411,6 +1420,9 @@ export async function expireHeldOrphans(db: Db, paths: PathsSettings, now = Date
     const targets = [operation.heldPath, ...parseExtras(operation.extras).map((extra) => extra.to)].filter((value): value is string => Boolean(value));
     if (!root || targets.some((target) => !isPathInside(holdRoot, target))) continue;
     try {
+      for (const target of targets) {
+        if (!(await inspectHoldingEntry(root, target))) await assertGoneFromMountedStorage(db, paths, operation, target);
+      }
       for (const target of targets) {
         await deleteHoldingEntry(root, target, operation.targetKind === "folder");
         await removeEmptyHoldingFolders(root, path.dirname(target));
