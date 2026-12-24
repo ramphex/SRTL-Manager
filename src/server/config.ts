@@ -77,13 +77,17 @@ export const defaultStackHelperSocket = "/run/srtl-stack-helper/helper.sock";
 export interface NowPlayingStreamLimits {
   /** Open Now Playing streams one signed-in session may hold. */
   perSession: number;
+  /** Open Now Playing streams one account may hold across all its sessions. */
+  perUser: number;
   /** Open Now Playing streams across all sessions. */
   total: number;
+  /** How many of `total` only accounts that manage settings may use, so other accounts never fill every place. */
+  reservedForAdmins: number;
   /** How often an open stream re-checks that its session is still signed in. */
   revalidateMs: number;
 }
 
-export const defaultNowPlayingStreamLimits: NowPlayingStreamLimits = { perSession: 4, total: 32, revalidateMs: 20_000 };
+export const defaultNowPlayingStreamLimits: NowPlayingStreamLimits = { perSession: 4, perUser: 8, total: 32, reservedForAdmins: 4, revalidateMs: 20_000 };
 
 /**
  * Reverse proxies whose forwarding headers are trusted: `false`, or a list of

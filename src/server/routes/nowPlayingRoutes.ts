@@ -22,6 +22,8 @@ const stopSchema = z.object({
   sessionKey: z.string().min(1).max(200),
   message: z.string().trim().max(250, "Keep the message under 250 characters.")
 });
+// Pictures only: an SVG is a document that can carry scripts.
+const posterTypes = new Map([["image/jpeg", "image/jpeg"], ["image/jpg", "image/jpeg"], ["image/png", "image/png"], ["image/webp", "image/webp"], ["image/gif", "image/gif"]]);
 const posterParams = z.object({ key: z.string().regex(/^[A-Za-z0-9_-]{32}$/) });
 
 export async function loadNowPlayingSettings(db: Db): Promise<NowPlayingSettings> {
@@ -42,7 +44,7 @@ export interface NowPlayingRouteOptions {
 
 // Live sessions over server-sent events. Upstream connections exist only while a browser holds this stream open.
 // Each stream belongs to the session that opened it: it closes once that session signs out or expires, and the
-// number of open streams is capped per session and overall.
+// number of open streams is capped per session, per account and overall, with a few places kept for admins.
 export function registerNowPlayingRoutes(app: FastifyInstance, db: Db, options: NowPlayingRouteOptions = {}): NowPlayingHub {
   const limits = { ...defaultNowPlayingStreamLimits, ...options.limits };
   const resolver = new SourceResolver(db);
@@ -89,17 +91,59 @@ export function registerNowPlayingRoutes(app: FastifyInstance, db: Db, options: 
     const session = request.adminSession;
     if (!session) return reply.code(401).send({ error: "Authentication required" });
     const sessionKey = session.tokenHash;
+    const restricted = isRestrictedRequest(request);
+    const refuse = (message: string) => reply.code(429).header("Retry-After", "10").send({ error: message });
     const sessionStreams = openStreams.get(sessionKey) ?? new Set<() => void>();
-    if (sessionStreams.size >= limits.perSession) {
-      return reply.code(429).header("Retry-After", "10").send({ error: `Now Playing is already open in ${limits.perSession} tabs for this sign-in. Close one and try again.` });
-    }
-    if (openStreamCount >= limits.total) {
-      return reply.code(429).header("Retry-After", "10").send({ error: "Too many Now Playing streams are open. Try again shortly." });
-    }
-    // Fixed for the stream's life: any change to the account closes it.
-    const restrictedRoots: readonly SensitiveRoot[] | null = !isRestrictedRequest(request) ? null : options.restrictedView ? await loadSensitiveRoots(db, options.restrictedView) : [];
-    reply.hijack();
+    const userStreams = streamsByUser.get(session.userId) ?? new Set<() => void>();
+    if (sessionStreams.size >= limits.perSession) return refuse(`Now Playing is already open in ${limits.perSession} tabs for this sign-in. Close one and try again.`);
+    if (userStreams.size >= limits.perUser) return refuse(`Now Playing is already open ${limits.perUser} times for this account. Close one and try again.`);
+    if (openStreamCount >= limits.total - (restricted ? limits.reservedForAdmins : 0)) return refuse("Too many Now Playing streams are open. Try again shortly.");
+
+    // The place is taken in the same step as the check above, and `close` gives it back exactly once, whatever ends
+    // the stream: the browser, the account, the session or an error. It listens before anything is awaited, so a
+    // browser that leaves straight away never keeps its place.
     const response = reply.raw;
+    let closed = false;
+    let streaming = false;
+    const timers: NodeJS.Timeout[] = [];
+    let unsubscribe: () => void = () => undefined;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      for (const timer of timers) clearInterval(timer);
+      unsubscribe();
+      sessionStreams.delete(close);
+      if (sessionStreams.size === 0 && openStreams.get(sessionKey) === sessionStreams) openStreams.delete(sessionKey);
+      userStreams.delete(close);
+      if (userStreams.size === 0 && streamsByUser.get(session.userId) === userStreams) streamsByUser.delete(session.userId);
+      openStreamCount -= 1;
+      if (streaming && !response.writableEnded) response.end();
+    };
+    sessionStreams.add(close);
+    openStreams.set(sessionKey, sessionStreams);
+    userStreams.add(close);
+    streamsByUser.set(session.userId, userStreams);
+    openStreamCount += 1;
+    response.on("close", close);
+    const browserLeft = () => response.destroyed || request.raw.socket?.destroyed === true;
+    // It may have left while the route guard was still looking up the session, before anything listened.
+    if (browserLeft()) close();
+
+    let restrictedRoots: readonly SensitiveRoot[] | null = null;
+    try {
+      // Fixed for the stream's life: any change to the account closes it.
+      if (!closed && restricted) restrictedRoots = options.restrictedView ? await loadSensitiveRoots(db, options.restrictedView) : [];
+    } catch (error) {
+      close();
+      throw error;
+    }
+    if (closed) {
+      // Nobody is left to answer, or the account changed while the stream was being set up; the browser tries again.
+      if (browserLeft()) return reply.hijack();
+      return reply.code(503).header("Retry-After", "1").send({ error: "Your account changed while Now Playing was opening. Try again." });
+    }
+    reply.hijack();
+    streaming = true;
     response.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-store, no-transform",
@@ -107,38 +151,17 @@ export function registerNowPlayingRoutes(app: FastifyInstance, db: Db, options: 
       "X-Accel-Buffering": "no"
     });
     response.write("retry: 5000\n\n");
-    let closed = false;
-    let unsubscribe: () => void = () => undefined;
-    const close = () => {
-      if (closed) return;
-      closed = true;
-      clearInterval(heartbeat);
-      clearInterval(revalidate);
-      unsubscribe();
-      sessionStreams.delete(close);
-      if (sessionStreams.size === 0 && openStreams.get(sessionKey) === sessionStreams) openStreams.delete(sessionKey);
-      userStreams.delete(close);
-      if (userStreams.size === 0 && streamsByUser.get(session.userId) === userStreams) streamsByUser.delete(session.userId);
-      openStreamCount -= 1;
-      if (!response.writableEnded) response.end();
-    };
-    const userStreams = streamsByUser.get(session.userId) ?? new Set<() => void>();
-    sessionStreams.add(close);
-    openStreams.set(sessionKey, sessionStreams);
-    userStreams.add(close);
-    streamsByUser.set(session.userId, userStreams);
-    openStreamCount += 1;
-    const heartbeat = setInterval(() => write(": keep-alive\n\n"), 20_000);
+    timers.push(setInterval(() => write(": keep-alive\n\n"), 20_000));
     // A signed-out, expired or revoked session loses the stream; the browser's reconnect then gets a 401.
     let checking = false;
-    const revalidate = setInterval(() => {
+    timers.push(setInterval(() => {
       if (checking || closed) return;
       checking = true;
       assertSessionActive(db, sessionKey)
         .then((current) => { if (current.role !== session.role) close(); })
         .catch(() => close())
         .finally(() => { checking = false; });
-    }, limits.revalidateMs);
+    }, limits.revalidateMs));
     function write(chunk: string) {
       if (closed) return;
       // A browser that stops reading is dropped rather than buffered without limit; it reconnects on its own.
@@ -149,12 +172,19 @@ export function registerNowPlayingRoutes(app: FastifyInstance, db: Db, options: 
       }
       response.write(chunk);
     }
-    response.on("close", close);
     request.raw.socket?.setKeepAlive?.(true);
-    unsubscribe = hub.subscribe((event: NowPlayingEvent) => {
-      const data = event.type === "sessions" ? event.snapshot : event.host;
-      write(`event: ${event.type}\ndata: ${JSON.stringify(restrictedRoots ? scrubValue(data, restrictedRoots) : data)}\n\n`);
-    });
+    try {
+      const leaveHub = hub.subscribe((event: NowPlayingEvent) => {
+        const data = event.type === "sessions" ? event.snapshot : event.host;
+        write(`event: ${event.type}\ndata: ${JSON.stringify(restrictedRoots ? scrubValue(data, restrictedRoots) : data)}\n\n`);
+      });
+      // The first events are written while subscribing, and a browser that cannot take them is dropped there and then.
+      if (closed) leaveHub();
+      else unsubscribe = leaveHub;
+    } catch (error) {
+      close();
+      throw error;
+    }
   });
 
   app.get("/api/now-playing/poster/:key", { config: { rateLimit: { max: 600, timeWindow: "1 minute" } } }, async (request, reply) => {
@@ -163,8 +193,9 @@ export function registerNowPlayingRoutes(app: FastifyInstance, db: Db, options: 
     if (!found) return reply.code(404).send({ error: "Artwork is no longer available." });
     try {
       const poster = await found.adapter.fetchPoster(found.source.path);
-      if (!/^image\/[a-z0-9.+-]+$/i.test(poster.contentType.split(";")[0]!.trim())) return reply.code(502).send({ error: "The media server returned no image." });
-      return reply.header("Cache-Control", "private, max-age=3600").type(poster.contentType).send(poster.body);
+      const contentType = posterTypes.get(poster.contentType.split(";")[0]!.trim().toLowerCase());
+      if (!contentType) return reply.code(502).send({ error: "The media server returned no image." });
+      return reply.header("Cache-Control", "private, max-age=3600").type(contentType).send(poster.body);
     } catch {
       return reply.code(502).send({ error: "The media server did not return the artwork." });
     }
