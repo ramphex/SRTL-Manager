@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
-import { dupelixPermission, type MediaServerPrefixMapping } from "../../../shared/mediaServers";
+import { dupelixPermission } from "../../../shared/mediaServers";
 import type {
   NowPlayingHostEvent,
   NowPlayingServerState,
   NowPlayingSettings,
   NowPlayingSnapshot,
-  NowPlayingSource,
   NowPlayingStopResult,
   NowPlayingStream
 } from "../../../shared/nowPlaying";
@@ -15,13 +14,15 @@ import { WatchSyncError } from "../watchSyncHttp";
 import { summarizeStreams, type ParsedSession } from "./classify";
 import { GeoLookup, type GeoLookupOptions, type LocalGeoSource } from "./geo";
 import { HostMonitor } from "./hostStats";
+import { StreamSources, type ResolveSource } from "./streamSources";
 import { NowPlayingError, createLiveAdapter, plexPassActive, type LiveAdapter, type LiveServerConfig, type ServerExtras, type SocketEvent } from "./upstream";
 
 export type NowPlayingEvent = { type: "sessions"; snapshot: NowPlayingSnapshot } | { type: "host"; host: NowPlayingHostEvent };
 export type NowPlayingListener = (event: NowPlayingEvent) => void;
 
 export interface NowPlayingTiming {
-  // How long upstream connections stay up after the last viewer leaves.
+  // How long upstream connections stay up after the last viewer leaves, and how long the streams of a server that
+  // stopped answering keep their local or remote label.
   graceMs: number;
   // Safety poll while the server's socket delivers change events.
   safetyPollMs: number;
@@ -36,6 +37,8 @@ export interface NowPlayingTiming {
   // How long SRTL waits after a stop before checking whether the stream is gone.
   stopVerifyMs: number;
   broadcastDelayMs: number;
+  // How long one update waits for the lookup of where a stream plays from.
+  sourceTimeoutMs: number;
 }
 
 export const defaultNowPlayingTiming: NowPlayingTiming = {
@@ -49,7 +52,8 @@ export const defaultNowPlayingTiming: NowPlayingTiming = {
   extrasMs: 10_000,
   failureThreshold: 3,
   stopVerifyMs: 2500,
-  broadcastDelayMs: 150
+  broadcastDelayMs: 150,
+  sourceTimeoutMs: 1500
 };
 
 interface HostMonitorLike {
@@ -62,7 +66,7 @@ export interface NowPlayingHubOptions {
   loadServers: () => Promise<MediaServerRecord[]>;
   clientIdentifier: () => Promise<string>;
   loadSettings: () => Promise<NowPlayingSettings>;
-  resolveSource: (serverId: string, mappings: MediaServerPrefixMapping[], filePath: string | null) => Promise<NowPlayingSource>;
+  resolveSource: ResolveSource;
   createAdapter?: (config: LiveServerConfig) => LiveAdapter;
   plexPass?: (token: string, clientIdentifier: string) => Promise<boolean>;
   geoFetch?: GeoLookupOptions["fetch"];
@@ -73,19 +77,8 @@ export interface NowPlayingHubOptions {
   onError?: (message: string) => void;
 }
 
-const unknownSource: NowPlayingSource = { status: "unknown", locationName: null, policy: null };
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-// A slow or failed lookup never holds up an update; the card shows the fallback until the next one.
-function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  return Promise.race([
-    promise.catch(() => fallback),
-    new Promise<T>((resolve) => { timer = setTimeout(() => resolve(fallback), ms); })
-  ]).finally(() => clearTimeout(timer));
 }
 
 // A socket that stays open this long counts as working, so the next drop is retried without backoff.
@@ -106,6 +99,9 @@ class ServerWatcher {
   transport: "socket" | "poll" = "poll";
   lastUpdatedAt: string | null = null;
   extras: ServerExtras = {};
+  readonly sources: StreamSources;
+  // When the sessions were cleared because the server stopped answering, until it answers again.
+  private lostAt: number | null = null;
   private failures = 0;
   // Failed opens, and connections that closed soon after opening, since the last one that lasted.
   private socketFailures = 0;
@@ -129,8 +125,11 @@ class ServerWatcher {
     readonly fingerprint: string,
     readonly adapter: LiveAdapter,
     private readonly timing: NowPlayingTiming,
+    resolveSource: ResolveSource,
     private readonly changed: () => void
-  ) {}
+  ) {
+    this.sources = new StreamSources(record.id, resolveSource);
+  }
 
   start(): void {
     void this.refresh().then(() => this.schedulePoll());
@@ -146,6 +145,7 @@ class ServerWatcher {
     this.closeSocket?.();
     this.closeSocket = null;
     this.sessions.clear();
+    this.sources.clear();
   }
 
   private liveStatus(): NowPlayingServerState["status"] {
@@ -297,7 +297,7 @@ class ServerWatcher {
           this.status = "unreachable";
           this.message = `${this.record.name} is not answering (${this.failures} failed attempts). ${publicErrorMessage(error, "")}`.trim();
           // Nothing current is known, so nothing is shown as playing.
-          this.sessions.clear();
+          this.loseSessions();
         }
         return false;
       } finally {
@@ -312,10 +312,16 @@ class ServerWatcher {
   private markUnauthorized(): void {
     this.status = "unauthorized";
     this.message = unauthorizedMessage(this.record.kind);
-    this.sessions.clear();
+    this.loseSessions();
     this.closeSocket?.();
     this.closeSocket = null;
     this.transport = "poll";
+  }
+
+  // The streams may well go on while the server does not answer, so their labels stay for a short while.
+  private loseSessions(): void {
+    this.sessions.clear();
+    this.lostAt ??= Date.now();
   }
 
   // The latest list replaces the previous one: sessions it no longer contains disappear immediately.
@@ -323,6 +329,10 @@ class ServerWatcher {
     this.sessions.clear();
     for (const session of sessions) this.sessions.set(session.sessionKey, session);
     this.adapter.prune?.(sessions);
+    // After a longer silence the server may have restarted and opened its files again.
+    if (this.lostAt !== null && Date.now() - this.lostAt > this.timing.graceMs) this.sources.clear();
+    this.lostAt = null;
+    this.sources.prune(this.sessions);
     this.lastUpdatedAt = new Date().toISOString();
   }
 
@@ -338,6 +348,7 @@ class ServerWatcher {
         this.lastUpdatedAt = new Date().toISOString();
       } else if (this.sessions.delete(event.sessionKey)) {
         this.adapter.prune?.([...this.sessions.values()]);
+        this.sources.prune(this.sessions);
         this.lastUpdatedAt = new Date().toISOString();
       }
       this.changed();
@@ -500,7 +511,7 @@ export class NowPlayingHub {
           }
           existing?.stop();
           const adapter = (this.options.createAdapter ?? createLiveAdapter)({ id: record.id, kind: record.kind, name: record.name, url: record.url, token: record.token, clientIdentifier: clientId });
-          const watcher = new ServerWatcher(record, fingerprint, adapter, this.timing, () => this.scheduleBroadcast());
+          const watcher = new ServerWatcher(record, fingerprint, adapter, this.timing, this.options.resolveSource, () => this.scheduleBroadcast());
           this.watchers.set(record.id, watcher);
           watcher.start();
         }
@@ -638,7 +649,7 @@ export class NowPlayingHub {
         bandwidth: watcher.extras.bandwidth ?? null, resources: watcher.extras.resources ?? null, lastUpdatedAt: watcher.lastUpdatedAt
       });
       const sessions = [...watcher.sessions.values()];
-      const sources = await Promise.all(sessions.map((session) => withTimeout(this.options.resolveSource(record.id, record.prefixMappings, session.filePath), 1500, unknownSource)));
+      const sources = await Promise.all(sessions.map((session) => watcher.sources.source(session, record.prefixMappings, this.timing.sourceTimeoutMs)));
       sessions.forEach((session, index) => {
         streams.push({
           ...session.stream,

@@ -923,7 +923,7 @@ describe("Local or remote on Dupelix streams", () => {
       loadServers: async () => servers,
       clientIdentifier: async () => "client-1",
       loadSettings: async () => ({ geoLookup: false }),
-      resolveSource: (serverId, mappings, filePath) => resolver.resolve(serverId, mappings, filePath),
+      resolveSource: (serverId, mappings, filePath, fresh) => resolver.resolve(serverId, mappings, filePath, fresh),
       createAdapter: (config) => new DupelixLiveAdapter(config, { streamIdleMs: 400 }),
       hostMonitor: idleHost,
       timing: { ...fastTiming, safetyPollMs: 60_000 }
@@ -960,6 +960,22 @@ describe("Local or remote on Dupelix streams", () => {
     // An event without the path drops the label instead of keeping the old one.
     mock.push("session", dupelixSession({ filePath: null }));
     await waitFor(() => view.source(localStream) === "unknown");
+    view.unsubscribe();
+  });
+
+  it("keeps a stream's label when its link is re-pointed, and gives a stream started afterwards the new one", async () => {
+    mock.sessions = [dupelixSession({ filePath: remoteFile })];
+    const view = watchHub([]);
+    await waitFor(() => view.source(localStream) === "remote" && view.latest()!.servers[0]!.status === "live");
+    await context.db.update(schema.mediaLinks).set({ kind: "local" });
+    mock.push("session", { ...dupelixHardwareTranscode(), filePath: remoteFile });
+    await waitFor(() => view.source(remoteStream) === "local");
+    expect(view.source(localStream)).toBe("remote");
+    // The same path back after an event without one is still the file the stream opened.
+    mock.push("session", dupelixSession({ filePath: null }));
+    await waitFor(() => view.source(localStream) === "unknown");
+    mock.push("session", dupelixSession({ filePath: remoteFile }));
+    await waitFor(() => view.source(localStream) === "remote");
     view.unsubscribe();
   });
 

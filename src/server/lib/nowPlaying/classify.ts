@@ -25,6 +25,9 @@ export interface ParsedSession {
   terminateId: string | null;
   // Jellyfin: whether the client accepts remote or media control commands. Dupelix: the session's canStop.
   remoteControl: boolean;
+  // Changes when the server starts another transcode for the same session, which opens the file again. Only Plex
+  // reports one: its transcode session. A seek that restarts the transcoder within it keeps the key.
+  readKey?: string | null;
 }
 
 type Json = Record<string, unknown>;
@@ -350,6 +353,7 @@ export function parsePlexSession(raw: unknown, sourceMetadata: unknown, now: Dat
     posterPath,
     terminateId: str(session?.id),
     remoteControl: false,
+    readKey: str(transcodeSession?.key),
     stream: {
       sessionKey,
       user: { id: str(user?.id), name: text(user?.title) ?? "Unknown user" },

@@ -53,7 +53,7 @@ export function registerNowPlayingRoutes(app: FastifyInstance, db: Db, options: 
     loadServers: () => loadMediaServers(db),
     clientIdentifier: () => mediaServerClientIdentifier(db),
     loadSettings: () => loadNowPlayingSettings(db),
-    resolveSource: (serverId, mappings, filePath) => resolver.resolve(serverId, mappings, filePath),
+    resolveSource: (serverId, mappings, filePath, fresh) => resolver.resolve(serverId, mappings, filePath, fresh),
     geoDatabase: () => geoDatabase?.active() ?? null,
     onError: (message) => app.log.warn(message)
   });

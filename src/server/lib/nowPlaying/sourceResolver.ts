@@ -9,7 +9,8 @@ const unknownSource: NowPlayingSource = { status: "unknown", locationName: null,
 
 // Answers where a playing file lives from SRTL's own records: the media_links row for the mapped symlink path
 // (unique index), else a storage_files row for the path itself (unique index). One lookup per playing file,
-// cached; nothing touches the filesystem.
+// cached; nothing touches the filesystem. A stream that just started asks for a fresh answer, because the file may
+// have been copied since the cached one.
 export class SourceResolver {
   private readonly cache = new Map<string, { value: NowPlayingSource; expiresAt: number }>();
   private readonly inFlight = new Map<string, Promise<NowPlayingSource>>();
@@ -28,24 +29,27 @@ export class SourceResolver {
     return value;
   }
 
-  async resolve(serverId: string, mappings: MediaServerPrefixMapping[], filePath: string | null): Promise<NowPlayingSource> {
+  async resolve(serverId: string, mappings: MediaServerPrefixMapping[], filePath: string | null, fresh = false): Promise<NowPlayingSource> {
     if (!filePath || !filePath.startsWith("/")) return unknownSource;
     const linkPath = toSrtlPath(filePath, mappings);
     const key = `${serverId}\n${linkPath}`;
-    const cached = this.cache.get(key);
-    if (cached && cached.expiresAt > Date.now()) return cached.value;
-    const pending = this.inFlight.get(key);
-    if (pending) return pending;
-    const lookup = this.lookup(linkPath)
-      .then((value) => {
-        this.store(key, value, this.ttlMs);
+    if (!fresh) {
+      // A lookup under way is newer than the cached answer.
+      const pending = this.inFlight.get(key);
+      if (pending) return pending;
+      const cached = this.cache.get(key);
+      if (cached && cached.expiresAt > Date.now()) return cached.value;
+    }
+    const lookup: Promise<NowPlayingSource> = this.lookup(linkPath)
+      .then((value) => ({ value, ttl: this.ttlMs }), () => ({ value: unknownSource, ttl: 15_000 }))
+      .then(({ value, ttl }) => {
+        // A lookup that a fresh one overtook must not replace the newer answer.
+        if (this.inFlight.get(key) === lookup) {
+          this.inFlight.delete(key);
+          this.store(key, value, ttl);
+        }
         return value;
-      })
-      .catch(() => {
-        this.store(key, unknownSource, 15_000);
-        return unknownSource;
-      })
-      .finally(() => this.inFlight.delete(key));
+      });
     this.inFlight.set(key, lookup);
     return lookup;
   }
