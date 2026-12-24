@@ -44,7 +44,7 @@ import { schedulerLockKey } from "./scheduling";
 import { currentStorageFilesById, nextRollingAuditBatch, recordStorageFileAudit, rollingAuditDue, storageFileSizes, type AuditStorageFile } from "./rollingAudit";
 import { currentLinkRow, removeExpectedSymlink, resolveCopyFailures } from "./symlinkCleanup";
 import { arrDiskCheckConfigured, runArrDiskCheck } from "../lib/arrDiskCheck";
-import { brokenLinkMountChecks, brokenLinkRows, brokenLinkSafety, brokenLinkTargetRoot, brokenTargetState, linkFileName, mountWarning } from "../lib/brokenLinks";
+import { brokenLinkMountChecks, brokenLinkRows, brokenLinkSafety, brokenLinkTargetRoot, brokenTargetState, linkFileName, mountWarning, outsideTargetProblem } from "../lib/brokenLinks";
 import { extraLinkCovering, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
 import { currentLinkCounts, EmptiedSectionsError, recordLinkDrops } from "../lib/linkDrops";
 import { assertStorageMounted } from "../lib/storageMounts";
@@ -3443,6 +3443,10 @@ export class JobRunner {
     const preview = await brokenLinkRows(this.db, requestedLinkIds);
     const safety = await brokenLinkSafety(this.db, paths, preview.map((row) => brokenLinkTargetRoot(paths, row.targetPath)));
     if (safety.blocked) throw new ConflictError(`Broken links can't be deleted right now. ${safety.warnings.join(" ")}`);
+    for (const row of preview) {
+      const problem = await outsideTargetProblem(paths, row.targetPath);
+      if (problem) throw new ConflictError(`${row.itemName}: ${problem} Nothing was deleted.`);
+    }
     return this.enqueuePreparedJob("symlink_cleanup", async (transaction) => {
       const rows = await brokenLinkRows(transaction, requestedLinkIds);
       if (rows.length !== requestedLinkIds.length) {
@@ -5606,6 +5610,8 @@ export class JobWorker {
               const target = await brokenTargetState(journal.expectedTargetPath);
               if (target.state === "target_exists") throw new ConflictError("The target exists again, so the link was left in place");
               if (target.state === "unchecked") throw new ConflictError(`${target.detail} The link was left in place`);
+              const outsideProblem = await outsideTargetProblem(paths, journal.expectedTargetPath);
+              if (outsideProblem) throw new BrokenLinkMountDownError(`${outsideProblem} The link was left in place`);
               if (targetRoot !== "other") {
                 const [check] = await brokenLinkMountChecks(paths, [targetRoot]).then((checks) => checks.filter((entry) => entry.rootType === targetRoot));
                 if (check && !check.mounted) {

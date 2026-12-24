@@ -106,6 +106,28 @@ export async function brokenLinkMountChecks(paths: PathsSettings, targetRoots: I
   return checks;
 }
 
+/**
+ * Why a missing target outside both storage locations may only be out of reach, or null. There is no root to check for
+ * these, so the closest folder that does exist must hold something, and must say something about the target's own place:
+ * a folder that also holds the library or a storage location, such as the parent of several mounts, does not.
+ */
+export async function outsideTargetProblem(paths: PathsSettings, targetPath: string): Promise<string | null> {
+  if (brokenLinkTargetRoot(paths, targetPath) !== "other") return null;
+  const roots = [paths.symlinkDir, paths.localDir, paths.remoteDir].filter(Boolean);
+  for (let folder = path.dirname(path.resolve(targetPath)); path.dirname(folder) !== folder; folder = path.dirname(folder)) {
+    let names: string[];
+    try {
+      names = await withFilesystemTimeout(fs.readdir(folder), `Target folder check for ${targetPath}`);
+    } catch (error) {
+      if (isNotFound(error)) continue;
+      return "The folder the link points into could not be read.";
+    }
+    if (names.length > 0 && !roots.some((root) => isPathInside(folder, root))) return null;
+    break;
+  }
+  return "The link points outside both storage locations, to a place that may not be mounted.";
+}
+
 export function mountWarning(check: BrokenLinkMountCheck): string {
   return `The ${rootLabel(check.rootType)} storage at ${check.path || "(not set)"} looks down: ${check.reason ?? "it lists nothing."} Every link into it looks broken while it is down, so nothing can be deleted or rescanned until it is back and a full symlink scan has run.`;
 }
@@ -194,7 +216,13 @@ export async function listBrokenLinkReview(db: Db): Promise<BrokenLinkReview> {
   const mountsUp = safety.mounts.every((check) => check.mounted);
   const notListed = { targetExists: 0, changed: 0, unchecked: 0 };
   // With a mount down every recheck would say "gone", so the last scan's list is shown as it is, and nothing can be deleted.
-  const states = mountsUp ? await mapLimit(rows, recheckConcurrency, (row) => inspectBrokenLink(row.linkPath, row.targetPath)) : null;
+  const states = mountsUp
+    ? await mapLimit(rows, recheckConcurrency, async (row): Promise<BrokenLinkDiskState> => {
+        const state = await inspectBrokenLink(row.linkPath, row.targetPath);
+        const problem = state.state === "broken" ? await outsideTargetProblem(paths, row.targetPath) : null;
+        return problem ? { state: "unchecked", detail: problem } : state;
+      })
+    : null;
   const items: BrokenLinkItem[] = [];
   rows.forEach((row, index) => {
     const state = states?.[index]?.state ?? "broken";

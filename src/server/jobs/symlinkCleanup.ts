@@ -359,7 +359,18 @@ export async function removeExpectedSymlink(symlinkRoot: string, linkPath: strin
   if (!finalStat.isSymbolicLink() || finalStat.dev !== firstStat.dev || finalStat.ino !== firstStat.ino) {
     throw new ConflictError("Symlink changed while cleanup was being prepared; nothing was removed");
   }
-  await options.beforeUnlink?.();
+  if (options.beforeUnlink) {
+    await options.beforeUnlink();
+    // Those checks can take a while on slow storage, and something may have replaced the link meanwhile.
+    const lastStat = await withFilesystemTimeout(fs.lstat(linkPath), `Last inspection of ${lower} ${linkPath}`).catch((error: unknown) => {
+      if (errorCode(error) === "ENOENT") return null;
+      throw error;
+    });
+    const lastTarget = lastStat?.isSymbolicLink() ? await withFilesystemTimeout(fs.readlink(linkPath), `Last target read for ${lower} ${linkPath}`) : null;
+    if (!lastStat || lastTarget !== rawTarget || lastStat.dev !== firstStat.dev || lastStat.ino !== firstStat.ino) {
+      throw new ConflictError("The library path changed while the link was being checked; nothing was removed");
+    }
+  }
   // unlink removes the symlink itself, never what it points at.
   await withFilesystemTimeout(fs.unlink(linkPath), `Removal of ${lower} ${linkPath}`);
   return "removed";
