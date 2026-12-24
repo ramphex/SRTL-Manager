@@ -4,6 +4,60 @@ All notable changes are documented here. The project follows Semantic Versioning
 
 ## [Unreleased]
 
+## [0.1.6-beta.8] - 2026-12-24
+
+Fixes from a full security review: copies and purges are much more careful when storage goes missing, one person can no longer block Now Playing or library search for everyone, and the stack helper and invitations close several gaps. Database migrations 42 and 43 record where library links into storage really lead and which copies are deleting their source.
+
+### Added
+
+- **Free space check.** A copy to local storage is refused before it starts when the file would not fit.
+- **Confirmation after a large drop in links.** A scan stops when a library folder that had links, or a storage folder that had files, is suddenly empty. Purges wait when most of a small library folder, a quarter of a larger one, or 1,000 or more links disappear at once. **Emptied on purpose** or **They are gone** lets them continue. Renaming titles in Radarr or Sonarr does not count as links disappearing.
+- **Signed images.** Published images carry a build provenance statement that the GitHub CLI can verify. Both the amd64 and arm64 images are scanned, and the scanned image is exactly the one published.
+- **Optional memory limits** in `docker-compose.yml`: `SRTL_API_MEMORY_LIMIT`, `SRTL_WORKER_MEMORY_LIMIT` and `SRTL_POSTGRES_MEMORY_LIMIT`.
+
+### Changed
+
+- **Delete remote source after copy now works for scanned links.** Before, the source was usually kept. The source is set aside, the local copy is opened and checked again, and the library on disk is checked for other links to it before it is deleted. That needs a complete symlink scan from the last 24 hours; otherwise the source is kept with a warning.
+- Each person can have up to 20 audits waiting, and the same audit cannot be queued twice.
+- A library search can have up to 40 words and 300 characters, and stops after 5 seconds. The work list search waits for a pause in typing and cancels searches you have moved past.
+- SRTL's app, data and web folders are refused as the backup location.
+- **Stack helper 2.1.0.** Compose runs only in folders and files that nobody but root can change. An update is refused when the running containers were started with other compose files or another project name. The worker gets its own secret, which can only read the status. The installer also works without a terminal on Debian and Ubuntu.
+- The action audit records changes to settings, media servers, Radarr, Sonarr, watch sync and path migrations by field name, never by value.
+- `docker-compose.yml` runs Postgres with a read-only root filesystem and minimal privileges, rotates container logs, and limits process counts.
+- Library folder names can no longer start with a dot.
+- The image is smaller and has no setuid programs. Dependencies and Debian packages are updated.
+
+### Fixed
+
+- A copy no longer writes to the disk under an unmounted storage folder.
+- Files on storage that is not mounted are no longer treated as already deleted, so their links stay.
+- Files that a link reaches by another path, such as a symlinked folder inside storage, are no longer listed or purged as orphans.
+- A title rescan no longer marks links missing when the rest of its library folder is gone too.
+- Purges and source deletes follow every library link again right before deleting, so a storage folder that was moved or replaced by a symlink since the last scan keeps its files.
+- Broken links are not deleted while the storage they point to may be unmounted.
+- Opening and closing Now Playing quickly no longer uses up its connections. Each account has its own limit, and some places are kept for admins.
+- A mistyped health check address on one stack no longer breaks the Stacks page, the status or the start order.
+- A join that fails part way is cleaned up, or listed as **Join failed** until it is.
+- The ordered start at boot can be turned on with current Docker versions.
+- Moderators copy invite links with the correct address.
+- Invalid ids get a clear error instead of a server error, and failed jobs no longer show database queries.
+
+### Security
+
+- Disabling or deleting an account ends the invite links it made, and people whose access was removed or ran out cannot return through the same link.
+- Repeated wrong passwords at a password prompt pause that prompt for a short time. You stay signed in.
+- One client cannot hold every sign-in slot, and a busy sign-in waits briefly instead of failing.
+- Webhooks refused for a wrong secret appear in Security activity.
+- Outbound address checks cover IPv6 forms that contain an IPv4 address, and inline styles are no longer allowed.
+- Media tools run without SRTL's environment and can only open local files.
+- The development server no longer serves the data folder, backups or other private files.
+
+### Upgrade notes
+
+Migrations 42 and 43 run by themselves, and no setting needs to change. A library with more than 5,000 links needs one full symlink scan after the update before orphan purges and remote source deletes work again. To use the new `docker-compose.yml`, replace the old file and run `docker compose up -d`; the data folder stays the same.
+
+With stack management, update the helper to 2.1.0, then run `sudo srtl-stack-helper setup` once to give the worker its own secret. Everything keeps working until then. After that, file work pauses if the worker's secret is wrong or missing. Compose folders, their parents and their files must be writable by root only. See [Stack management](docs/stack-management.md).
+
 ## [0.1.6-beta.7] - 2026-12-18
 
 SRTL can optionally hand out invite links that let people join your Plex and Jellyfin servers, and removes their access again when it runs out. Stacks are now managed from Settings, and the stack helper installs, updates and uninstalls with one command each. Database migration 41 adds the invitation tables.
