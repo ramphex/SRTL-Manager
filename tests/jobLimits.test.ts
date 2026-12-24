@@ -82,7 +82,7 @@ describe("free space before a copy", () => {
     const job = await library.job(jobId);
     expect(job.status).toBe("failed");
     expect(job.events).toContain("Not enough free space");
-    await expect(exists(copy)).resolves.toBe(false);
+    await expect(exists(path.dirname(copy))).resolves.toBe(false);
     expect((await library.links())[0]!.kind).toBe("remote");
   });
 

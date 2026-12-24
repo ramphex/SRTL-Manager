@@ -630,7 +630,10 @@ function sameMovedFile(before: CopyFileIdentity, after: CopyFileIdentity): boole
 const freeSpaceMarginBytes = 512 * 1024 * 1024;
 
 /** Refuses a copy that would not fit. Storage that does not report usable numbers is not held up. */
-async function assertEnoughFreeSpace(directory: string, sizeBytes: number): Promise<void> {
+async function assertEnoughFreeSpace(destinationRoot: string, destinationPath: string, sizeBytes: number): Promise<void> {
+  // The nearest folder that exists, because a folder inside the storage can be a mount of its own.
+  let directory = path.dirname(destinationPath);
+  while (directory !== path.resolve(destinationRoot) && isPathInside(destinationRoot, directory) && !(await fs.lstat(directory).catch(() => null))) directory = path.dirname(directory);
   const stat = await withFilesystemTimeout(fs.statfs(directory), "Free space check").catch(() => null);
   if (!stat || !(stat.bsize > 0) || !(stat.blocks > 0) || !(stat.bavail >= 0) || stat.bavail > stat.blocks) return;
   const free = stat.bavail * stat.bsize;
@@ -936,6 +939,8 @@ export async function copyMediaLink(
     const { dev } = await withFilesystemTimeout(fs.stat(destinationRoot, { bigint: true }), "Destination root check");
     if (dev !== destinationDevice) throw new Error("Destination storage was unmounted or replaced during the copy; the symlink was not changed");
   };
+  // With no file there yet a transfer is certain, so space is checked before any folder is created.
+  if (!(await destinationState(destinationPath))) await assertEnoughFreeSpace(destinationRoot, destinationPath, sourceStatBefore.size);
   await createDestinationParent(destinationRoot, destinationPath);
 
   const initialDestinationState = await destinationState(destinationPath);
@@ -998,7 +1003,7 @@ export async function copyMediaLink(
     });
   }
 
-  await assertEnoughFreeSpace(path.dirname(destinationPath), sourceStatBefore.size);
+  if (initialDestinationState) await assertEnoughFreeSpace(destinationRoot, destinationPath, sourceStatBefore.size);
   const tempPath = tempFilePath(destinationPath);
   let displacedDestinationPath: string | null = null;
   let destinationDisplaced = false;
@@ -1146,6 +1151,7 @@ export async function copyMediaLink(
         await fs.rename(destinationPath, displacedDestinationPath!);
         destinationDisplaced = true;
         displacedIdentity = await requireCopyFileIdentity(displacedDestinationPath!, "Displaced destination");
+        if (destinationStateBeforePromotion && !sameMovedFile(destinationStateBeforePromotion, displacedIdentity)) throw new Error("The existing destination was replaced while it was being moved aside; the symlink was not changed");
       });
       if (!displacedIdentity) throw new Error("Displaced destination identity was not captured");
       await reportOperation?.({

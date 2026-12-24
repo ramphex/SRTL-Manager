@@ -3,10 +3,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { defaultAuditRunner } from "../src/server/lib/auditor";
 import { assertReadableRegularFile, openFileWithTimeout, sameEntry, setCreatedMode } from "../src/server/lib/filesystemSafety";
 import { readFileHead } from "../src/server/lib/fileHeaders";
 import { deleteHoldingEntry, moveIntoHoldingArea } from "../src/server/lib/holdingArea";
-import { childEnvironment, localInputArgs } from "../src/server/lib/mediaCommands";
+import { probeMedia } from "../src/server/lib/mediaIntegrity";
 import { isPathInside, safeRelativePath } from "../src/server/lib/media";
 import { openAndClose } from "../src/server/lib/openCheck";
 import { sectionNameSchema } from "../src/server/lib/sectionSettings";
@@ -131,8 +132,25 @@ it("keeps names that start with dots apart from paths that lead out", () => {
 });
 
 it("gives media tools neither the server's secrets nor the network", async () => {
-  vi.stubEnv("SRTL_SECRET_KEY", "secret");
-  expect(Object.keys(childEnvironment()).sort()).toEqual(["LC_ALL", "PATH"]);
-  expect(localInputArgs).toEqual(["-protocol_whitelist", "file,pipe"]);
-  vi.unstubAllEnvs();
+  const tools = path.join(root, "tools");
+  const report = path.join(root, "report");
+  for (const tool of ["ffmpeg", "ffprobe", "cmp"]) {
+    await write(path.join(tools, tool), `#!/bin/sh\necho "$0 $@" >> '${report}'\nenv >> '${report}'\n`);
+    await fs.chmod(path.join(tools, tool), 0o755);
+  }
+  const media = await write(path.join(root, "A.mkv"), "video");
+  vi.stubEnv("SRTL_SECRET_KEY", "not for tools");
+  vi.stubEnv("PATH", `${tools}:/usr/bin:/bin`);
+  try {
+    await defaultAuditRunner.runFfmpeg("fast", media);
+    await defaultAuditRunner.runCmp(media, media);
+    await probeMedia(media);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+  const lines = (await fs.readFile(report, "utf8")).split("\n");
+  const calls = lines.filter((line) => line.startsWith(tools));
+  expect(new Set(calls.map((line) => path.basename(line.split(" ")[0]!)))).toEqual(new Set(["ffmpeg", "ffprobe", "cmp"]));
+  for (const call of calls.filter((line) => !line.startsWith(path.join(tools, "cmp")))) expect(call).toContain("-protocol_whitelist file,pipe");
+  expect(lines.join("\n")).not.toContain("not for tools");
 });
