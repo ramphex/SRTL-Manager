@@ -61,26 +61,29 @@ export class ConcurrencyGate {
     };
   }
 
-  /** Like {@link tryAcquire}, but waits its turn. Null means the queue is full or the wait ran out. */
-  async acquire(key = ""): Promise<(() => void) | null> {
+  /** Like {@link tryAcquire}, but waits its turn. Null means the queue is full, the wait ran out, or `signal` aborted it. */
+  async acquire(key = "", signal?: AbortSignal): Promise<(() => void) | null> {
+    if (signal?.aborted) return null;
     const free = this.tryAcquire(key);
     if (free) return free;
     if (this.waiting.length >= this.maxWaiting || this.waiting.filter((waiter) => waiter.key === key).length >= this.maxWaitingPerKey) return null;
     return new Promise((resolve) => {
+      const finish = (release: (() => void) | null) => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", leave);
+        this.waiting = this.waiting.filter((other) => other !== waiter);
+        resolve(release);
+      };
+      const leave = () => finish(null);
       const waiter: Waiter = {
         key,
         start: () => {
           const release = this.tryAcquire(key);
-          if (!release) return;
-          clearTimeout(timer);
-          this.waiting = this.waiting.filter((other) => other !== waiter);
-          resolve(release);
+          if (release) finish(release);
         }
       };
-      const timer = setTimeout(() => {
-        this.waiting = this.waiting.filter((other) => other !== waiter);
-        resolve(null);
-      }, this.waitMs);
+      const timer = setTimeout(leave, this.waitMs);
+      signal?.addEventListener("abort", leave);
       this.waiting.push(waiter);
     });
   }

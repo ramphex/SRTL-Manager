@@ -49,4 +49,24 @@ describe("ConcurrencyGate", () => {
     release();
     expect(gate.inUse).toBe(0);
   });
+
+  it("gives up the place of a request that is aborted while it waits, and never one that already runs", async () => {
+    const gate = new ConcurrencyGate(1, { maxWaiting: 3, waitMs: 1_000 });
+    const running = new AbortController();
+    const release = (await gate.acquire("a", running.signal))!;
+    const left = new AbortController();
+    const abandoned = gate.acquire("a", left.signal);
+    const next = gate.acquire("a");
+    left.abort();
+    expect(await abandoned).toBeNull();
+    expect(gate.waitingCount).toBe(1);
+    running.abort();
+    expect(gate.inUse).toBe(1);
+    release();
+    const releaseNext = (await next)!;
+    expect(releaseNext).not.toBeNull();
+    releaseNext();
+    expect(await gate.acquire("a", left.signal)).toBeNull();
+    expect(gate.inUse).toBe(0);
+  });
 });

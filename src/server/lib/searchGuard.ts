@@ -16,6 +16,8 @@ const searchSlots = 2;
 const searchWaitMs = 15_000;
 const rememberedSearchMs = 10 * 60_000;
 const rememberedSearchLimit = 1_000;
+/** Ends a request nobody is waiting for any more. The client never sees it. */
+const clientClosedRequest = 499;
 
 function searchBusy(): AppError {
   return new AppError("The search took too long. Try again with fewer or more specific words.", 503, { code: "search_timeout" });
@@ -52,12 +54,19 @@ export class SearchGuard {
     return request.adminSession ? `user:${request.adminSession.userId}` : `client:${clientBucket(request.ip)}`;
   }
 
-  async run<T>(request: FastifyRequest, reply: FastifyReply, input: SearchRequest, search: (db: Db) => Promise<T>): Promise<T> {
+  async run<T>(request: FastifyRequest, reply: FastifyReply, input: SearchRequest, search: (db: Db) => Promise<T>): Promise<T | FastifyReply> {
+    // Typing on cancels the search before it. One still waiting for its turn then gives its place up.
+    const clientGone = new AbortController();
+    reply.raw.once("close", () => clientGone.abort());
     if (input.search.length > maxSearchLength) throw new AppError(`Search for at most ${maxSearchLength} characters.`, 400, { code: "search_too_long" });
     if (parseSearchQuery(input.search).length > maxSearchWords) throw new AppError(`Search for at most ${maxSearchWords} words.`, 400, { code: "search_too_long" });
     const requester = SearchGuard.requester(request);
     await this.count(request, reply, requester, input);
-    const release = await this.gate.acquire(requester);
+    const release = await this.gate.acquire(requester, clientGone.signal);
+    if (clientGone.signal.aborted) {
+      release?.();
+      return reply.code(clientClosedRequest).send();
+    }
     if (!release) throw searchBusy();
     try {
       return await this.db.transaction(async (transaction) => {
