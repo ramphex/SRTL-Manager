@@ -42,6 +42,25 @@ describe("outbound address policy", () => {
     }
   });
 
+  it("judges an IPv4 address inside an IPv6 one as that IPv4 address", () => {
+    configureOutboundPolicy(defaultOutboundPolicy);
+    for (const address of ["::127.0.0.1", "::ffff:0:127.0.0.1", "64:ff9b::7f00:1", "64:ff9b::127.0.0.1", "0:0:0:0:0:ffff:7f00:1"]) expect(outboundAddressProblem(address), address).toBe("loopback");
+    for (const address of ["::169.254.169.254", "::ffff:0:169.254.169.254", "64:ff9b::a9fe:a9fe"]) expect(outboundAddressProblem(address), address).toBe("reserved");
+    for (const address of ["64:ff9b::203.0.113.10", "::ffff:0:192.168.1.20"]) expect(outboundAddressAllowed(address), address).toBe(true);
+    configureOutboundPolicy(parseOutboundPolicy("192.168.1.0/24"));
+    expect(outboundAddressAllowed("64:ff9b::192.168.1.20")).toBe(true);
+    expect(outboundAddressProblem("64:ff9b::192.168.2.20")).toBe("not-allowed");
+  });
+
+  it("never reaches tunnel, benchmarking and deprecated ranges, whatever the allow list says", () => {
+    configureOutboundPolicy(parseOutboundPolicy("private,public,loopback"));
+    for (const address of ["2002:a9fe:a9fe::1", "2001:0:1234::1", "64:ff9b:1::a9fe:a9fe", "198.18.0.1", "198.19.255.255", "192.0.0.170", "fec0::1", "::ffff:198.18.0.1"]) {
+      expect(outboundAddressProblem(address), address).toBe("reserved");
+      expect(outboundAddressAllowed(address, { trusted: true }), address).toBe(false);
+    }
+    for (const address of ["198.17.0.1", "198.20.0.1", "192.0.1.1", "2001:db8::1", "2003::1"]) expect(outboundAddressAllowed(address), address).toBe(true);
+  });
+
   it("limits requests to the listed classes and ranges when SRTL_OUTBOUND_ALLOW_CIDRS is set", () => {
     configureOutboundPolicy(parseOutboundPolicy("192.168.1.0/24, 10.1.2.3 loopback"));
     expect(outboundAddressAllowed("192.168.1.200")).toBe(true);
