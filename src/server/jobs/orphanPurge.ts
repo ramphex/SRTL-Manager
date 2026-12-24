@@ -7,7 +7,7 @@ import { getJsonSetting, getSectionSettings, nowIso, type Db, type DbExecutor } 
 import * as schema from "../db/schema";
 import { ConflictError, publicErrorMessage } from "../errors";
 import { parseEpisodeNumbers } from "../lib/episodeNumbers";
-import { extraLinkCovering, extraLinkTouchingFolder, extraSymlinkFolders, extraSymlinkRefusal, readExtraSymlinks, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
+import { addIndirectLibraryLinks, extraLinkCovering, extraLinkTouchingFolder, extraSymlinkFolders, extraSymlinkRefusal, isLibraryLink, readExtraSymlinks, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
 import { assertExistingPathInside, assertPathParentInside, withFilesystemTimeout } from "../lib/filesystemSafety";
 import { openAndClose, openErrorCode, type OpenCheck } from "../lib/openCheck";
 import { assertStillInside, deleteHoldingEntry, inspectHoldingEntry, moveIntoHoldingArea, moveOutOfHoldingArea, removeEmptyHoldingFolders } from "../lib/holdingArea";
@@ -339,7 +339,9 @@ function leftoverProtection(
   if (copyDirectories.has(directory)) return { kind: "copy", reason: "Part of an unfinished copy", inUse: null };
   // Any link counts, whatever the file type it points at, and so does a link to this folder or one above it.
   if (linkedDirectories.has(directory) || isCoveredByPath(linkedTargets, directory)) return { kind: "link", reason: "A symlink points into this folder", inUse: "library_link" };
-  if (extra && (extraDirectories.has(directory) || extraLinkCovering(extra, directory))) return { kind: "link", reason: "A symlink in an extra symlink folder points into this folder", inUse: "extra_link" };
+  const extraLink = extra ? (extraLinkCovering(extra, directory) ?? (extraDirectories.has(directory) ? extraLinkTouchingFolder(extra, directory) : null)) : null;
+  if (extraLink && isLibraryLink(extra!, extraLink)) return { kind: "link", reason: "A symlink points into this folder", inUse: "library_link" };
+  if (extraLink) return { kind: "link", reason: "A symlink in an extra symlink folder points into this folder", inUse: "extra_link" };
   if (now - Number(row.newestMtimeMs) < purgeGraceMs) return { ...recentProtection, inUse: null };
   return null;
 }
@@ -393,6 +395,7 @@ async function purgedFiles(db: DbExecutor, rootType: StorageRootType): Promise<M
 export async function listOrphanReview(db: Db, rootType: StorageRootType, holdDays: number, now = Date.now()): Promise<OrphanReview> {
   const [settings, paths] = await Promise.all([getSectionSettings(db), getJsonSetting<PathsSettings>(db, "paths", { symlinkDir: "", localDir: "", remoteDir: "" })]);
   const extra = await readExtraSymlinks(paths, settings.sections);
+  await addIndirectLibraryLinks(extra, paths, await linksWithoutFile(db));
   const [rows, library, staleness, storageInventory, folders, purged] = await Promise.all([
     orphanRows(db, rootType),
     libraryLinks(db, settings, now),
@@ -442,7 +445,12 @@ export async function listOrphanReview(db: Db, rootType: StorageRootType, holdDa
     return matches;
   };
   const noTitles: IndexedTitle[] = [];
-  const shownRows = rows.flatMap((row, index) => (extraLinkCovering(extra, row.file_path) ? [] : [{ row, index }]));
+  const fileLinks: string[] = [];
+  const shownRows = rows.flatMap((row, index) => {
+    const link = extraLinkCovering(extra, row.file_path);
+    if (link) fileLinks.push(link);
+    return link ? [] : [{ row, index }];
+  });
   const items: OrphanReviewItem[] = shownRows.map(({ row, index }) => {
     const category = classify(row, library);
     const sizeBytes = Number(row.size_bytes);
@@ -509,22 +517,24 @@ export async function listOrphanReview(db: Db, rootType: StorageRootType, holdDa
     linkDrops: staleness.linkDrops ?? [],
     storageStaleWarning: storageStaleness(storageInventory, now),
     extraSymlinks: { folders: extra.folders, linkCount: extra.linkCount, unmatchedCount: extra.unmatchedCount, problems: extra.problems },
-    skippedInUse: skippedInUseSummary(rows.length - shownRows.length, folders),
+    skippedInUse: skippedInUseSummary(fileLinks, extra, folders),
     cameBackAfterPurgeCount: items.filter((item) => item.cameBackAfterPurge).length,
     holdDays
   };
 }
 
-// Library-linked files are never orphan rows, so every skipped file is held by an extra folder link.
-function skippedInUseSummary(extraLinkedFiles: number, folders: LeftoverFolderReview[]): OrphanSkippedInUse {
-  const byReason: Record<OrphanInUseReason, number> = { library_link: 0, extra_link: extraLinkedFiles };
+// Files the inventory ties to a library link are never orphan rows. A skipped one is held by a link in an extra folder,
+// or by a library link that reaches it by another path.
+function skippedInUseSummary(fileLinks: string[], extra: ExtraSymlinks, folders: LeftoverFolderReview[]): OrphanSkippedInUse {
+  const byLibrary = fileLinks.filter((link) => isLibraryLink(extra, link)).length;
+  const byReason: Record<OrphanInUseReason, number> = { library_link: byLibrary, extra_link: fileLinks.length - byLibrary };
   let skippedFolders = 0;
   for (const folder of folders) {
     if (!folder.inUse) continue;
     byReason[folder.inUse] += 1;
     skippedFolders += 1;
   }
-  return { total: extraLinkedFiles + skippedFolders, files: extraLinkedFiles, folders: skippedFolders, byReason };
+  return { total: fileLinks.length + skippedFolders, files: fileLinks.length, folders: skippedFolders, byReason };
 }
 
 // Recomputed under the job's admission transaction so only files that are orphans right now can be queued.
@@ -552,7 +562,16 @@ export async function extraSymlinksForPurge(db: DbExecutor, paths: PathsSettings
   const extra = await readExtraSymlinks(paths, extraSymlinkFolders().length > 0 ? (await getSectionSettings(db)).sections : []);
   const refusal = extraSymlinkRefusal(extra);
   if (refusal) throw new ConflictError(refusal);
+  await addIndirectLibraryLinks(extra, paths, await linksWithoutFile(db));
   return extra;
+}
+
+// Links the inventory could not tie to a stored file by path alone.
+async function linksWithoutFile(db: DbExecutor): Promise<Array<{ linkPath: string; targetPath: string }>> {
+  return db
+    .select({ linkPath: schema.mediaLinks.linkPath, targetPath: schema.mediaLinks.targetPath })
+    .from(schema.mediaLinks)
+    .where(and(isNull(schema.mediaLinks.missingSince), isNull(schema.mediaLinks.resolvedStorageFileId)));
 }
 
 // Recomputed under the job's admission transaction, like purgeableOrphans. A damaged file may have library symlinks: they go with it.
@@ -576,7 +595,9 @@ export async function purgeableDamagedFiles(db: DbExecutor, storageFileIds: numb
   return { eligible, rejected };
 }
 
-async function findLiveSymlinkTo(directory: string, target: string, depth = 3): Promise<string | null> {
+async function findLiveSymlinkTo(directory: string, target: string, depth = 3, realTarget?: string): Promise<string | null> {
+  // Another spelling of the same path, such as a second mount, is only followed for links with the file's own name.
+  const real = realTarget ?? (await withFilesystemTimeout(fs.realpath(target), `Resolving ${target}`).catch(() => target));
   let entries: import("node:fs").Dirent[];
   try {
     entries = await withFilesystemTimeout(fs.readdir(directory, { withFileTypes: true }), `Reading symlink folder ${directory}`);
@@ -588,9 +609,11 @@ async function findLiveSymlinkTo(directory: string, target: string, depth = 3): 
     const entryPath = path.join(directory, entry.name);
     if (entry.isSymbolicLink()) {
       const raw = await withFilesystemTimeout(fs.readlink(entryPath), `Reading symlink ${entryPath}`);
-      if (path.resolve(path.dirname(entryPath), raw) === target) return entryPath;
+      const linked = path.resolve(path.dirname(entryPath), raw);
+      if (linked === target) return entryPath;
+      if (path.basename(linked) === path.basename(target) && (await withFilesystemTimeout(fs.realpath(linked), `Resolving symlink ${entryPath}`).catch(() => null)) === real) return entryPath;
     } else if (entry.isDirectory() && depth > 0) {
-      const found = await findLiveSymlinkTo(entryPath, target, depth - 1);
+      const found = await findLiveSymlinkTo(entryPath, target, depth - 1, real);
       if (found) return found;
     }
   }
