@@ -1,4 +1,7 @@
 import { clientBucket } from "./clientAddress";
+import { ConcurrencyGate } from "./concurrencyGate";
+
+export { ConcurrencyGate } from "./concurrencyGate";
 
 export interface ThrottlePolicy {
   /** Failures allowed before the first lockout. */
@@ -303,33 +306,17 @@ export class LoginThrottle {
   }
 }
 
+/** Two checks at once keeps the peak near 256 MB and leaves thread pool room for file work. */
+export const passwordVerificationSlots = 2;
+
 /**
  * Caps how many password checks run at once. Each scrypt check at the current
  * cost takes about 128 MB and a few hundred milliseconds on Node's small
  * thread pool, so unbounded parallel sign-ins could exhaust memory or starve
- * other work. A request that finds no free slot is answered 429 straight away.
+ * other work. One client network (see {@link clientNetwork}) gets one slot at a
+ * time, and an attempt that finds its slot taken waits a few seconds before it
+ * is answered 429.
  */
-export class ConcurrencyGate {
-  private active = 0;
-
-  constructor(readonly slots: number) {}
-
-  get inUse(): number {
-    return this.active;
-  }
-
-  /** Returns a release function, or null when every slot is busy. */
-  tryAcquire(): (() => void) | null {
-    if (this.active >= this.slots) return null;
-    this.active += 1;
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      this.active -= 1;
-    };
-  }
+export function createPasswordVerificationGate(): ConcurrencyGate {
+  return new ConcurrencyGate(passwordVerificationSlots, { perKey: 1, maxWaiting: 40, maxWaitingPerKey: 4, waitMs: 5_000 });
 }
-
-/** Two checks at once keeps the peak near 256 MB and leaves thread pool room for file work. */
-export const passwordVerificationSlots = 2;

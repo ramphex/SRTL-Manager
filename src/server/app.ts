@@ -16,7 +16,7 @@ import packageJson from "../../package.json";
 import type { AppConfig } from "./config";
 import { loadConfig, secretKeyOptions } from "./config";
 import { dummyPasswordHash, findActiveSession, hasOwner, type SessionPolicy } from "./auth";
-import { ConcurrencyGate, LoginThrottle, passwordVerificationSlots } from "./loginThrottle";
+import { createPasswordVerificationGate, LoginThrottle } from "./loginThrottle";
 import { pruneSecurityEvents } from "./securityEvents";
 import { createSessionAccess, sessionCookieSettings } from "./sessionAccess";
 import { SetupTokenGate } from "./setupToken";
@@ -411,7 +411,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
     sessions,
     setupTokens,
     throttle,
-    verificationGate: new ConcurrencyGate(passwordVerificationSlots),
+    verificationGate: createPasswordVerificationGate(),
     securityEventRetentionDays: config.jobHistoryRetentionDays,
     stacksEnabled: config.stacks.enabled && (options.stackHelper !== undefined ? options.stackHelper !== null : true),
     invitesEnabled: config.invites.enabled

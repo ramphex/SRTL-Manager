@@ -25,10 +25,12 @@ import { first, type Db } from "../db/database";
 import { AppError } from "../errors";
 import * as schema from "../db/schema";
 import { markOnboardingAccountCreated } from "../lib/onboarding";
+import { clientNetwork } from "../clientAddress";
 import { ConcurrencyGate, LoginThrottle } from "../loginThrottle";
 import { listSecurityEvents, recordSecurityEvent } from "../securityEvents";
 import { sessionClient, type SessionAccess } from "../sessionAccess";
 import { setupStatusVisibleTo, type SetupTokenGate } from "../setupToken";
+import { idParamsSchema, idSchema } from "../requestIds";
 import { describeUserAgent, minimumPasswordLength, type AuthMe, type AuthSessionList, type SecurityEventPage } from "../../shared/auth";
 import { roleHasPermission } from "../../shared/permissions";
 
@@ -71,10 +73,10 @@ const userSettingsSchema = z
     path: ["confirmNewPassword"]
   });
 
-const sessionIdSchema = z.object({ id: z.coerce.number().int().positive() });
+const sessionIdSchema = idParamsSchema;
 const securityEventQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
-  before: z.coerce.number().int().positive().optional()
+  before: idSchema.optional()
 });
 
 const loginFailed = "Invalid username or password";
@@ -168,7 +170,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: Db, options: AuthRo
     // Checked first, so a locked client never takes a password check slot.
     const blocked = throttle.check(body.username, request.ip);
     if (!blocked.allowed) throw signInLocked(reply, blocked.retryAfterMs);
-    const release = verificationGate.tryAcquire();
+    const release = await verificationGate.acquire(clientNetwork(request.ip));
     if (!release) throw signInBusy(reply);
     let succeeded: { result: NonNullable<Awaited<ReturnType<typeof authenticate>>>; started: NonNullable<Awaited<ReturnType<typeof createSessionForSignIn>>> };
     try {
@@ -227,7 +229,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: Db, options: AuthRo
     const user = await first(db.select().from(schema.adminUsers).where(eq(schema.adminUsers.id, session.userId)).limit(1));
     if (!user) return reply.code(401).send({ error: "Authentication required" });
 
-    const release = verificationGate.tryAcquire();
+    const release = await verificationGate.acquire(clientNetwork(request.ip));
     if (!release) throw signInBusy(reply);
     let passwordMatches: boolean;
     try {
