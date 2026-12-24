@@ -21,8 +21,7 @@ export type NowPlayingEvent = { type: "sessions"; snapshot: NowPlayingSnapshot }
 export type NowPlayingListener = (event: NowPlayingEvent) => void;
 
 export interface NowPlayingTiming {
-  // How long upstream connections stay up after the last viewer leaves, and how long the streams of a server that
-  // stopped answering keep their local or remote label.
+  // How long upstream connections stay up after the last viewer leaves.
   graceMs: number;
   // Safety poll while the server's socket delivers change events.
   safetyPollMs: number;
@@ -99,9 +98,6 @@ class ServerWatcher {
   transport: "socket" | "poll" = "poll";
   lastUpdatedAt: string | null = null;
   extras: ServerExtras = {};
-  readonly sources: StreamSources;
-  // When the sessions were cleared because the server stopped answering, until it answers again.
-  private lostAt: number | null = null;
   private failures = 0;
   // Failed opens, and connections that closed soon after opening, since the last one that lasted.
   private socketFailures = 0;
@@ -125,11 +121,10 @@ class ServerWatcher {
     readonly fingerprint: string,
     readonly adapter: LiveAdapter,
     private readonly timing: NowPlayingTiming,
-    resolveSource: ResolveSource,
+    // Outlives this watcher, so labels survive a pause in watching.
+    readonly sources: StreamSources,
     private readonly changed: () => void
-  ) {
-    this.sources = new StreamSources(record.id, resolveSource);
-  }
+  ) {}
 
   start(): void {
     void this.refresh().then(() => this.schedulePoll());
@@ -145,7 +140,6 @@ class ServerWatcher {
     this.closeSocket?.();
     this.closeSocket = null;
     this.sessions.clear();
-    this.sources.clear();
   }
 
   private liveStatus(): NowPlayingServerState["status"] {
@@ -297,7 +291,7 @@ class ServerWatcher {
           this.status = "unreachable";
           this.message = `${this.record.name} is not answering (${this.failures} failed attempts). ${publicErrorMessage(error, "")}`.trim();
           // Nothing current is known, so nothing is shown as playing.
-          this.loseSessions();
+          this.sessions.clear();
         }
         return false;
       } finally {
@@ -312,16 +306,10 @@ class ServerWatcher {
   private markUnauthorized(): void {
     this.status = "unauthorized";
     this.message = unauthorizedMessage(this.record.kind);
-    this.loseSessions();
+    this.sessions.clear();
     this.closeSocket?.();
     this.closeSocket = null;
     this.transport = "poll";
-  }
-
-  // The streams may well go on while the server does not answer, so their labels stay for a short while.
-  private loseSessions(): void {
-    this.sessions.clear();
-    this.lostAt ??= Date.now();
   }
 
   // The latest list replaces the previous one: sessions it no longer contains disappear immediately.
@@ -329,9 +317,7 @@ class ServerWatcher {
     this.sessions.clear();
     for (const session of sessions) this.sessions.set(session.sessionKey, session);
     this.adapter.prune?.(sessions);
-    // After a longer silence the server may have restarted and opened its files again.
-    if (this.lostAt !== null && Date.now() - this.lostAt > this.timing.graceMs) this.sources.clear();
-    this.lostAt = null;
+    // Only an answer from the server ends a stream; while it is silent, the labels stay.
     this.sources.prune(this.sessions);
     this.lastUpdatedAt = new Date().toISOString();
   }
@@ -348,7 +334,7 @@ class ServerWatcher {
         this.lastUpdatedAt = new Date().toISOString();
       } else if (this.sessions.delete(event.sessionKey)) {
         this.adapter.prune?.([...this.sessions.values()]);
-        this.sources.prune(this.sessions);
+        this.sources.forget(event.sessionKey);
         this.lastUpdatedAt = new Date().toISOString();
       }
       this.changed();
@@ -388,6 +374,8 @@ export interface PosterSource { serverId: string; path: string }
 export class NowPlayingHub {
   private readonly listeners = new Set<NowPlayingListener>();
   private readonly watchers = new Map<string, ServerWatcher>();
+  // Per server, where its streams play from. Kept in memory while nobody watches, within the limits of StreamSources.
+  private readonly sources = new Map<string, { address: string; sources: StreamSources }>();
   private records: MediaServerRecord[] = [];
   private active = false;
   private graceTimer: NodeJS.Timeout | null = null;
@@ -477,6 +465,7 @@ export class NowPlayingHub {
     this.reloadTimer = this.broadcastTimer = null;
     for (const watcher of this.watchers.values()) watcher.stop();
     this.watchers.clear();
+    for (const { sources } of this.sources.values()) sources.retain();
     this.host.stop();
     this.snapshotCache = null;
   }
@@ -511,7 +500,7 @@ export class NowPlayingHub {
           }
           existing?.stop();
           const adapter = (this.options.createAdapter ?? createLiveAdapter)({ id: record.id, kind: record.kind, name: record.name, url: record.url, token: record.token, clientIdentifier: clientId });
-          const watcher = new ServerWatcher(record, fingerprint, adapter, this.timing, this.options.resolveSource, () => this.scheduleBroadcast());
+          const watcher = new ServerWatcher(record, fingerprint, adapter, this.timing, this.sourcesFor(record), () => this.scheduleBroadcast());
           this.watchers.set(record.id, watcher);
           watcher.start();
         }
@@ -521,6 +510,10 @@ export class NowPlayingHub {
             this.watchers.delete(id);
           }
         }
+        for (const [id, { sources }] of this.sources) {
+          if (records.some((record) => record.id === id)) sources.expire();
+          else this.sources.delete(id);
+        }
         this.scheduleBroadcast();
       } catch (error) {
         this.options.onError?.(`Now Playing could not load media servers: ${error instanceof Error ? error.message : String(error)}`);
@@ -529,6 +522,16 @@ export class NowPlayingHub {
       }
     })();
     return this.syncing;
+  }
+
+  // A new key for the same server keeps its labels; another address may be another server.
+  private sourcesFor(record: MediaServerRecord): StreamSources {
+    const address = `${record.kind}\n${record.url}`;
+    const known = this.sources.get(record.id);
+    if (known?.address === address) return known.sources;
+    const sources = new StreamSources(record.id, this.options.resolveSource);
+    this.sources.set(record.id, { address, sources });
+    return sources;
   }
 
   updateSettings(settings: NowPlayingSettings): void {

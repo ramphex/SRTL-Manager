@@ -6,7 +6,7 @@ All notable changes are documented here. The project follows Semantic Versioning
 
 ### Fixed
 
-- **Now Playing keeps the right local or remote label while a title is copied.** A stream that started from remote storage stays labelled remote until it ends, because the media server keeps reading the file it opened. A stream started after the copy shows local right away.
+- **Now Playing keeps the right local or remote label while a title is copied.** A stream that started from remote storage stays labelled remote until it ends, because the media server keeps reading the file it opened, also when you leave the page and come back later. A stream started after the copy shows local right away.
 
 ## [0.1.6] - 2026-12-24
 

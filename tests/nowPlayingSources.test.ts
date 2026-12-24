@@ -6,7 +6,7 @@ import type { MediaServerRecord } from "../src/server/lib/mediaServers";
 import { parseJellyfinSession, parsePlexSession, type ParsedSession } from "../src/server/lib/nowPlaying/classify";
 import { NowPlayingHub, type NowPlayingEvent, type NowPlayingTiming } from "../src/server/lib/nowPlaying/hub";
 import { SourceResolver } from "../src/server/lib/nowPlaying/sourceResolver";
-import { StreamSources, type ResolveSource } from "../src/server/lib/nowPlaying/streamSources";
+import { keptSourceMaxAgeMs, keptSourcesMax, StreamSources, type ResolveSource } from "../src/server/lib/nowPlaying/streamSources";
 import type { LiveAdapter, SocketHandlers } from "../src/server/lib/nowPlaying/upstream";
 import type { NowPlayingHostEvent, NowPlayingSnapshot, NowPlayingSource } from "../src/shared/nowPlaying";
 import { jellyfinDirectPlay, plexDirectPlayMovie } from "./nowPlayingFixtures";
@@ -47,6 +47,8 @@ describe("where a stream plays from", () => {
   let adapter: ScriptedAdapter;
   let latest: NowPlayingSnapshot | null = null;
   let marker = 0;
+  let servers: MediaServerRecord[] = [];
+  let leave: () => void = () => undefined;
 
   // The server's list as the test sets it, delivered by push or by poll.
   class ScriptedAdapter implements LiveAdapter {
@@ -93,10 +95,10 @@ describe("where a stream plays from", () => {
 
   async function watch(sessions: ParsedSession[], options: { ttlMs?: number; timing?: Partial<NowPlayingTiming> } = {}) {
     const resolver = new SourceResolver(context.db, options.ttlMs);
-    const server: MediaServerRecord = { id: "server1", kind: "plex", name: "Home Plex", url: "http://192.168.1.10:32400", token: "t", prefixMappings: [], machineIdentifier: null, accountName: null, accountId: null, version: null, lastCheckedAt: null, lastError: null };
+    servers = [{ id: "server1", kind: "plex", name: "Home Plex", url: "http://192.168.1.10:32400", token: "t", prefixMappings: [], machineIdentifier: null, accountName: null, accountId: null, version: null, lastCheckedAt: null, lastError: null }];
     adapter.sessions = sessions;
     hub = new NowPlayingHub({
-      loadServers: async () => [server],
+      loadServers: async () => servers,
       clientIdentifier: async () => "client-1",
       loadSettings: async () => ({ geoLookup: false }),
       resolveSource: (serverId, mappings, filePath, fresh) => resolver.resolve(serverId, mappings, filePath, fresh),
@@ -105,8 +107,22 @@ describe("where a stream plays from", () => {
       hostMonitor: () => ({ start: () => undefined, stop: () => undefined, snapshot: (): NowPlayingHostEvent => ({ info: { networkScope: "unavailable", interfaces: [], gpuAvailable: false, sampleIntervalMs: 3000 }, samples: [] }) }),
       timing: { graceMs: 600_000, safetyPollMs: 600_000, fallbackPollMs: 20, refreshDebounceMs: 5, socketRetryMs: 20, maxBackoffMs: 50, serverReloadMs: 600_000, extrasMs: 600_000, broadcastDelayMs: 5, sourceTimeoutMs: 600_000, ...options.timing }
     });
-    hub.subscribe((event: NowPlayingEvent) => { if (event.type === "sessions") latest = event.snapshot; });
-    await waitFor(() => adapter.handlers && latest?.servers[0]?.status === "live" && latest.streams.length === sessions.length);
+    comeBack();
+    await live(sessions.length);
+  }
+
+  function comeBack() {
+    latest = null;
+    leave = hub!.subscribe((event: NowPlayingEvent) => { if (event.type === "sessions") latest = event.snapshot; });
+  }
+
+  const live = (streams: number) => waitFor(() => adapter.handlers && latest?.servers[0]?.status === "live" && latest.streams.length === streams);
+
+  // The last viewer leaves, and the grace period passes.
+  async function leaveForLong() {
+    leave();
+    await waitFor(() => !hub!.isActive);
+    expect(hub!.upstreamCount).toBe(0);
   }
 
   // Delivers the server's new list and waits for the update built from exactly that list.
@@ -213,17 +229,78 @@ describe("where a stream plays from", () => {
     expect(status("1")).toBe("remote");
   });
 
-  it.each([
-    { name: "keeps labels when the server answers again soon", graceMs: 600_000, expected: "remote" },
-    { name: "looks again after the server was silent for longer than the grace period", graceMs: 0, expected: "local" }
-  ])("$name", async ({ graceMs, expected }) => {
-    await watch([plexStream("1")], { timing: { graceMs, safetyPollMs: 20 } });
+  it("keeps labels while the server does not answer", async () => {
+    await watch([plexStream("1")], { timing: { graceMs: 1, safetyPollMs: 20 } });
     await repoint(movie);
     adapter.failing = true;
     await waitFor(() => latest!.servers[0]!.status === "unreachable" && latest!.streams.length === 0);
     adapter.failing = false;
-    await waitFor(() => latest!.servers[0]!.status === "live" && latest!.streams.length === 1);
-    expect(status("1")).toBe(expected);
+    await live(1);
+    expect(status("1")).toBe("remote");
+  });
+
+  it("still says remote when someone comes back after the copy, and local for a stream started meanwhile", async () => {
+    await watch([plexStream("1"), plexStream("2"), plexStream("3", { transcode: "a" })], { timing: { graceMs: 1 } });
+    await leaveForLong();
+    await repoint(movie);
+    // The second stream ended and a new one began; the third started another transcode.
+    adapter.sessions = [plexStream("1"), plexStream("4"), plexStream("3", { transcode: "b" })];
+    comeBack();
+    await live(3);
+    expect([status("1"), status("4"), status("3")]).toEqual(["remote", "local", "local"]);
+    // The stream that was not in the first list is forgotten, even if its session shows up again.
+    await update(plexStream("1"), plexStream("2"));
+    expect([status("1"), status("2")]).toEqual(["remote", "local"]);
+    // A second absence changes nothing.
+    await leaveForLong();
+    comeBack();
+    await live(2);
+    expect([status("1"), status("2")]).toEqual(["remote", "local"]);
+  });
+
+  it("decides nothing from a server that does not answer yet", async () => {
+    await watch([plexStream("1")], { timing: { graceMs: 1, safetyPollMs: 20 } });
+    await leaveForLong();
+    await repoint(movie);
+    adapter.failing = true;
+    comeBack();
+    await waitFor(() => latest?.servers[0]?.status === "unreachable");
+    // Leaving again before it answers keeps them too.
+    await leaveForLong();
+    comeBack();
+    await waitFor(() => latest?.servers[0]?.status === "unreachable");
+    adapter.failing = false;
+    await live(1);
+    expect(status("1")).toBe("remote");
+  });
+
+  it("looks up a stream afresh on return when its label was not settled", async () => {
+    await watch([plexStream("1", { file: episode, item: "201" })], { timing: { graceMs: 1 } });
+    expect(status("1")).toBe("unlinked");
+    await leaveForLong();
+    await addLink(episode, "local");
+    comeBack();
+    await live(1);
+    expect(status("1")).toBe("local");
+  });
+
+  it("drops the labels of a removed server, and keeps them when only its key changes", async () => {
+    await watch([plexStream("1")], { timing: { graceMs: 1 } });
+    await repoint(movie);
+    const [server] = servers;
+    servers = [{ ...server!, token: "renewed" }];
+    const before = adapter.handlers;
+    await hub!.syncServers();
+    await waitFor(() => adapter.handlers && adapter.handlers !== before);
+    await update(plexStream("1"));
+    expect(status("1")).toBe("remote");
+    servers = [];
+    await hub!.syncServers();
+    await waitFor(() => latest!.servers.length === 0);
+    servers = [server!];
+    await hub!.syncServers();
+    await live(1);
+    expect(status("1")).toBe("local");
   });
 });
 
@@ -241,6 +318,40 @@ describe("source bookkeeping", () => {
     // The same session moved on to something without a known path.
     expect(await sources.source(plexStream("2", { file: null, item: "102" }), [], 20_000)).toEqual(unknown);
     expect(sources.size).toBe(0);
+  });
+
+  it("keeps a limited number of settled streams for a limited time while nobody watches", async () => {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      let answer = remote;
+      const sources = new StreamSources("server1", async () => answer);
+      const read = (key: string) => sources.source(plexStream(key), [], 20_000);
+      for (let key = 0; key < keptSourcesMax + 5; key += 1) {
+        now += 1;
+        await read(String(key));
+      }
+      // The first stream is seen again, which makes the ones after it the oldest.
+      now += 1;
+      await read("0");
+      answer = unknown;
+      await read("not-settled");
+      sources.retain();
+      expect(sources.size).toBe(keptSourcesMax);
+      answer = local;
+      expect([(await read("0")).status, (await read("5")).status, (await read("6")).status]).toEqual(["remote", "local", "remote"]);
+
+      now += keptSourceMaxAgeMs;
+      sources.expire();
+      expect(sources.size).toBe(3);
+      expect((await read("0")).status).toBe("remote");
+      now += keptSourceMaxAgeMs + 1;
+      // Too old to trust, even if the same stream is still listed.
+      expect((await read("0")).status).toBe("local");
+      expect(sources.size).toBe(1);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("asks for a fresh answer once per stream and takes a slow one when it arrives", async () => {

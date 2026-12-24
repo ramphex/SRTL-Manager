@@ -8,6 +8,11 @@ export type ResolveSource = (serverId: string, mappings: MediaServerPrefixMappin
 
 const unknownSource: NowPlayingSource = { status: "unknown", locationName: null, policy: null };
 
+// How long a stream's label outlives the last time it was seen, and how many are kept per server while nobody has
+// Now Playing open.
+export const keptSourceMaxAgeMs = 24 * 60 * 60_000;
+export const keptSourcesMax = 200;
+
 interface StreamSource {
   linkPath: string;
   itemKey: string | null;
@@ -15,6 +20,7 @@ interface StreamSource {
   readKey: string | null;
   // Whether the fresh lookup a new stream gets has been asked for.
   asked: boolean;
+  lastSeenAt: number;
   source: NowPlayingSource;
 }
 
@@ -26,6 +32,8 @@ function differs(left: string | null, right: string | null): boolean {
 // Where each stream of one media server plays from. The server opens the file through SRTL's link when it starts
 // reading and keeps that file open, so a local or remote answer is settled for as long as it keeps reading, even
 // when a copy points the link somewhere else. Only the storage policy follows SRTL's records.
+// Settled answers outlive the connection to the server: someone who comes back to Now Playing finds a stream that is
+// still running with the label it had. The first list the server then sends decides which streams those are.
 export class StreamSources {
   private readonly streams = new Map<string, StreamSource>();
 
@@ -39,6 +47,7 @@ export class StreamSources {
   async source(session: ParsedSession, mappings: MediaServerPrefixMapping[], timeoutMs: number): Promise<NowPlayingSource> {
     const stream = this.stream(session, mappings);
     if (!stream) return unknownSource;
+    stream.lastSeenAt = Date.now();
     const fresh = !stream.asked;
     stream.asked = true;
     const lookup = this.resolve(this.serverId, mappings, session.filePath, fresh).then((found) => apply(stream, found), () => undefined);
@@ -50,6 +59,7 @@ export class StreamSources {
 
   // The entry of a running stream, or a new one when the server started reading anew.
   private stream(session: ParsedSession, mappings: MediaServerPrefixMapping[]): StreamSource | null {
+    this.expire();
     const known = this.streams.get(session.sessionKey);
     const readKey = session.readKey ?? null;
     const samePlayback = known !== undefined && !differs(known.itemKey, session.itemKey) && !differs(known.playbackId, session.terminateId);
@@ -64,7 +74,7 @@ export class StreamSources {
       known.playbackId ??= session.terminateId;
       return known;
     }
-    const stream: StreamSource = { linkPath, itemKey: session.itemKey, playbackId: session.terminateId, readKey, asked: false, source: unknownSource };
+    const stream: StreamSource = { linkPath, itemKey: session.itemKey, playbackId: session.terminateId, readKey, asked: false, lastSeenAt: Date.now(), source: unknownSource };
     this.streams.set(session.sessionKey, stream);
     return stream;
   }
@@ -74,14 +84,31 @@ export class StreamSources {
     for (const key of this.streams.keys()) if (!active.has(key)) this.streams.delete(key);
   }
 
-  clear(): void {
-    this.streams.clear();
+  forget(sessionKey: string): void {
+    this.streams.delete(sessionKey);
+  }
+
+  // Nobody is watching any more. A stream without a settled answer starts over when someone returns, and only the
+  // most recently seen ones are kept.
+  retain(): void {
+    this.expire();
+    for (const [key, stream] of this.streams) if (!settled(stream)) this.streams.delete(key);
+    const oldestFirst = [...this.streams].sort(([, left], [, right]) => left.lastSeenAt - right.lastSeenAt);
+    for (const [key] of oldestFirst.slice(0, Math.max(0, oldestFirst.length - keptSourcesMax))) this.streams.delete(key);
+  }
+
+  expire(): void {
+    const oldest = Date.now() - keptSourceMaxAgeMs;
+    for (const [key, stream] of this.streams) if (stream.lastSeenAt < oldest) this.streams.delete(key);
   }
 }
 
+function settled(stream: StreamSource): boolean {
+  return stream.source.status === "local" || stream.source.status === "remote";
+}
+
 function apply(stream: StreamSource, found: NowPlayingSource): void {
-  const settled = stream.source.status === "local" || stream.source.status === "remote";
-  if (!settled) stream.source = found;
+  if (!settled(stream)) stream.source = found;
   // A failed lookup reads as unknown without a policy, which does not mean the policy is gone.
   else if (found.status !== "unknown" || found.policy !== null) stream.source = { ...stream.source, policy: found.policy };
 }
