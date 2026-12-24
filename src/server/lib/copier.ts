@@ -7,7 +7,7 @@ import { pipeline } from "node:stream/promises";
 import { defaultCopyJobBehaviorSettings } from "../../shared/advancedSettings";
 import type { AuditMode, CopyDirection, CopyJobBehaviorSettings, CopyLocalConflictStrategy, MediaLinkRow, PathsSettings, StorageRootType } from "../../shared/types";
 import { isMediaFile, isPathInside } from "./media";
-import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, assertReadableRegularFile } from "./filesystemSafety";
+import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, assertReadableRegularFile, withFilesystemTimeout } from "./filesystemSafety";
 import { appendBoundedOutput, commandTimeoutMs, terminateChildProcess } from "./processSafety";
 import { describeInspectionFailure, evaluateFfmpegValidation, inspectMediaContent, readMatroskaTail, reportsPrematureEnd, type MediaExpectation, type MediaInspection } from "./mediaIntegrity";
 
@@ -81,6 +81,9 @@ export interface CopyOperationUpdate {
 }
 
 export type CopyOperationReporter = (update: CopyOperationUpdate) => Promise<void>;
+
+/** Throws when the storage the copy goes to is not there; the path is where the file will land. */
+export type CopyDestinationCheck = (destinationPath: string) => Promise<void>;
 
 export type CopyMutationGuard = <T>(mutation: () => Promise<T>) => Promise<T>;
 
@@ -820,7 +823,8 @@ export async function copyMediaLink(
   localConflictStrategy?: CopyLocalConflictStrategy,
   reportOperation?: CopyOperationReporter,
   assertMutationAllowed?: CopyMutationGuard,
-  sourceExpectation?: MediaExpectation
+  sourceExpectation?: MediaExpectation,
+  assertDestinationMounted?: CopyDestinationCheck
 ): Promise<CopyMediaResult> {
   throwIfAborted(signal);
   let mutationAuthorityLost = false;
@@ -914,6 +918,14 @@ export async function copyMediaLink(
   await assertDestinationPathInside(destinationRoot, destinationPath, "Destination path");
   const baseProgress = { sourcePath, destinationPath, linkPath: link.linkPath, sizeBytes: sourceStatBefore.size };
   const canResolveLocalDestination = direction === "to_local" && (localConflictStrategy === "replace" || localConflictStrategy === "keep_both");
+  // Before anything is created: with the storage unmounted, the folders and the file would land on the disk under it.
+  await assertDestinationMounted?.(destinationPath);
+  const destinationDevice = (await withFilesystemTimeout(fs.stat(destinationRoot, { bigint: true }), "Destination root check")).dev;
+  const assertDestinationStillMounted = async () => {
+    await assertDestinationMounted?.(destinationPath);
+    const { dev } = await withFilesystemTimeout(fs.stat(destinationRoot, { bigint: true }), "Destination root check");
+    if (dev !== destinationDevice) throw new Error("Destination storage was unmounted or replaced during the copy; the symlink was not changed");
+  };
   await createDestinationParent(destinationRoot, destinationPath);
 
   const initialDestinationState = await destinationState(destinationPath);
@@ -928,6 +940,7 @@ export async function copyMediaLink(
       throwIfAborted(signal);
       const finalStat = await statRegularFile(destinationPath, "Destination file");
       await reportCopyProgress(reportProgress, { stage: "symlinking", message: "Repointing symlink to existing verified file", sourcePath, destinationPath, linkPath: link.linkPath, sizeBytes: finalStat.size });
+      await assertDestinationStillMounted();
       await reportOperation?.({
         stage: "repointed",
         destinationIdentity: serializeCopyFileIdentity(initialDestinationState),
@@ -1058,6 +1071,7 @@ export async function copyMediaLink(
     if (sourceStatAfter.size !== sourceStatBefore.size || sourceStatAfter.mtimeMs !== sourceStatBefore.mtimeMs) {
       throw new Error("Source file changed during copy; destination was not promoted");
     }
+    await assertDestinationStillMounted();
     const destinationStateBeforePromotion = await destinationState(destinationPath);
     if (destinationStateBeforePromotion) {
       const cmp = await compareMediaBytes(runner, sourcePath, destinationPath, reportProgress, baseProgress, "Destination appeared during copy; comparing before promotion", signal);
@@ -1070,6 +1084,7 @@ export async function copyMediaLink(
         tempIdentity = null;
         throwIfAborted(signal);
         await reportCopyProgress(reportProgress, { stage: "symlinking", message: "Repointing symlink to matching destination", sourcePath, destinationPath, linkPath: link.linkPath, sizeBytes: tempStat.size });
+        await assertDestinationStillMounted();
         await reportOperation?.({
           stage: "repointed",
           tempPath: null,
@@ -1166,6 +1181,7 @@ export async function copyMediaLink(
       displacedIdentity: displacedIdentity ? serializeCopyFileIdentity(displacedIdentity) : null,
       sizeBytes: tempStat.size
     });
+    await assertDestinationStillMounted();
     await reportOperation?.({
       stage: "repointed",
       tempPath: null,

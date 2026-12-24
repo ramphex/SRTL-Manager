@@ -45,6 +45,7 @@ import { currentStorageFilesById, nextRollingAuditBatch, recordStorageFileAudit,
 import { currentLinkRow, removeExpectedSymlink, resolveCopyFailures } from "./symlinkCleanup";
 import { arrDiskCheckConfigured, runArrDiskCheck } from "../lib/arrDiskCheck";
 import { brokenLinkMountChecks, brokenLinkRows, brokenLinkSafety, brokenLinkTargetRoot, brokenTargetState, linkFileName, mountWarning } from "../lib/brokenLinks";
+import { assertStorageMounted } from "../lib/storageMounts";
 import { runWatchSyncJob, type WatchSyncJobOptions } from "../lib/watchSyncEngine";
 import { runBackup, type BackupRuntime } from "../lib/backups";
 import { runInviteExpiry } from "../lib/invitations/invitations";
@@ -6000,7 +6001,8 @@ export class JobWorker {
             normalizedOptions.localConflictStrategy,
             (update) => ctx.withLeaseDb((leaseDb) => updateCopyOperation(leaseDb, operation.id, update)),
             (mutation) => withCopyMutationLease(link, destinationPath, mutation),
-            sourceExpectation
+            sourceExpectation,
+            (candidate) => assertStorageMounted(this.db, paths, copyDestinationKind(normalizedOptions.direction), { nearPath: candidate })
           );
         } finally {
           releaseTransfer();

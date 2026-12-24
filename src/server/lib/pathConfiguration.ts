@@ -207,7 +207,7 @@ function parseIdentity(raw: string): PathRootIdentity | null {
   }
 }
 
-async function inspectRoot(root: string): Promise<PathRootIdentity> {
+async function inspectRoot(root: string, timeoutMs = rootInspectionTimeoutMs): Promise<PathRootIdentity> {
   if (!root) return { available: false, realPath: null, device: null, inode: null, mount: null, error: "Path is not configured" };
   try {
     return await withTimeout(
@@ -225,7 +225,7 @@ async function inspectRoot(root: string): Promise<PathRootIdentity> {
         return { available: true, realPath, device: String(stat.dev), inode: String(stat.ino), mount, error: null };
       })(),
       `Inspection of ${root}`,
-      rootInspectionTimeoutMs
+      timeoutMs
     );
   } catch (error: unknown) {
     return { available: false, realPath: null, device: null, inode: null, mount: null, error: errorMessage(error) };
@@ -386,6 +386,20 @@ function configurationIdentities(row: PathConfigurationRow | null): Record<Manag
     local: row ? parseIdentity(row.localIdentity) : null,
     remote: row ? parseIdentity(row.remoteIdentity) : null
   };
+}
+
+/**
+ * Whether a storage root is still the storage the active configuration was set up with. "unknown" when nothing
+ * comparable was recorded, so installs without a recorded identity are never held back by this check.
+ */
+export async function storageRootIdentityState(db: DbExecutor, root: Exclude<ManagedPathRoot, "symlink">, rootPath: string): Promise<"same" | "different" | "unreadable" | "unknown"> {
+  const active = (await first(db.select().from(schema.pathConfigurations).where(eq(schema.pathConfigurations.status, "active")).limit(1))) ?? null;
+  const expected = configurationIdentities(active)[root];
+  const configuredPath = root === "local" ? active?.localDir : active?.remoteDir;
+  const actual = await inspectRoot(rootPath, filesystemReadTimeoutMs);
+  if (!actual.available) return "unreadable";
+  if (!expected?.available || !configuredPath || path.resolve(configuredPath) !== path.resolve(rootPath)) return "unknown";
+  return persistentRootIdentityMatch(expected, actual) ? "same" : "different";
 }
 
 async function latestBlockingMigration(db: Db): Promise<PathMigrationRow | null> {

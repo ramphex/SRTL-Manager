@@ -1,0 +1,175 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { eq } from "drizzle-orm";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createApp, type AppContext } from "../src/server/app";
+import { setSetting } from "../src/server/db/database";
+import * as schema from "../src/server/db/schema";
+import { JobWorker } from "../src/server/jobs/jobRunner";
+import type { CopyCommandRunner } from "../src/server/lib/copier";
+import { markOnboardingCompleteForExistingInstall } from "../src/server/lib/onboarding";
+import { storageRootProblem } from "../src/server/lib/storageMounts";
+import type { PathsSettings, StoragePolicyKind } from "../src/shared/types";
+import { createTestDatabase, type TestDatabaseHandle } from "./testDb";
+
+let root: string;
+let paths: PathsSettings;
+let ctx: AppContext;
+let testDatabase: TestDatabaseHandle;
+
+const silentLogger = { info: () => undefined, warn: () => undefined, error: () => undefined };
+const exists = (candidate: string) => fs.lstat(candidate).then(() => true, () => false);
+
+async function put(filePath: string, content = "sample content"): Promise<string> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, content);
+  return filePath;
+}
+
+/** What an unmounted share leaves behind: the same path, as an empty folder. */
+async function unmount(folder: string): Promise<void> {
+  await fs.rename(folder, `${folder}.real`);
+  await fs.mkdir(folder);
+}
+
+async function remount(folder: string): Promise<void> {
+  await fs.rename(folder, `${folder}.under`);
+  await fs.rename(`${folder}.real`, folder);
+}
+
+async function recordFile(rootType: "local" | "remote", filePath: string, values: Partial<typeof schema.storageFiles.$inferInsert> = {}): Promise<number> {
+  const timestamp = new Date().toISOString();
+  const rootPath = rootType === "local" ? paths.localDir : paths.remoteDir;
+  const [row] = await ctx.database.db
+    .insert(schema.storageFiles)
+    .values({ rootType, rootPath, relativePath: path.relative(rootPath, filePath), filePath, sizeBytes: 14, mtimeMs: 1, firstSeenAt: timestamp, lastSeenAt: timestamp, lastChangedAt: timestamp, lastSeenJobId: 1, updatedAt: timestamp, ...values })
+    .returning({ id: schema.storageFiles.id });
+  return row!.id;
+}
+
+async function recordLink(itemName: string, targetPath: string, kind: "local" | "remote", storagePolicy: StoragePolicyKind) {
+  const timestamp = new Date().toISOString();
+  const relativePath = path.join(itemName, path.basename(targetPath));
+  const linkPath = path.join(paths.symlinkDir, "movies", relativePath);
+  await fs.mkdir(path.dirname(linkPath), { recursive: true });
+  await fs.symlink(targetPath, linkPath);
+  const [row] = await ctx.database.db
+    .insert(schema.mediaLinks)
+    .values({ section: "movies", itemName, relativePath, linkPath, targetPath, kind, targetExists: true, isMedia: true, storagePolicy, sizeBytes: 14, firstSeenAt: timestamp, lastSeenAt: timestamp, lastChangedAt: timestamp, lastSeenJobId: 1, updatedAt: timestamp })
+    .returning({ id: schema.mediaLinks.id });
+  return { id: row!.id, linkPath, targetPath };
+}
+
+const plainRunner: CopyCommandRunner = {
+  copyFile: (sourcePath, tempPath) => fs.copyFile(sourcePath, tempPath),
+  async runCmp(sourcePath, targetPath) {
+    const [source, target] = await Promise.all([fs.readFile(sourcePath), fs.readFile(targetPath)]);
+    return { status: source.equals(target) ? "pass" : "fail", output: "" };
+  },
+  runFfmpeg: async () => ({ status: "pass", output: "" })
+};
+
+async function runJob(jobId: number, copyRunner: CopyCommandRunner = plainRunner) {
+  const worker = new JobWorker(ctx.database.db, { workerId: "storage-mounts", pollIntervalMs: 1, heartbeatIntervalMs: 10, logger: silentLogger, copyRunner });
+  while (await worker.runOnce()) { /* run everything queued */ }
+  const job = await ctx.jobs.getJob(jobId);
+  return { status: job?.status, messages: (await ctx.jobs.listEvents(jobId)).map((event) => event.message) };
+}
+
+beforeEach(async () => {
+  root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "srtl-storage-mounts-")));
+  paths = { symlinkDir: path.join(root, "links"), localDir: path.join(root, "local"), remoteDir: path.join(root, "remote") };
+  for (const folder of ["links/movies", "local", "remote"]) await fs.mkdir(path.join(root, folder), { recursive: true });
+  testDatabase = await createTestDatabase();
+  ctx = await createApp({ rootDir: root, dataDir: path.join(root, "data"), databaseUrl: testDatabase.databaseUrl, autoMigrate: true, paths });
+  ctx.app.log.level = "silent";
+  await markOnboardingCompleteForExistingInstall(ctx.database.db);
+  await setSetting(ctx.database.db, "sections", { sections: ["movies"], sectionTitles: {}, sectionTypes: { movies: "movies" } });
+}, 120_000);
+
+afterEach(async () => {
+  await ctx?.app.close();
+  await testDatabase?.cleanup();
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+describe("storage root check", () => {
+  it("accepts a new, empty folder and a plain folder with files in it", async () => {
+    await expect(storageRootProblem(ctx.database.db, paths, "local", { nearPath: path.join(paths.localDir, "movies/A/A.mkv") })).resolves.toBeNull();
+    await recordFile("local", await put(path.join(paths.localDir, "movies/A/A.mkv")));
+    await expect(storageRootProblem(ctx.database.db, paths, "local")).resolves.toBeNull();
+  });
+
+  it("refuses a missing root, and an empty one that has files recorded in it", async () => {
+    await recordFile("local", await put(path.join(paths.localDir, "movies/A/A.mkv")));
+    await unmount(paths.localDir);
+    await expect(storageRootProblem(ctx.database.db, paths, "local")).resolves.toMatch(/empty but has files recorded/);
+    await fs.mkdir(path.join(paths.localDir, ".srtl-purged"));
+    await expect(storageRootProblem(ctx.database.db, paths, "local")).resolves.toMatch(/empty but has files recorded/);
+    await fs.rm(paths.localDir, { recursive: true });
+    await expect(storageRootProblem(ctx.database.db, paths, "local")).resolves.toMatch(/missing or cannot be read/);
+  });
+
+  it("refuses a root whose mount is not the one SRTL was set up with", async () => {
+    await put(path.join(paths.localDir, "leftover.txt"));
+    const [active] = await ctx.database.db.select().from(schema.pathConfigurations).where(eq(schema.pathConfigurations.status, "active"));
+    const identity = JSON.parse(active!.localIdentity) as Record<string, unknown>;
+    const mount = { mountPoint: paths.localDir, root: "/", filesystemType: "nfs4", source: "storage.example:/media" };
+    await ctx.database.db.update(schema.pathConfigurations).set({ localIdentity: JSON.stringify({ ...identity, mount }) }).where(eq(schema.pathConfigurations.id, active!.id));
+    await expect(storageRootProblem(ctx.database.db, paths, "local")).resolves.toMatch(/not the storage SRTL was set up with/);
+    await expect(storageRootProblem(ctx.database.db, paths, "remote")).resolves.toBeNull();
+  });
+
+  it("refuses a path under a second mount that is down", async () => {
+    const lost = path.join(paths.remoteDir, "disk1/A/A.mkv");
+    await recordFile("remote", await put(lost));
+    await recordFile("remote", await put(path.join(paths.remoteDir, "disk1/B/B.mkv")));
+    await recordFile("remote", await put(path.join(paths.remoteDir, "disk2/C/C.mkv")));
+    await expect(storageRootProblem(ctx.database.db, paths, "remote", { nearPath: lost, missing: true })).resolves.toBeNull();
+    await unmount(path.join(paths.remoteDir, "disk1"));
+    await expect(storageRootProblem(ctx.database.db, paths, "remote", { nearPath: lost, missing: true })).resolves.toMatch(/may not be mounted/);
+    await expect(storageRootProblem(ctx.database.db, paths, "remote", { nearPath: path.join(paths.remoteDir, "disk2/C/C.mkv"), missing: true })).resolves.toBeNull();
+  });
+});
+
+describe("copying with the destination storage unmounted", () => {
+  it("fails before creating a folder and leaves the link and the source alone", async () => {
+    await recordFile("local", await put(path.join(paths.localDir, "movies/K/K.mkv")));
+    const link = await recordLink("A", await put(path.join(paths.remoteDir, "A/A.mkv")), "remote", "location_1");
+    await setSetting(ctx.database.db, "advancedSettings", { cleanup: { deleteRemoteSourceAfterCopy: true, holdDays: 7, reRequestsPerMinute: 6 }, copy: { byteCompare: true } });
+    const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
+    await unmount(paths.localDir);
+    const job = await runJob(jobId);
+    expect(job.status).toBe("failed");
+    expect(job.messages.join("\n")).toMatch(/Local storage is empty but has files recorded in it; it may not be mounted\. Nothing was changed\./);
+    await expect(fs.readdir(paths.localDir)).resolves.toEqual([]);
+    await expect(fs.readlink(link.linkPath)).resolves.toBe(link.targetPath);
+    await expect(exists(link.targetPath)).resolves.toBe(true);
+  });
+
+  it("does not switch the link when the storage goes away during the transfer", async () => {
+    await recordFile("local", await put(path.join(paths.localDir, "movies/K/K.mkv")));
+    const link = await recordLink("A", await put(path.join(paths.remoteDir, "A/A.mkv")), "remote", "location_1");
+    const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
+    // The verified copy is there; then the mount drops and leaves an empty folder where the copy was.
+    const job = await runJob(jobId, {
+      ...plainRunner,
+      async runFfmpeg() {
+        await unmount(paths.localDir);
+        return { status: "pass", output: "" };
+      }
+    });
+    expect(job.status).toBe("failed");
+    await expect(fs.readlink(link.linkPath)).resolves.toBe(link.targetPath);
+    await remount(paths.localDir);
+    await expect(exists(path.join(paths.localDir, "movies/A/A.mkv"))).resolves.toBe(false);
+  });
+
+  it("still copies into a brand-new, empty local folder", async () => {
+    const link = await recordLink("A", await put(path.join(paths.remoteDir, "A/A.mkv")), "remote", "location_1");
+    const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
+    await expect(runJob(jobId)).resolves.toMatchObject({ status: "completed" });
+    await expect(fs.readlink(link.linkPath)).resolves.toBe(path.join(paths.localDir, "movies/A/A.mkv"));
+  });
+});
