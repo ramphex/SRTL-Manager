@@ -226,8 +226,7 @@ jobs:
             echo "\`$DIGEST\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # The image is already public here, so a problem with GitHub's attestation service shows as a warning and leaves the
-  # release successful. "Re-run failed jobs" tries it again.
+  # The image is already public here, so when signing fails the run still succeeds. Re-running this one job tries again.
   attest:
     needs: [build, push]
     runs-on: ubuntu-latest
