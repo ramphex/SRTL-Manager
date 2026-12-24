@@ -866,3 +866,20 @@ export function parseLogsRouteSearch(search: Record<string, unknown>): LogsRoute
   const job = Number(value);
   return Number.isInteger(job) && job > 0 ? { job } : {};
 }
+
+export const searchTypingDelayMs = 250;
+
+/** The trimmed text of a search box once typing pauses, so one word asks the server once. Clearing the box counts at once. */
+export function useSettledSearch(input: string): string {
+  const next = input.trim();
+  const [settled, setSettled] = useState(next);
+  useEffect(() => {
+    if (!next) {
+      setSettled("");
+      return;
+    }
+    const timer = window.setTimeout(() => setSettled(next), searchTypingDelayMs);
+    return () => window.clearTimeout(timer);
+  }, [next]);
+  return next ? settled : "";
+}
