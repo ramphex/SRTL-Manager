@@ -11,6 +11,7 @@ import type { CopyCommandRunner } from "../src/server/lib/copier";
 import { markOnboardingCompleteForExistingInstall } from "../src/server/lib/onboarding";
 import { storageRootProblem } from "../src/server/lib/storageMounts";
 import type { PathsSettings, StoragePolicyKind } from "../src/shared/types";
+import { recordSymlinkScan } from "./scanFixtures";
 import { createTestDatabase, type TestDatabaseHandle } from "./testDb";
 
 let root: string;
@@ -171,5 +172,89 @@ describe("copying with the destination storage unmounted", () => {
     const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
     await expect(runJob(jobId)).resolves.toMatchObject({ status: "completed" });
     await expect(fs.readlink(link.linkPath)).resolves.toBe(path.join(paths.localDir, "movies/A/A.mkv"));
+  });
+});
+
+describe("deleting the remote source after a copy", () => {
+  /** A link SRTL has scanned, so it is tied to the inventory row of its source like every real one. */
+  async function scannedLink(name: string) {
+    const sourcePath = await put(path.join(paths.remoteDir, name, `${name}.mkv`));
+    const sourceId = await recordFile("remote", sourcePath);
+    const link = await recordLink(name, sourcePath, "remote", "location_1");
+    await ctx.database.db.update(schema.mediaLinks).set({ resolvedStorageFileId: sourceId }).where(eq(schema.mediaLinks.id, link.id));
+    return { ...link, sourceId };
+  }
+
+  beforeEach(async () => {
+    await recordFile("local", await put(path.join(paths.localDir, "movies/K/K.mkv")));
+    await setSetting(ctx.database.db, "advancedSettings", { cleanup: { deleteRemoteSourceAfterCopy: true, holdDays: 7, reRequestsPerMinute: 6 }, copy: { byteCompare: true } });
+    await recordSymlinkScan(ctx.database.db);
+  });
+
+  it("deletes the source of a link that a scan tied to it, and unties the link", async () => {
+    const link = await scannedLink("A");
+    const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
+    const job = await runJob(jobId);
+    expect(job).toMatchObject({ status: "completed", messages: expect.arrayContaining(["Deleted remote source after verified copy"]) });
+    await expect(exists(link.targetPath)).resolves.toBe(false);
+    await expect(fs.readFile(link.linkPath, "utf8")).resolves.toBe("sample content");
+    const [row] = await ctx.database.db.select().from(schema.mediaLinks).where(eq(schema.mediaLinks.id, link.id));
+    expect(row).toMatchObject({ kind: "local", resolvedStorageFileId: null });
+  });
+
+  it("ties the link to the inventory row of the local copy when there is one", async () => {
+    const link = await scannedLink("A");
+    const localId = await recordFile("local", await put(path.join(paths.localDir, "movies/A/A.mkv")));
+    const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id], localConflictStrategy: "replace" });
+    await expect(runJob(jobId)).resolves.toMatchObject({ status: "completed" });
+    const [row] = await ctx.database.db.select().from(schema.mediaLinks).where(eq(schema.mediaLinks.id, link.id));
+    expect(row!.resolvedStorageFileId).toBe(localId);
+  });
+
+  /** Runs the copy and changes something after the link was switched, before the job finishes. */
+  async function copyThen(change: (link: Awaited<ReturnType<typeof scannedLink>>) => Promise<void>) {
+    const link = await scannedLink("A");
+    const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
+    const worker = new JobWorker(ctx.database.db, {
+      workerId: "storage-mounts",
+      pollIntervalMs: 1,
+      heartbeatIntervalMs: 10,
+      logger: silentLogger,
+      copyRunner: plainRunner,
+      copiedTitles: () => change(link)
+    });
+    await ctx.database.db.execute(`update jobs set options = (options::jsonb || '{"radarrMonitoring": true}'::jsonb)::text where id = ${jobId}`);
+    while (await worker.runOnce()) { /* run everything queued */ }
+    return { link, messages: (await ctx.jobs.listEvents(jobId)).map((event) => event.message).join("\n") };
+  }
+
+  it("keeps the source when the local storage goes away before the delete", async () => {
+    const { link, messages } = await copyThen(() => unmount(paths.localDir));
+    expect(messages).toMatch(/Kept remote source .*may not be mounted/);
+    await expect(exists(link.targetPath)).resolves.toBe(true);
+  });
+
+  it("keeps the source when the copy is gone, has another size, or is not what the link opens", async () => {
+    const copy = path.join(paths.localDir, "movies/A/A.mkv");
+    const { link, messages } = await copyThen(() => fs.truncate(copy, 3));
+    expect(messages).toMatch(/Kept remote source .*does not have the size/);
+    await expect(exists(link.targetPath)).resolves.toBe(true);
+  });
+
+  it("keeps the source when the link no longer points to the copy", async () => {
+    const { link, messages } = await copyThen(async ({ linkPath, targetPath }) => {
+      await fs.unlink(linkPath);
+      await fs.symlink(targetPath, linkPath);
+    });
+    expect(messages).toMatch(/Kept remote source .*symlink does not point to the copy/);
+    await expect(exists(link.targetPath)).resolves.toBe(true);
+  });
+
+  it("keeps the source when no recent symlink scan vouches that nothing else links to it", async () => {
+    await ctx.database.db.delete(schema.scanRuns);
+    const link = await scannedLink("A");
+    const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
+    expect((await runJob(jobId)).messages.join("\n")).toMatch(/Kept remote source/);
+    await expect(exists(link.targetPath)).resolves.toBe(true);
   });
 });

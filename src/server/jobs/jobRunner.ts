@@ -21,7 +21,7 @@ import {
   type CopyProgressUpdate
 } from "../lib/copier";
 import type { MediaExpectation } from "../lib/mediaIntegrity";
-import { deletedTitleLinksForJob, executeOrphanPurgeOperation, extraSymlinksForPurge, findCameBack, KeepsComingBackError, markCameBack, maxDeleteRounds, noteListedOnly, operationsForJob, recheckCandidates, restoreHeldOrphan, purgeableDamagedFiles, purgeableLeftoverFolders, purgeableOrphans, queueReRequestsForJob, rootPathFor, symlinkInventoryStaleness, titleRelativePath } from "./orphanPurge";
+import { deletedTitleLinksForJob, executeOrphanPurgeOperation, extraSymlinksForPurge, findCameBack, KeepsComingBackError, linkToFolderAbove, markCameBack, maxDeleteRounds, noteListedOnly, operationsForJob, recheckCandidates, restoreHeldOrphan, purgeableDamagedFiles, purgeableLeftoverFolders, purgeableOrphans, queueReRequestsForJob, rootPathFor, symlinkInventoryStaleness, titleRelativePath } from "./orphanPurge";
 import { queueRescansForJob, queueSearchesForRemovedLinks, rescanSummaryText, titlesWithReRequest, type DeletedTitleLinks } from "../lib/reRequests";
 import type { ArrRescanSummary } from "../../shared/reRequests";
 import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, canonicalPathForClaim, withFilesystemTimeout } from "../lib/filesystemSafety";
@@ -45,6 +45,7 @@ import { currentStorageFilesById, nextRollingAuditBatch, recordStorageFileAudit,
 import { currentLinkRow, removeExpectedSymlink, resolveCopyFailures } from "./symlinkCleanup";
 import { arrDiskCheckConfigured, runArrDiskCheck } from "../lib/arrDiskCheck";
 import { brokenLinkMountChecks, brokenLinkRows, brokenLinkSafety, brokenLinkTargetRoot, brokenTargetState, linkFileName, mountWarning } from "../lib/brokenLinks";
+import { extraLinkCovering, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
 import { assertStorageMounted } from "../lib/storageMounts";
 import { runWatchSyncJob, type WatchSyncJobOptions } from "../lib/watchSyncEngine";
 import { runBackup, type BackupRuntime } from "../lib/backups";
@@ -1375,8 +1376,36 @@ async function sectionsLinkingFile(db: DbExecutor, filePath: string, exceptLinkI
   return rows.map((row) => row.section);
 }
 
-// Deletes a copy's remote source only when it is provably the file that was verified and nothing else uses it.
-async function deleteVerifiedRemoteSource(db: DbExecutor, paths: PathsSettings, operation: typeof schema.copyOperations.$inferSelect): Promise<boolean> {
+/**
+ * Throws unless a committed copy is really in place: the storage it went to is there, the file has the size and
+ * identity that were verified, and the library link resolves to it. Checked before anything the copy replaces is deleted.
+ */
+async function assertCopyInstalled(db: DbExecutor, paths: PathsSettings, operation: CopyOperationRow): Promise<void> {
+  const rootType = copyOperationDestinationRoot(operation, paths);
+  const destinationPath = path.resolve(operation.destinationPath);
+  await assertStorageMounted(db, paths, rootType, { nearPath: destinationPath, missing: true });
+  const identity = await currentJournalFileIdentity(destinationPath, "The copy");
+  if (!identity) throw new Error("the copy is not on the destination storage");
+  if (operation.sizeBytes === null || Number(identity.size) !== Number(operation.sizeBytes)) throw new Error("the copy does not have the size that was verified");
+  assertJournalIdentity(identity, operation.destinationIdentity, "The copy");
+  const realDestination = await assertExistingPathInside(rootType === "local" ? paths.localDir : paths.remoteDir, destinationPath, "The copy");
+  if ((await currentSymlinkTarget(operation.linkPath)) !== destinationPath) throw new Error("the symlink does not point to the copy");
+  const realLink = await withFilesystemTimeout(fs.realpath(operation.linkPath), "Resolving the symlink");
+  if (realLink !== realDestination) throw new Error("the symlink does not resolve to the copy");
+}
+
+/** What protects remote sources from deletion after a copy, read once per job. */
+interface SourceDeleteGuard {
+  staleWarning: string | null;
+  extra: ExtraSymlinks;
+}
+
+async function sourceDeleteGuard(db: DbExecutor, paths: PathsSettings): Promise<SourceDeleteGuard> {
+  return { staleWarning: (await symlinkInventoryStaleness(db)).warning, extra: await extraSymlinksForPurge(db, paths) };
+}
+
+// Deletes a copy's remote source only when the copy is provably in place, and the source is the file that was verified and nothing else uses it.
+async function deleteVerifiedRemoteSource(db: DbExecutor, paths: PathsSettings, operation: CopyOperationRow, guard: SourceDeleteGuard): Promise<boolean> {
   const sourcePath = path.resolve(operation.sourcePath);
   if (!paths.remoteDir || !isPathInside(paths.remoteDir, sourcePath)) throw new Error("source is outside the remote root");
   const stat = await fs.lstat(sourcePath).catch((error: unknown) => {
@@ -1399,7 +1428,18 @@ async function deleteVerifiedRemoteSource(db: DbExecutor, paths: PathsSettings, 
     `)
   ).rows[0];
   if (activeCopy) throw new Error("another copy is using it");
-  await assertExistingPathInside(paths.remoteDir, sourcePath, "Remote source");
+  const folderLink = await linkToFolderAbove(db, path.dirname(sourcePath));
+  if (folderLink) throw new Error(`symlink ${folderLink} points to a folder holding it`);
+  const extraLink = extraLinkCovering(guard.extra, sourcePath);
+  if (extraLink) throw new Error(`symlink ${extraLink} still points to it`);
+  // As for any remote file: a link no recent scan has seen would be broken by the delete.
+  if (guard.staleWarning) throw new Error(guard.staleWarning);
+  const realSource = await assertExistingPathInside(paths.remoteDir, sourcePath, "Remote source");
+  await assertCopyInstalled(db, paths, operation);
+  const [source, copy] = await Promise.all([readCopyFileIdentity(sourcePath), readCopyFileIdentity(operation.destinationPath)]);
+  if (!source || !copy || (source.dev === copy.dev && source.ino === copy.ino) || realSource === (await fs.realpath(operation.destinationPath))) {
+    throw new Error("the copy and the source are the same file");
+  }
   await withFilesystemTimeout(fs.unlink(sourcePath), `Deleting remote source ${sourcePath}`);
   const timestamp = nowIso();
   await db.update(schema.storageFiles).set({ missingSince: timestamp, updatedAt: timestamp }).where(eq(schema.storageFiles.filePath, sourcePath));
@@ -1552,12 +1592,21 @@ async function commitCopyOperation(db: DbExecutor, operationId: number, link: Me
       target: schema.copySources.destinationPath,
       set: { sourcePath: result.sourcePath, linkPath: result.linkPath, recordedAt: timestamp }
     });
+  // The link no longer uses the source file, so it must not stay tied to the source's inventory row.
+  const destinationFile = await first(
+    db
+      .select({ id: schema.storageFiles.id })
+      .from(schema.storageFiles)
+      .where(and(eq(schema.storageFiles.filePath, result.destinationPath), isNull(schema.storageFiles.missingSince)))
+      .limit(1)
+  );
   await db
     .update(schema.mediaLinks)
     .set({
       targetPath: result.destinationPath,
       kind: result.destinationRootType,
       targetExists: true,
+      resolvedStorageFileId: destinationFile?.id ?? null,
       sizeBytes: result.sizeBytes,
       updatedAt: timestamp
     })
@@ -6121,8 +6170,15 @@ export class JobWorker {
     // files and displaced backups are finalized either way. Only a terminated job rolls everything back.
     const finalizeCompletedCopies = async (leaseDb: DbExecutor) => {
       const finalizationWarnings: string[] = [];
+      const committedOperations = await leaseDb
+        .select()
+        .from(schema.copyOperations)
+        .where(and(eq(schema.copyOperations.jobId, ctx.jobId), eq(schema.copyOperations.stage, "committed")));
       for (const entry of replacementCandidateEntries.values()) {
         try {
+          const installed = committedOperations.find((operation) => operation.mediaLinkId === entry.linkId);
+          if (!installed) throw new Error("the copy that replaces them is not recorded");
+          await assertCopyInstalled(leaseDb, paths, installed);
           const { removed, keptInUse } = await removeLocalConflictCandidates(
             leaseDb,
             paths,
@@ -6149,15 +6205,11 @@ export class JobWorker {
         }
       }
 
-      const operationsWithBackups = (
-        await leaseDb
-          .select()
-          .from(schema.copyOperations)
-          .where(and(eq(schema.copyOperations.jobId, ctx.jobId), eq(schema.copyOperations.stage, "committed")))
-      ).filter((operation) => Boolean(operation.displacedPath));
+      const operationsWithBackups = committedOperations.filter((operation) => Boolean(operation.displacedPath));
       for (const operation of operationsWithBackups) {
         try {
           if (operation.localConflictStrategy === "replace") {
+            await assertCopyInstalled(leaseDb, paths, operation);
             const rootType = copyOperationDestinationRoot(operation, paths);
             await removeJournalFile(
               rootType === "local" ? paths.localDir : paths.remoteDir,
@@ -6178,13 +6230,12 @@ export class JobWorker {
         if (!copyBehavior.byteCompare) {
           finalizationWarnings.push("Remote sources were kept because this copy ran without byte comparison");
         } else {
-          for (const operation of await leaseDb
-            .select()
-            .from(schema.copyOperations)
-            .where(and(eq(schema.copyOperations.jobId, ctx.jobId), eq(schema.copyOperations.stage, "committed")))) {
+          let guard: SourceDeleteGuard | null = null;
+          for (const operation of committedOperations) {
             if (operation.resultStatus !== "copied" && operation.resultStatus !== "repointed") continue;
             try {
-              const removed = await deleteVerifiedRemoteSource(leaseDb, paths, operation);
+              guard ??= await sourceDeleteGuard(leaseDb, paths);
+              const removed = await deleteVerifiedRemoteSource(leaseDb, paths, operation, guard);
               if (removed) {
                 await leaseDb.insert(schema.jobEvents).values({
                   jobId: ctx.jobId,

@@ -12,6 +12,7 @@ import { markOnboardingCompleteForExistingInstall } from "../src/server/lib/onbo
 import { reconcileEnvironmentPaths } from "../src/server/lib/pathConfiguration";
 import type { CopyOptions, CopyRetryPlan, CopyRetryStarted, StoragePolicyKind } from "../src/shared/types";
 import { readSetupToken } from "./authHelpers";
+import { recordSymlinkScan } from "./scanFixtures";
 import { createTestDatabase, type TestDatabaseHandle } from "./testDb";
 
 let root: string;
@@ -509,6 +510,7 @@ describe("retrying a copy job's failed items", () => {
       await ctx.jobs.terminate(moderatorRetry.json<CopyRetryStarted>().jobId);
       await runJob(moderatorRetry.json<CopyRetryStarted>().jobId);
 
+      await recordSymlinkScan(ctx.database.db);
       const asked = await press(sourceJobId, owner, { deleteRemoteSources: true });
       expect(asked.statusCode).toBe(200);
       expect(asked.json()).toMatchObject({ deleteRemoteSources: true });

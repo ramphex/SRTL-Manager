@@ -1187,7 +1187,7 @@ async function assertNoLiveLink(db: DbExecutor, operation: PurgeOperation, stora
 }
 
 // A library link to this folder or any folder above it.
-async function linkToFolderAbove(db: DbExecutor, directory: string): Promise<string | null> {
+export async function linkToFolderAbove(db: DbExecutor, directory: string): Promise<string | null> {
   const row = (
     await db.execute<{ link_path: string }>(sql`
       select link_path from media_links
