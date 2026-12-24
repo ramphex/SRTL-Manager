@@ -11,7 +11,7 @@ import { inventoryPolicyNeededCount, mediaLinkTreeStatusCounts, orderSectionSumm
 import { inferSectionContentType } from "../shared/sections";
 import { type AuditOptions, type AuditSettings, type JobRecord, type CopyDirection, type CopyOptions, type MediaLinkRow, type MediaLinkTree, type MediaLinkTreeNode, type ScanOptions, type ScanTitleScope, type SectionSummary, type StoragePolicyBulkResult, type StoragePolicyKind, type StoragePolicyTarget, type StoragePolicyTitle, type StorageFileRow, type StorageFileTree, type StorageFileTreeNode, type StorageLocationsSettings, type StorageRootType, type TimeFormatPreference } from "../shared/types";
 import { InfoTooltip, Page, Panel, StatCard, StatusPill } from "./App";
-import { AuditPrompt, AuditStatusPrompt, CopyPrompt, formatBytes, formatDate, formatNumber, inventoryCopyToLocalCount, inventoryCopyToRemoteCount, nonShowSectionMetricLabel, oldestScanAgeLabel, scanAgeLabel, ScanBatchStatusPrompt, ScanStatusPrompt, sectionContentType, sectionDisplayTitle, sectionPolicyNeededCount, storageLocationName, storagePolicyActionText, storagePolicyCategoryLabels, storagePolicyLabel, storageRootOrder, storageStatusDisplayLabel, SymlinkKindFilter, symlinkKindFilterLabels, useStartCopyJob, useStorageLocations, useUserPreferences } from "./appShared";
+import { AuditPrompt, AuditStatusPrompt, CopyPrompt, formatBytes, formatDate, formatNumber, inventoryCopyToLocalCount, inventoryCopyToRemoteCount, nonShowSectionMetricLabel, oldestScanAgeLabel, scanAgeLabel, ScanBatchStatusPrompt, ScanStatusPrompt, sectionContentType, sectionDisplayTitle, sectionPolicyNeededCount, storageLocationName, storagePolicyActionText, storagePolicyCategoryLabels, storagePolicyLabel, storageRootOrder, storageStatusDisplayLabel, SymlinkKindFilter, symlinkKindFilterLabels, useSettledSearch, useStartCopyJob, useStorageLocations, useUserPreferences } from "./appShared";
 import { AuditDialog, AuditStatusDialog, CopyDialog, FolderScopePicker, JobsTable, OrphanPurgeStatusDialog, ScanBatchStatusDialog, ScanScopeBlock, ScanStatusDialog } from "./jobPresentation";
 import { DamageIntegrityPill, DamagedFilesPanel } from "./damagedFiles";
 import { BrokenLinkReviewPanel } from "./brokenLinks";
@@ -857,8 +857,10 @@ function formatSectionCompositionPart(part: { value: number; unit: string }): st
 
 const dashboardRemoteWorkLinkLimit = 250;
 
+/** Aborting stops the page being loaded and every page after it. */
 async function loadAllRemoteWorkLinks(
-  params: Omit<Parameters<typeof api.mediaLinksPage>[0], "limit" | "offset">
+  params: Omit<Parameters<typeof api.mediaLinksPage>[0], "limit" | "offset">,
+  signal: AbortSignal
 ): Promise<Awaited<ReturnType<typeof api.mediaLinksPage>>> {
   const rows: MediaLinkRow[] = [];
   const seenIds = new Set<number>();
@@ -866,7 +868,7 @@ async function loadAllRemoteWorkLinks(
   let total: number;
 
   while (true) {
-    const page = await api.mediaLinksPage({ ...params, limit: dashboardRemoteWorkLinkLimit, offset });
+    const page = await api.mediaLinksPage({ ...params, limit: dashboardRemoteWorkLinkLimit, offset }, signal);
     total = page.total;
     for (const row of page.rows) {
       if (seenIds.has(row.id)) continue;
@@ -1015,17 +1017,18 @@ function RemoteWorkLinksTable({
   const [expandedShows, setExpandedShows] = useState<Record<string, boolean>>({});
   const [selectedLinkIds, setSelectedLinkIds] = useState<number[]>([]);
   const [search, setSearch] = useState("");
-  const trimmedSearch = search.trim();
+  const trimmedSearch = useSettledSearch(search);
   const remoteWorkLinks = useQuery({
     queryKey: ["dashboard-remote-work-links", selection?.kind, selectedSection, selectedPrefix, trimmedSearch],
-    queryFn: () =>
+    // Using the signal lets a newer search, or closing the list, cancel this one.
+    queryFn: ({ signal }) =>
       loadAllRemoteWorkLinks({
         kind: detail?.kind,
         section: selectedSection ?? "",
         storagePolicy: detail?.storagePolicy ?? "unassigned",
         relativePathPrefix: selectedPrefix,
         search: trimmedSearch
-      }),
+      }, signal),
     enabled: Boolean(selectedSection && detail)
   });
   const jobs = useQuery({ queryKey: ["jobs", "active"], queryFn: () => api.jobs({ activeOnly: true }), refetchInterval: 3000 });

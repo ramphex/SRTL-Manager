@@ -118,6 +118,47 @@ describe("web server hardening", () => {
     }, 30_000);
   });
 
+  describe("searches whose client has gone", () => {
+    it("drops one that is still waiting, and runs the newest next", async () => {
+      await app.app.listen({ host: "127.0.0.1", port: 0 });
+      const { port } = app.app.server.address() as AddressInfo;
+      const open = (query: string) => {
+        const request = http.get({ host: "127.0.0.1", port, path: `/api/media-links/page?search=${query}`, headers: { cookie } });
+        const status = new Promise<number | undefined>((resolve) => {
+          request.on("response", (response) => { response.resume(); resolve(response.statusCode); });
+          request.on("error", () => resolve(undefined));
+        });
+        return { request, status };
+      };
+      const transactions = vi.spyOn(app.database.db, "transaction");
+      const lines = () => logs.split("\n").filter(Boolean).map((line) => JSON.parse(line) as { req?: { url: string } });
+      const received = (query: string) => lines().find((line) => line.req?.url.endsWith(`search=${query}`));
+      const blocker = await app.database.pool.connect();
+      try {
+        await blocker.query("begin");
+        await blocker.query("lock table media_links in access exclusive mode");
+        const first = open("first");
+        await vi.waitFor(async () => expect((await blocker.query("select count(*)::int as waiting from pg_locks where not granted")).rows[0]).toMatchObject({ waiting: 1 }));
+        const superseded = ["se", "sec", "seco"].map(open);
+        for (const query of ["se", "sec", "seco"]) await vi.waitFor(() => expect(received(query)).toBeDefined());
+        const newest = open("second");
+        await vi.waitFor(() => expect(received("second")).toBeDefined());
+        for (const { request } of superseded) request.destroy();
+        // Only the first and the newest are still connected, and the first still holds the account's turn.
+        await vi.waitFor(async () => expect(await new Promise((resolve) => app.app.server.getConnections((_error, count) => resolve(count)))).toBe(2));
+        await blocker.query("rollback");
+        expect(await first.status).toBe(200);
+        expect(await newest.status).toBe(200);
+        // The abandoned ones never got as far as the database.
+        expect(transactions).toHaveBeenCalledTimes(2);
+      } finally {
+        blocker.release();
+      }
+      // Leaving is not a fault worth a warning.
+      expect(logs.split("\n").filter((line) => /"level":[45]0/.test(line) && line.includes('"reqId"'))).toEqual([]);
+    }, 15_000);
+  });
+
   describe("ids", () => {
     const badIds = ["1.5", "1e23", "2147483648", "-1", "0", "abc"];
 

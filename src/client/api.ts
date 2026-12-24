@@ -189,14 +189,14 @@ export const api = {
     request<PartialCopyDiscardQueued>(`/api/job-reconciliation/${operationId}/discard-partial-copy`, { method: "POST", body: JSON.stringify(body) }),
   mediaLinks: (kind?: string) => request<MediaLinkRow[]>(`/api/media-links${kind ? `?kind=${kind}` : ""}`),
   mediaLinksByIds,
-  mediaLinksPage: (params: { kind?: LinkKind; section?: string; storagePolicy?: StoragePolicyKind; relativePathPrefix?: string; search?: string; limit: number; offset: number }) => {
+  mediaLinksPage: (params: { kind?: LinkKind; section?: string; storagePolicy?: StoragePolicyKind; relativePathPrefix?: string; search?: string; limit: number; offset: number }, signal?: AbortSignal) => {
     const search = new URLSearchParams({ limit: String(params.limit), offset: String(params.offset) });
     if (params.kind) search.set("kind", params.kind);
     if (params.section) search.set("section", params.section);
     if (params.storagePolicy) search.set("storagePolicy", params.storagePolicy);
     if (params.relativePathPrefix) search.set("relativePathPrefix", params.relativePathPrefix);
     if (params.search) search.set("search", params.search);
-    return request<MediaLinksPage>(`/api/media-links/page?${search.toString()}`);
+    return request<MediaLinksPage>(`/api/media-links/page?${search.toString()}`, { signal });
   },
   mediaLinkTree: (params: { section: string; prefix?: string; kind?: MediaLinkTreeKindFilter }) => {
     const search = new URLSearchParams({ section: params.section });
