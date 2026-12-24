@@ -5,7 +5,7 @@ const baseUrl = process.env.SRTL_E2E_BASE_URL;
 test.skip(!baseUrl, "Set SRTL_E2E_BASE_URL to run browser checks.");
 test.use({ timezoneId: "America/New_York", locale: "en-US" });
 
-const upToDate: StackHelperCompatibility = { version: "2.0.0", protocol: 2, requiredVersion: "2.0.0", requiredProtocol: 2, upToDate: true, canUpdate: true, updateCommand: "sudo true" };
+const upToDate: StackHelperCompatibility = { version: "2.1.0", protocol: 2, requiredVersion: "2.1.0", requiredProtocol: 2, upToDate: true, canUpdate: true, updateCommand: "sudo true", secretCommand: null };
 
 function definition(name: string, label: string, overrides: Partial<StackDefinition> = {}): StackDefinition {
   return {
@@ -109,7 +109,7 @@ async function mockApi(page: Page, options: { settings?: StackListSettings; feat
       if (payload.password !== "right-password") {
         status = 401;
         body = { error: "That password is not right.", code: "wrong_password" };
-      } else body = { result: { from: "1.9.0", to: "2.0.0", protocol: 2, updated: true, restarting: true } };
+      } else body = { result: { from: "1.9.0", to: "2.1.0", protocol: 2, updated: true, restarting: true } };
     } else if (method === "GET") body = [];
     await route.fulfill({ status, json: body });
   });
@@ -189,7 +189,7 @@ test("shows the update command instead of the editor when the helper is too old"
   const command = "sudo curl -fsSL -o /usr/local/sbin/srtl-stack-helper https://example.test/srtl-stack-helper && sudo systemctl restart srtl-stack-helper";
   await mockApi(page, { settings: settings({ helper: { ...upToDate, version: "1.2.0", protocol: 1, upToDate: false, canUpdate: false, updateCommand: command }, list: null, candidates: null }) });
   await page.goto(`${baseUrl}/settings/stacks`);
-  await expect(page.getByText("The stack helper needs updating: version 1.2.0 is installed, 2.0.0 or newer is needed.")).toBeVisible();
+  await expect(page.getByText("The stack helper needs updating: version 1.2.0 is installed, 2.1.0 or newer is needed.")).toBeVisible();
   await expect(page.getByLabel("Update command")).toHaveText(command);
   await expect(page.getByRole("list", { name: "Stack list" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Save stacks" })).toHaveCount(0);
@@ -199,7 +199,7 @@ test("updates a helper that can update itself from the Update button, after the 
   const helperUpdates: Array<Record<string, unknown>> = [];
   await mockApi(page, { helperUpdates, settings: settings({ helper: { ...upToDate, version: "1.9.0", upToDate: false, updateCommand: "sudo srtl-stack-helper self-update 0.1.9" }, list: null, candidates: null }) });
   await page.goto(`${baseUrl}/settings/stacks`);
-  await expect(page.getByText("The stack helper needs updating: version 1.9.0 is installed, 2.0.0 or newer is needed.")).toBeVisible();
+  await expect(page.getByText("The stack helper needs updating: version 1.9.0 is installed, 2.1.0 or newer is needed.")).toBeVisible();
   await expect(page.getByLabel("Update command")).toHaveText("sudo srtl-stack-helper self-update 0.1.9");
   await page.getByRole("button", { name: "Update helper" }).click();
   const dialog = page.getByRole("dialog", { name: "Update the stack helper?" });
@@ -209,7 +209,7 @@ test("updates a helper that can update itself from the Update button, after the 
   await dialog.getByLabel("Your password").fill("right-password");
   await dialog.getByRole("button", { name: "Update", exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByText("The stack helper was updated to 2.0.0 and is restarting.")).toBeVisible();
+  await expect(page.getByText("The stack helper was updated to 2.1.0 and is restarting.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Update helper" })).toHaveCount(0);
   // Only the password goes to SRTL; SRTL picks the version.
   expect(helperUpdates).toEqual([{ password: "wrong" }, { password: "right-password" }]);
@@ -243,4 +243,38 @@ test("fits a phone screen without horizontal scrolling", async ({ page }) => {
   await page.getByRole("listitem", { name: "Media server" }).getByRole("button", { name: "Add mount check" }).click();
   await expect(page.getByRole("button", { name: "Save stacks" })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});
+
+test("shows a broken saved URL check and a refused folder, and repairs the check", async ({ page }) => {
+  const saved = list();
+  saved.stacks[1] = { ...saved.stacks[1]!, url: "http://[::1/health", problem: "url is not a valid address: http://[::1/health" };
+  const base = settings({ list: saved });
+  base.candidates!.candidates.push({ id: "compose:fedcba9876543210", kind: "compose", project: "shared", target: "/srv/shared", running: 1, total: 1, state: null, usedBy: null, problem: "/srv/shared can be written by group users" });
+  const saves = await mockApi(page, { settings: base });
+  await page.goto(`${baseUrl}/settings/stacks`);
+  const media = page.getByRole("list", { name: "Stack list" }).getByRole("listitem", { name: "Media server" });
+  await expect(media.getByText("url is not a valid address")).toBeVisible();
+  await expect(page.getByLabel("Add a project or unit").getByRole("option", { name: "shared · /srv/shared can be written by group users" })).toBeDisabled();
+
+  const save = page.getByRole("button", { name: "Save stacks" });
+  await media.getByLabel("URL check").fill("http://127.0.0.1:99999/");
+  await expect(page.getByText("media: the URL check's port must be from 1 to 65535.")).toBeVisible();
+  await expect(save).toBeDisabled();
+  await media.getByLabel("URL check").fill("http://[::1]:8096/health");
+  await expect(media.locator(".stack-problem")).toHaveCount(0);
+  await save.click();
+  const dialog = page.getByRole("dialog", { name: "Save the stack list?" });
+  await dialog.getByLabel("Your password").fill("right-password");
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+  expect(saves.at(-1)!.stacks[1]).toMatchObject({ name: "media", url: "http://[::1]:8096/health" });
+  expect(saves.at(-1)!.stacks[1]).not.toHaveProperty("problem");
+});
+
+test("gives the command for the worker's own secret", async ({ page }) => {
+  await mockApi(page, { settings: settings({ helper: { ...upToDate, secretCommand: "sudo srtl-stack-helper setup" } }) });
+  await page.goto(`${baseUrl}/settings/stacks`);
+  await expect(page.getByText("SRTL's worker still has the stack helper's full secret.")).toBeVisible();
+  await expect(page.getByLabel("Setup command")).toHaveText("sudo srtl-stack-helper setup");
+  await expect(page.getByRole("button", { name: "Save stacks" })).toBeVisible();
 });

@@ -17,15 +17,18 @@
 socket = "/run/srtl-stack-helper/helper.sock"
 # The group SRTL's containers run as (SRTL_GID). Only it and root can open the socket.
 socket_group = 1000
-# Shared secret, at least 32 characters: root:SRTL_GID, mode 640.
+# The secret for SRTL's api, which allows every action, and the one for its worker, which only reads the
+# status. At least 32 characters each and never the same: root:SRTL_GID, mode 640.
 secret_file = "/etc/srtl-stack-helper/secret"
+status_secret_file = "/etc/srtl-stack-helper/status-secret"
 # Boot settings, the stack list, update check results and the lock.
 state_dir = "/var/lib/srtl-stack-helper"
 
-# Compose projects SRTL may add: only those whose folder is inside one of these.
-# Empty: any project Docker knows on this host, stopped ones included.
-allowed_roots = []
-# allowed_roots = ["/opt/docker"]
+# Compose projects SRTL may add: only those whose folder is inside one of these, links followed.
+# Empty: any project Docker knows on this host, stopped ones included. Setup asks for it.
+# Wherever a project is, its folder, its compose files and every folder above them must belong to
+# root and be writable by nobody else, or the helper will not run Compose there.
+allowed_roots = ["/opt/docker"]
 
 # systemd units SRTL may add besides the .mount and .automount units systemd lists
 # (system folders such as /, /boot, /run and /var/lib/docker are never offered).

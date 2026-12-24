@@ -15,7 +15,10 @@ their stacks as [[stack]] tables; those are imported into stacks.json once.
 SRTL Manager reaches it over a Unix socket and never gets the Docker socket.
 Every request carries the shared secret, names an action from the fixed list,
 and may only name a stack from the stack list. Paths, commands and compose
-arguments never come from a request.
+arguments never come from a request. A second secret, for SRTL's worker, may only
+read the status.
+
+Compose files run as root, so the helper uses none that anyone but root can change.
 
 Standard library only. Python 3.11 or later (tomllib).
 """
@@ -28,8 +31,10 @@ import fcntl
 import grp
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
+import pwd
 import re
 import secrets
 import shutil
@@ -47,11 +52,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-HELPER_VERSION = "2.0.0"
+HELPER_VERSION = "2.1.0"
 # Version 2 adds the stack list actions. Requests for the version 1 actions may still say v 1.
 PROTOCOL_VERSION = 2
 DEFAULT_CONFIG = "/etc/srtl-stack-helper/config.toml"
@@ -70,10 +76,18 @@ MAX_FSTYPE_CHARS = 200
 SYSTEM_MOUNT_POINTS = frozenset({"/", "/etc", "/home", "/opt", "/root", "/srv", "/tmp", "/var", "/var/lib", "/var/log", "/var/tmp"})
 SYSTEM_MOUNT_ROOTS = ("/boot", "/dev", "/efi", "/proc", "/run", "/snap", "/sys", "/usr", "/var/lib/containerd", "/var/lib/docker")
 MIN_SECRET_LENGTH = 32
-MAX_CONNECTIONS = 16
+# Requests worked on at once, by secret, so the status-only secret can never take every place.
+MAX_REQUESTS = {"full": 16, "status": 8}
+# Connections still sending their request. One more closes the oldest, and each has this long in all.
+MAX_READERS = 32
+READ_LIMIT_SECONDS = 5.0
 MAX_OPERATION_LINES = 4000
 KEPT_OPERATIONS = 20
 STATUS_CACHE_SECONDS = 3.0
+# SRTL waits 15 seconds for a status. A stack that takes longer shows as unknown; the others still show.
+STATUS_LIMIT_SECONDS = 11.0
+URL_LIMIT_SECONDS = 8.0
+PATTERN_LIMIT_SECONDS = 5.0
 STATS_CACHE_SECONDS = 3.0
 # Logs: a fixed number of lines from the end, never more than these caps.
 LOG_DEFAULT_LINES = 200
@@ -82,7 +96,10 @@ LOG_MAX_BYTES = 512 * 1024
 LOG_MAX_LINE_CHARS = 4000
 CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,199}$")
 # Terminal colour and cursor codes, and any other control character but tab.
-ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|[\x00-\x08\x0b-\x1f\x7f]")
+ANSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b[@-Z\\-_]|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# What no name, path or address may hold: control characters, invisible and text-direction marks, half characters.
+UNPRINTABLE = r"\x00-\x1f\x7f-\x9f\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff\ud800-\udfff"
+UNPRINTABLE_RE = re.compile(f"[{UNPRINTABLE}]")
 
 STACK_ACTIONS = ("start", "stop", "restart", "update")
 SET_ACTIONS = ("up-all", "down-all")
@@ -114,6 +131,68 @@ ENVELOPE_FIELDS = ("v", "secret", "action")
 REQUEST_FIELDS = frozenset(ENVELOPE_FIELDS + ("stack", "value", "operation", "since", "container", "lines", "stacks", "revision", "version"))
 
 
+def visible(text: str) -> str:
+    """The text with everything a terminal would act on written out, such as \\x1b for an escape."""
+    return UNPRINTABLE_RE.sub(lambda match: match.group() if match.group() in "\n\t" else (f"\\x{ord(match.group()):02x}" if ord(match.group()) < 256 else f"\\u{ord(match.group()):04x}"), text)
+
+
+class VisibleStream:
+    """stdout or stderr through visible(): paths, names and Docker's own output never reach root's terminal raw."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        self._stream.write(visible(text))
+        return len(text)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+class Bounded:
+    """Work on its own thread, waited for only so long: a read of a dead mount or a slow server can block for good.
+
+    While one piece of work still runs, asking for it again joins it instead of starting another.
+    """
+
+    _pending: dict[Any, "Bounded"] = {}
+    _lock = threading.Lock()
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.value: Any = None
+        self.error: Exception | None = None
+
+    @classmethod
+    def start(cls, key: Any, work: Callable[[], Any]) -> "Bounded":
+        with cls._lock:
+            running = cls._pending.get(key)
+            if running is not None:
+                return running
+            mine = cls._pending[key] = cls()
+
+        def run() -> None:
+            try:
+                mine.value = work()
+            except Exception as error:  # noqa: BLE001 - handed to whoever waits
+                mine.error = error
+            finally:
+                with cls._lock:
+                    cls._pending.pop(key, None)
+                mine.done.set()
+
+        threading.Thread(target=run, daemon=True).start()
+        return mine
+
+    def wait(self, limit: float, late: Any) -> Any:
+        if not self.done.wait(max(0.0, limit)):
+            return late
+        if self.error is not None:
+            raise self.error
+        return self.value
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
@@ -128,9 +207,11 @@ class ConfigError(Exception):
 @dataclass(frozen=True)
 class MountCheck:
     path: str
-    fstype: re.Pattern[str] | None
+    fstype: str | None  # a regular expression, see pattern_matches
     mountpoint: bool
     not_empty: bool
+    # Why this saved check cannot be used. Kept, so SRTL's Settings can show and repair it.
+    problem: str | None = None
 
 
 @dataclass(frozen=True)
@@ -149,6 +230,12 @@ class Stack:
     mounts: tuple[MountCheck, ...]
     # The Compose project name Docker reported when the stack was picked. Shown only.
     project: str | None = None
+    # Why the saved URL cannot be used. The stack is kept without the check, so Settings can repair it.
+    url_problem: str | None = None
+
+    @property
+    def setting_problem(self) -> str | None:
+        return self.url_problem or next((check.problem for check in self.mounts if check.problem), None)
 
 
 @dataclass(frozen=True)
@@ -157,6 +244,8 @@ class Config:
     socket: str
     socket_group: int | None
     secret_file: str
+    # Only reads the status. SRTL's worker gets this one.
+    status_secret_file: str
     state_dir: str
     docker: str
     systemctl: str
@@ -209,11 +298,69 @@ def _only_keys(table: dict[str, Any], allowed: set[str], where: str) -> None:
         raise ConfigError(f"{where}: unknown setting {', '.join(repr(key) for key in unknown)}")
 
 
-def _regex(value: str, where: str, key: str) -> re.Pattern[str]:
+CHECK_URL_RE = re.compile(r"https?://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::([0-9]{1,5}))?(?:[/?#][\x21-\x7e]*)?")
+MAX_URL_CHARS = 508
+
+
+def url_problem(url: str) -> str | None:
+    """Why a URL check cannot use this address, or None. SRTL checks the same (stackUrlProblem)."""
+    if len(url) > MAX_URL_CHARS:
+        return "url is too long"
+    if not re.match(r"https?://", url):
+        return "url must be an http or https address"
+    match = CHECK_URL_RE.fullmatch(url)
+    if match is None:
+        return "url is not a valid address"
+    host, port = match.groups()
+    if host.startswith("["):
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            return "url is not a valid address"
+    if port is not None and not 1 <= int(port) <= 65535:
+        return "url has a port outside 1 to 65535"
+    return None
+
+
+# Matching happens in this process only for patterns with at most three choice points and no repeated group:
+# those finish at once on a short text. Python cannot interrupt a match, so any other gets a process and a limit.
+_pattern_results: dict[tuple[str, str], tuple[float, bool | None]] = {}
+PATTERN_CHILD = "import re, sys; sys.exit(0 if re.search(sys.argv[1], sys.argv[2]) else 1)"
+
+
+def quick_pattern(pattern: str, text: str) -> bool:
+    return len(text) <= 64 and not re.search(r"\)[*+?{]|\\[0-9]|\(\?P=|\(\?\(", pattern) and len(re.findall(r"[*+?{|]", pattern)) <= 3
+
+
+def pattern_matches(pattern: str, text: str) -> bool | None:
+    """Whether the pattern is found in the text; None when it takes too long to tell."""
+    if quick_pattern(pattern, text):
+        return re.search(pattern, text) is not None
+    key = (pattern, text)
+    known = _pattern_results.get(key)
+    if known and (known[1] is not None or time.monotonic() - known[0] < 60):
+        return known[1]
+    code, _ = run_command([sys.executable or "python3", "-I", "-S", "-c", PATTERN_CHILD, pattern, text], timeout=PATTERN_LIMIT_SECONDS)
+    result = {0: True, 1: False}.get(code)
+    if len(_pattern_results) > 500:
+        _pattern_results.clear()
+    _pattern_results[key] = (time.monotonic(), result)
+    return result
+
+
+def pattern_problem(pattern: str, try_it: bool) -> str | None:
+    """Why a filesystem type pattern cannot be used. With `try_it`, it is also run once on a made-up type."""
+    if not 0 < len(pattern) <= MAX_FSTYPE_CHARS:
+        return f"'fstype' must be 1 to {MAX_FSTYPE_CHARS} characters"
+    if UNPRINTABLE_RE.search(pattern):
+        return "'fstype' has characters that cannot be printed"
     try:
-        return re.compile(value)
-    except re.error as error:
-        raise ConfigError(f"{where}: '{key}' is not a valid regular expression: {error}") from error
+        re.compile(pattern)
+    except (re.error, OverflowError, RecursionError) as error:
+        return f"'fstype' is not a valid regular expression: {error}"
+    if try_it and pattern_matches(pattern, "fuse." + "a" * 27) is None:
+        return "'fstype' takes too long to match; use a simpler expression"
+    return None
 
 
 def _group_id(value: Any) -> int | None:
@@ -231,8 +378,12 @@ def _group_id(value: Any) -> int | None:
     raise ConfigError("[helper]: 'socket_group' must be a group name or number")
 
 
-def parse_stack(raw: Any, where: str, prefix: str, allow_project: bool = False) -> Stack:
-    """One stack, from a [[stack]] table or an entry of stacks.json (the same keys, plus 'project')."""
+def parse_stack(raw: Any, where: str, prefix: str, allow_project: bool = False, keep_bad: bool = False) -> Stack:
+    """One stack, from a [[stack]] table or an entry of stacks.json (the same keys, plus 'project').
+
+    With `keep_bad`, for a list that is already saved, a bad URL, mount check or label does not refuse the
+    whole list: the stack is kept and says what is wrong with it.
+    """
     if not isinstance(raw, dict):
         raise ConfigError(f"{where} must be a table")
     allowed = {"name", "label", "kind", "dir", "unit", "gate", "srtl_depends", "self", "down_all", "health", "url", "mounts"}
@@ -242,7 +393,9 @@ def parse_stack(raw: Any, where: str, prefix: str, allow_project: bool = False) 
         raise ConfigError(f"{where}: name must be 1 to 40 lowercase letters, digits or '-'")
     where = f"{prefix} '{name}'"
     label = _expect(raw, "label", str, where, name)
-    if not (0 < len(label) <= 60) or any(ord(char) < 32 or ord(char) == 127 for char in label):
+    if keep_bad:
+        label = UNPRINTABLE_RE.sub("?", label)
+    if not (0 < len(label) <= 60) or UNPRINTABLE_RE.search(label):
         raise ConfigError(f"{where}: label must be 1 to 60 printable characters")
     kind = _expect(raw, "kind", str, where, "compose")
     if kind not in ("compose", "systemd"):
@@ -271,8 +424,9 @@ def parse_stack(raw: Any, where: str, prefix: str, allow_project: bool = False) 
     if health not in ("healthy", "running"):
         raise ConfigError(f"{where}: health must be 'healthy' or 'running'")
     url = _expect(raw, "url", str, where)
-    if url is not None and not re.fullmatch(r"https?://[^\s]{1,500}", url):
-        raise ConfigError(f"{where}: url must be an http or https address")
+    bad_url = url_problem(url) if url is not None else None
+    if bad_url and not keep_bad:
+        raise ConfigError(f"{where}: {bad_url}")
     mounts_raw = _expect(raw, "mounts", list, where, [])
     if len(mounts_raw) > MAX_MOUNT_CHECKS:
         raise ConfigError(f"{where}: at most {MAX_MOUNT_CHECKS} mount checks")
@@ -286,14 +440,17 @@ def parse_stack(raw: Any, where: str, prefix: str, allow_project: bool = False) 
         if len(mount_path) > MAX_PATH_CHARS:
             raise ConfigError(f"{mount_where}: 'path' is longer than {MAX_PATH_CHARS} characters")
         fstype = _expect(mount, "fstype", str, mount_where)
-        if fstype is not None and not 0 < len(fstype) <= MAX_FSTYPE_CHARS:
-            raise ConfigError(f"{mount_where}: 'fstype' must be 1 to {MAX_FSTYPE_CHARS} characters")
+        path = _absolute(mount_path, mount_where, "path")
+        bad = "'path' has characters that cannot be printed" if UNPRINTABLE_RE.search(path) else pattern_problem(fstype, not keep_bad) if fstype is not None else None
+        if bad and not keep_bad:
+            raise ConfigError(f"{mount_where}: {bad}")
         mounts.append(
             MountCheck(
-                path=_absolute(mount_path, mount_where, "path"),
-                fstype=_regex(fstype, mount_where, "fstype") if fstype is not None else None,
+                path=path,
+                fstype=fstype,
                 mountpoint=_expect(mount, "mountpoint", bool, mount_where, False),
                 not_empty=_expect(mount, "not_empty", bool, mount_where, False),
+                problem=f"mount check {mount_index}: {bad}" if bad else None,
             )
         )
     return Stack(
@@ -310,10 +467,11 @@ def parse_stack(raw: Any, where: str, prefix: str, allow_project: bool = False) 
         url=url,
         mounts=tuple(mounts),
         project=project,
+        url_problem=f"{bad_url}: {url}" if bad_url else None,
     )
 
 
-def parse_stacks(items: Any, prefix: str, allow_project: bool = False) -> tuple[Stack, ...]:
+def parse_stacks(items: Any, prefix: str, allow_project: bool = False, keep_bad: bool = False) -> tuple[Stack, ...]:
     """A whole stack list, in start order: unique names, unique folders and units, at most one SRTL stack."""
     if not isinstance(items, list):
         raise ConfigError(f"{prefix} must be a list")
@@ -321,7 +479,7 @@ def parse_stacks(items: Any, prefix: str, allow_project: bool = False) -> tuple[
     names: set[str] = set()
     targets: dict[str, str] = {}
     for index, raw in enumerate(items, start=1):
-        stack = parse_stack(raw, f"{prefix} #{index}", prefix, allow_project)
+        stack = parse_stack(raw, f"{prefix} #{index}", prefix, allow_project, keep_bad)
         if stack.name in names:
             raise ConfigError(f"{prefix} #{index}: name '{stack.name}' is used twice")
         names.add(stack.name)
@@ -342,7 +500,7 @@ def parse_config(data: dict[str, Any], path: str = "<config>") -> Config:
         raise ConfigError("[helper] must be a table")
     _only_keys(
         helper,
-        {"socket", "socket_group", "secret_file", "state_dir", "docker", "systemctl", "find", "journalctl", "mountinfo", "meminfo", "step_limit", "poll", "retry_start", "io_timeout", "stop_timeout", "update_check_hours", "keep_as_before", "allowed_roots", "extra_units"},
+        {"socket", "socket_group", "secret_file", "status_secret_file", "state_dir", "docker", "systemctl", "find", "journalctl", "mountinfo", "meminfo", "step_limit", "poll", "retry_start", "io_timeout", "stop_timeout", "update_check_hours", "keep_as_before", "allowed_roots", "extra_units"},
         "[helper]",
     )
     where = "[helper]"
@@ -357,7 +515,8 @@ def parse_config(data: dict[str, Any], path: str = "<config>") -> Config:
     extra_units = _expect(helper, "extra_units", list, where, [])
     if not all(isinstance(unit, str) and UNIT_RE.fullmatch(unit) for unit in extra_units):
         raise ConfigError(f"{where}: 'extra_units' must list .service, .mount or .automount unit names")
-    stacks = parse_stacks(data.get("stack", []), "[[stack]]")
+    stacks = parse_stacks(data.get("stack", []), "[[stack]]", keep_bad=True)
+    secret_file = _absolute(_expect(helper, "secret_file", str, where, "/etc/srtl-stack-helper/secret"), where, "secret_file")
     step_limit = float(_expect(helper, "step_limit", number, where, 600))
     poll = float(_expect(helper, "poll", number, where, 5))
     retry_start = float(_expect(helper, "retry_start", number, where, 30))
@@ -373,7 +532,8 @@ def parse_config(data: dict[str, Any], path: str = "<config>") -> Config:
         path=path,
         socket=_absolute(_expect(helper, "socket", str, where, "/run/srtl-stack-helper/helper.sock"), where, "socket"),
         socket_group=_group_id(helper.get("socket_group")),
-        secret_file=_absolute(_expect(helper, "secret_file", str, where, "/etc/srtl-stack-helper/secret"), where, "secret_file"),
+        secret_file=secret_file,
+        status_secret_file=_absolute(_expect(helper, "status_secret_file", str, where, os.path.join(os.path.dirname(secret_file), "status-secret")), where, "status_secret_file"),
         state_dir=_absolute(_expect(helper, "state_dir", str, where, "/var/lib/srtl-stack-helper"), where, "state_dir"),
         docker=_absolute(_expect(helper, "docker", str, where, "/usr/bin/docker"), where, "docker"),
         systemctl=_absolute(_expect(helper, "systemctl", str, where, "/usr/bin/systemctl"), where, "systemctl"),
@@ -409,16 +569,23 @@ def load_config(path: str) -> Config:
 # --------------------------------------------------------------------------- commands
 
 
-def run_command(args: list[str], *, timeout: float, cwd: str | None = None) -> tuple[int, str]:
+def child_env() -> dict[str, str]:
+    """The environment for docker and systemctl. Compose reads its settings from a stack's .env, never from the caller's shell."""
+    kept = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSE_")}
+    return {**kept, "NO_COLOR": "1", "COMPOSE_ANSI": "never", "LC_ALL": "C"}
+
+
+def run_command(args: list[str], *, timeout: float, cwd: str | None = None, errors: bool = True) -> tuple[int, str]:
     """Runs a command with a hard time limit. 124 means it timed out, 127 that it could not start.
+
+    With `errors` off, only its standard output is returned, without the warnings Compose writes beside it.
 
     A read of a dead NFS or FUSE mount can block forever, so the child is killed on timeout and
     never waited on for long.
     """
-    env = {**os.environ, "NO_COLOR": "1", "COMPOSE_ANSI": "never", "LC_ALL": "C"}
     try:
-        process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env, start_new_session=True)
-    except OSError as error:
+        process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if errors else subprocess.DEVNULL, text=True, errors="replace", env=child_env(), start_new_session=True)
+    except (OSError, ValueError) as error:
         return 127, str(error)
     try:
         output, _ = process.communicate(timeout=timeout)
@@ -434,9 +601,8 @@ def run_command(args: list[str], *, timeout: float, cwd: str | None = None) -> t
 
 def run_streaming(args: list[str], *, timeout: float, cwd: str | None, log: Callable[[str], None]) -> int:
     """Runs a command and passes each output line to `log` as it arrives."""
-    env = {**os.environ, "NO_COLOR": "1", "COMPOSE_ANSI": "never", "LC_ALL": "C"}
     try:
-        process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env, start_new_session=True, bufsize=1)
+        process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=child_env(), start_new_session=True, bufsize=1)
     except OSError as error:
         log(f"could not run {os.path.basename(args[0])}: {error}")
         return 127
@@ -506,15 +672,32 @@ class StateStore:
             return current
 
 
-def write_json_atomic(path: str, value: Any, indent: int | None = None) -> None:
-    directory = os.path.dirname(path)
-    temporary = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.{threading.get_ident()}.tmp")
-    with open(temporary, "w", encoding="utf-8") as handle:
-        json.dump(value, handle, indent=indent)
+def write_new(path: str, data: bytes, mode: int = 0o600, owner: tuple[int, int] | None = None) -> None:
+    """Writes a file that must not exist yet. It is private until it has its content and owner, and never follows a link."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(data)
         handle.flush()
+        if owner is not None and os.geteuid() == 0:
+            os.fchown(handle.fileno(), *owner)
+        os.fchmod(handle.fileno(), mode)
         os.fsync(handle.fileno())
-    os.chmod(temporary, 0o600)
-    os.replace(temporary, path)
+
+
+def replace_file(path: str, data: bytes, mode: int = 0o600, owner: tuple[int, int] | None = None) -> None:
+    """Puts new content at `path` in one step, through a private file beside it."""
+    temporary = os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.{secrets.token_hex(8)}.tmp")
+    try:
+        write_new(temporary, data, mode, owner)
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
+def write_json_atomic(path: str, value: Any, indent: int | None = None) -> None:
+    replace_file(path, json.dumps(value, indent=indent).encode("utf-8"))
 
 
 # --------------------------------------------------------------------------- the stack list
@@ -543,7 +726,7 @@ def stack_record(stack: Stack) -> dict[str, Any]:
         record["url"] = stack.url
     if stack.mounts:
         record["mounts"] = [
-            {"path": check.path, **({"fstype": check.fstype.pattern} if check.fstype else {}), "mountpoint": check.mountpoint, "not_empty": check.not_empty} for check in stack.mounts
+            {"path": check.path, **({"fstype": check.fstype} if check.fstype else {}), "mountpoint": check.mountpoint, "not_empty": check.not_empty} for check in stack.mounts
         ]
     return record
 
@@ -554,8 +737,8 @@ def stack_revision(stacks: tuple[Stack, ...]) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
-def wire_stack(stack: Stack) -> dict[str, Any]:
-    """A stack as SRTL's Settings edit it. 'source' is what SRTL sends back; 'target' is shown only."""
+def wire_stack(stack: Stack, folder_problem: str | None = None) -> dict[str, Any]:
+    """A stack as SRTL's Settings edit it. 'source' is what SRTL sends back; 'target' and 'problem' are shown only."""
     return {
         "name": stack.name,
         "label": stack.label,
@@ -569,7 +752,8 @@ def wire_stack(stack: Stack) -> dict[str, Any]:
         "downAll": stack.down_all,
         "health": stack.health,
         "url": stack.url,
-        "mounts": [{"path": check.path, "fstype": check.fstype.pattern if check.fstype else None, "mountpoint": check.mountpoint, "notEmpty": check.not_empty} for check in stack.mounts],
+        "mounts": [{"path": check.path, "fstype": check.fstype, "mountpoint": check.mountpoint, "notEmpty": check.not_empty} for check in stack.mounts],
+        "problem": stack.setting_problem or folder_problem,
     }
 
 
@@ -597,7 +781,7 @@ class StackStore:
             raise ConfigError(f"{self.path} cannot be read: {error}") from error
         if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("stacks"), list):
             raise ConfigError(f"{self.path} is not a stack list this helper knows")
-        stacks = parse_stacks(data["stacks"], f"{self.path}: stack", allow_project=True)
+        stacks = parse_stacks(data["stacks"], f"{self.path}: stack", allow_project=True, keep_bad=True)
         meta = {key: data.get(key) if isinstance(data.get(key), str) else None for key in ("importedFrom", "importedAt", "savedAt")}
         return stacks, meta
 
@@ -660,7 +844,187 @@ def offered_mount_unit(unit: str) -> bool:
 
 
 def within_roots(path: str, roots: tuple[str, ...]) -> bool:
-    return not roots or any(path == root or path.startswith(root.rstrip("/") + "/") for root in roots)
+    """Whether the folder is inside one of the roots, once links are followed."""
+    real = os.path.realpath(path)
+    return not roots or any(real == root or real.startswith(root.rstrip("/") + "/") for root in map(os.path.realpath, roots))
+
+
+# Who can change a compose folder --------------------------------------------------
+#
+# Compose runs what these files say as root: a bind mount of / is one line. So the folder, the files
+# Compose reads and every folder above them must be root's, and writable by nobody else.
+
+
+def _user_name(uid: int) -> str:
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return f"user {uid}"
+
+
+def _group_name(gid: int) -> str:
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
+
+
+def _write_problem(path: str, info: os.stat_result) -> str | None:
+    # An ACL that lets someone else write shows in the group bits too, as its mask.
+    if info.st_uid not in (0, os.geteuid()):
+        return f"{path} is owned by {_user_name(info.st_uid)}, not root"
+    if info.st_mode & stat.S_IWOTH:
+        return f"{path} can be written by everyone"
+    if info.st_mode & stat.S_IWGRP:
+        return f"{path} can be written by group {_group_name(info.st_gid)}"
+    return None
+
+
+def path_problem(path: str) -> str | None:
+    """Who besides root could change what this path leads to, or None. Follows every link itself."""
+    # Tests keep their folders under /tmp, which everyone can write: folders above this one are not checked.
+    scratch = os.environ.get("SRTL_STACK_HELPER_TEST_TRUSTED", "")
+    pending = [part for part in reversed(path.split("/")) if part]
+    current = "/"
+    links = 0
+    try:
+        found = _write_problem("/", os.lstat("/"))
+        if found and not scratch:
+            return found
+        while pending:
+            part = pending.pop()
+            if part == ".":
+                continue
+            if part == "..":
+                current = os.path.dirname(current)
+                continue
+            step = os.path.join(current, part)
+            info = os.lstat(step)
+            if stat.S_ISLNK(info.st_mode):
+                links += 1
+                if links > 40:
+                    return f"{path} has too many links"
+                target = os.readlink(step)
+                pending.extend(item for item in reversed(target.split("/")) if item)
+                if target.startswith("/"):
+                    current = "/"
+                continue
+            found = _write_problem(step, info)
+            if found and not (scratch and scratch.startswith(step + "/")):
+                return found
+            current = step
+    except FileNotFoundError as error:
+        return f"{error.filename or path} does not exist"
+    except OSError as error:
+        return f"{error.filename or path} cannot be read: {error.strerror}"
+    return None
+
+
+@dataclass(frozen=True)
+class ComposeSetup:
+    """The compose files Compose reads in a stack's folder, or why the helper will not use them."""
+
+    files: tuple[str, ...]
+    problem: str | None = None
+
+
+def read_compose_text(path: str) -> str:
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(0, "not a file", path)
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        return handle.read(4 * 1024 * 1024)
+
+
+REFERENCE_RE = re.compile(r"^(\s*)(?:-\s+)?[\"']?(?:include|extends)[\"']?\s*:(.*)$")
+REFERENCE_TOKEN_RE = re.compile(r"\"([^\"]+)\"|'([^']+)'|([^\s\"',\[\]{}]+)")
+
+
+def referenced_files(path: str, text: str) -> list[str]:
+    """Files on this host that a compose file brings in with `include` or `extends`."""
+    folder = os.path.dirname(path)
+    lines = text.splitlines()
+    found: list[str] = []
+    for index, line in enumerate(lines):
+        match = REFERENCE_RE.match(line)
+        if not match:
+            continue
+        indent = len(match.group(1))
+        block = [match.group(2)]
+        for following in lines[index + 1 :]:
+            stripped = following.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            depth = len(following) - len(following.lstrip())
+            if depth < indent or (depth == indent and not stripped.startswith("-")):
+                break
+            block.append(following)
+        for part in block:
+            for groups in REFERENCE_TOKEN_RE.findall(re.sub(r"(^|\s)#.*$", "", part)):
+                candidate = os.path.normpath(os.path.join(folder, next(filter(None, groups))))
+                if "\0" not in candidate and os.path.isfile(candidate) and candidate not in found:
+                    found.append(candidate)
+    return found
+
+
+def _compose_setup(directory: str) -> ComposeSetup:
+    problem = path_problem(directory)
+    if problem:
+        return ComposeSetup((), problem)
+    try:
+        env: dict[str, str] = {}
+        env_path = os.path.join(directory, ".env")
+        if os.path.lexists(env_path):
+            problem = path_problem(env_path)
+            if problem:
+                return ComposeSetup((), problem)
+            env = env_values(read_compose_text(env_path))
+        files, _separator = compose_file_list(directory, env)
+        paths = tuple(os.path.normpath(os.path.join(directory, item)) for item in files)
+        pending = list(paths)
+        seen: set[str] = set()
+        while pending:
+            path = pending.pop(0)
+            if path in seen:
+                continue
+            seen.add(path)
+            if len(seen) > 200:
+                return ComposeSetup((), f"{directory} includes too many compose files")
+            problem = path_problem(path)
+            if problem:
+                return ComposeSetup((), problem)
+            pending += referenced_files(path, read_compose_text(path))
+            # An included project reads the .env beside it.
+            beside = os.path.join(os.path.dirname(path), ".env")
+            problem = path_problem(beside) if os.path.lexists(beside) else None
+            if problem:
+                return ComposeSetup((), problem)
+    except SetupError as error:
+        return ComposeSetup((), str(error))
+    except OSError as error:
+        return ComposeSetup((), f"{error.filename or directory} cannot be read: {error.strerror}")
+    return ComposeSetup(paths)
+
+
+def start_compose_setup(directory: str) -> Bounded:
+    return Bounded.start(("folder", directory), lambda: _compose_setup(directory))
+
+
+def compose_setup(cfg: Config, directory: str) -> ComposeSetup:
+    limit = min(cfg.io_timeout, 10.0)
+    return start_compose_setup(directory).wait(limit, ComposeSetup((), f"reading {directory} timed out after {limit:g}s"))
+
+
+def refuse_folder(problem: str) -> "RequestError":
+    return RequestError("unsafe_folder", f"{problem}. Compose runs as root here, so only root may be able to change a stack's folder and compose files.")
+
+
+def compose_setup_or_refuse(cfg: Config, stack: Stack) -> ComposeSetup:
+    assert stack.dir is not None
+    setup = compose_setup(cfg, stack.dir)
+    if setup.problem:
+        raise refuse_folder(setup.problem)
+    return setup
 
 
 def compose_projects(cfg: Config) -> dict[str, dict[str, Any]] | None:
@@ -685,7 +1049,7 @@ def compose_projects(cfg: Config) -> dict[str, dict[str, Any]] | None:
         directory = labels.get("com.docker.compose.project.working_dir")
         if not isinstance(project, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", project):
             continue
-        if not isinstance(directory, str) or not directory.startswith("/") or len(directory) > MAX_PATH_CHARS or any(ord(char) < 32 for char in directory):
+        if not isinstance(directory, str) or not directory.startswith("/") or len(directory) > MAX_PATH_CHARS or UNPRINTABLE_RE.search(directory):
             continue
         directory = os.path.normpath(directory)
         entry = projects.setdefault(directory, {"project": project, "running": 0, "total": 0})
@@ -713,15 +1077,22 @@ def discover(cfg: Config) -> dict[str, Any]:
     projects = compose_projects(cfg)
     units = systemd_units(cfg)
     candidates: list[dict[str, Any]] = []
+    setups = {directory: start_compose_setup(directory) for directory in projects or {}}
+    deadline = time.monotonic() + min(cfg.io_timeout, 10.0)
     for directory, project in sorted((projects or {}).items(), key=lambda item: (item[1]["project"], item[0])):
-        if within_roots(directory, cfg.allowed_roots):
-            candidates.append({"id": compose_source(directory), "kind": "compose", "project": project["project"], "target": directory, "running": project["running"], "total": project["total"], "state": None})
+        # The folder check comes first: it says when a folder does not answer, and within_roots follows links.
+        setup = setups[directory].wait(deadline - time.monotonic(), None)
+        if setup is None and cfg.allowed_roots:
+            continue
+        problem = setup.problem if setup else f"{directory} does not answer"
+        if setup is None or within_roots(directory, cfg.allowed_roots):
+            candidates.append({"id": compose_source(directory), "kind": "compose", "project": project["project"], "target": directory, "running": project["running"], "total": project["total"], "state": None, "problem": problem})
     for unit, state in sorted((units or {}).items()):
         if unit in cfg.extra_units or offered_mount_unit(unit):
-            candidates.append({"id": f"systemd:{unit}", "kind": "systemd", "project": None, "target": unit, "running": None, "total": None, "state": state})
+            candidates.append({"id": f"systemd:{unit}", "kind": "systemd", "project": None, "target": unit, "running": None, "total": None, "state": state, "problem": None})
     for unit in cfg.extra_units:
         if units is None or unit not in units:
-            candidates.append({"id": f"systemd:{unit}", "kind": "systemd", "project": None, "target": unit, "running": None, "total": None, "state": unit_state(cfg, unit)})
+            candidates.append({"id": f"systemd:{unit}", "kind": "systemd", "project": None, "target": unit, "running": None, "total": None, "state": unit_state(cfg, unit), "problem": None})
     return {"docker": projects is not None, "systemd": units is not None, "allowedRoots": list(cfg.allowed_roots), "candidates": candidates, "checkedAt": now_iso()}
 
 
@@ -738,6 +1109,8 @@ def build_stack_list(raw: Any, current: tuple[Stack, ...], candidates: list[dict
     if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_STACKS:
         raise RequestError("bad_request", f"Send 1 to {MAX_STACKS} stacks.")
     known: dict[str, tuple[str, str, str | None]] = {stack_source(stack): (stack.kind, stack.dir or stack.unit or "", stack.project) for stack in current}
+    # A stack already in the list stays, so the rest can be edited; no action on it runs until its folder is fixed.
+    refused = {candidate["id"]: candidate["problem"] for candidate in candidates if candidate["problem"] and candidate["id"] not in known}
     for candidate in candidates:
         known[candidate["id"]] = (candidate["kind"], candidate["target"], candidate["project"])
     records: list[dict[str, Any]] = []
@@ -752,6 +1125,8 @@ def build_stack_list(raw: Any, current: tuple[Stack, ...], candidates: list[dict
             raise RequestError("bad_request", f"Stack {index}: the project or unit is not valid.")
         if source not in known:
             raise RequestError("unknown_source", f"Stack {index}: that project or unit is not on this host, or may not be managed here.")
+        if source in refused:
+            raise refuse_folder(refused[source])
         kind, target, project = known[source]
         record: dict[str, Any] = {"kind": kind, ("dir" if kind == "compose" else "unit"): target}
         if project:
@@ -821,11 +1196,17 @@ def filesystem_of(path: str, mounts: list[tuple[str, str]], exact: bool) -> str 
 
 
 def check_mount(cfg: Config, check: MountCheck, mounts: list[tuple[str, str]]) -> str | None:
+    if check.problem:
+        return check.problem
     fstype = filesystem_of(check.path, mounts, check.mountpoint)
     if check.mountpoint and fstype is None:
         return f"{check.path} is not mounted"
-    if check.fstype is not None and (fstype is None or not check.fstype.search(fstype)):
-        return f"{check.path} is type {fstype or 'unknown'}, not the expected mount"
+    if check.fstype is not None:
+        matches = pattern_matches(check.fstype, fstype) if fstype is not None else False
+        if matches is None:
+            return f"the filesystem type pattern for {check.path} takes too long to match"
+        if not matches:
+            return f"{check.path} is type {fstype or 'unknown'}, not the expected mount"
     code, output = run_command([cfg.find, check.path, "-mindepth", "1", "-maxdepth", "1", "-print", "-quit"], timeout=cfg.io_timeout)
     if code == 124:
         return f"reading {check.path} timed out after {cfg.io_timeout:g}s"
@@ -837,6 +1218,12 @@ def check_mount(cfg: Config, check: MountCheck, mounts: list[tuple[str, str]]) -
 
 
 def check_url(url: str) -> str | None:
+    """None when the address answers 200. Whatever else happens, the answer is a sentence, never an exception."""
+    # The time limit of a request restarts with every byte, so a server that trickles needs one of its own.
+    return Bounded.start(("url", url), lambda: _check_url(url)).wait(URL_LIMIT_SECONDS, f"{url} did not answer within {URL_LIMIT_SECONDS:g}s")
+
+
+def _check_url(url: str) -> str | None:
     try:
         with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=5) as response:  # noqa: S310 - from config only
             if response.status == 200:
@@ -844,8 +1231,10 @@ def check_url(url: str) -> str | None:
             return f"{url} answered HTTP {response.status}"
     except urllib.error.HTTPError as error:
         return f"{url} answered HTTP {error.code}"
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, OSError):
         return f"{url} is not answering"
+    except Exception:  # noqa: BLE001 - an answer that is not HTTP, or an address urllib cannot use
+        return f"{url} did not give a valid answer"
 
 
 # --------------------------------------------------------------------------- docker and systemd
@@ -857,7 +1246,7 @@ def docker_answers(cfg: Config) -> bool:
 
 
 def compose_services(cfg: Config, stack: Stack) -> list[str] | None:
-    code, output = run_command([cfg.docker, "compose", "config", "--services"], cwd=stack.dir, timeout=cfg.io_timeout)
+    code, output = run_command([cfg.docker, "compose", "config", "--services"], cwd=stack.dir, timeout=cfg.io_timeout, errors=False)
     if code != 0:
         return None
     services = [line.strip() for line in output.splitlines() if line.strip()]
@@ -865,8 +1254,13 @@ def compose_services(cfg: Config, stack: Stack) -> list[str] | None:
 
 
 def compose_containers(cfg: Config, stack: Stack) -> list[dict[str, Any]] | None:
+    assert stack.dir is not None
+    return folder_containers(cfg, stack.dir)
+
+
+def folder_containers(cfg: Config, directory: str) -> list[dict[str, Any]] | None:
     code, output = run_command(
-        [cfg.docker, "ps", "-a", "-q", "--no-trunc", "--filter", f"label=com.docker.compose.project.working_dir={stack.dir}"],
+        [cfg.docker, "ps", "-a", "-q", "--no-trunc", "--filter", f"label=com.docker.compose.project.working_dir={directory}"],
         timeout=cfg.io_timeout,
     )
     if code != 0:
@@ -887,8 +1281,10 @@ def compose_containers(cfg: Config, stack: Stack) -> list[dict[str, Any]] | None
         labels = (item.get("Config") or {}).get("Labels") or {}
         health = (state.get("Health") or {}).get("Status")
         policy = ((item.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name") or "no"
+        sources = {os.path.realpath(mount["Source"]) for mount in item.get("Mounts") or [] if isinstance(mount, dict) and isinstance(mount.get("Source"), str)}
         containers.append(
             {
+                "fullSecret": os.path.realpath(cfg.secret_file) in sources,
                 "service": labels.get("com.docker.compose.service", ""),
                 "name": str(item.get("Name", "")).lstrip("/"),
                 "status": state.get("Status", "unknown"),
@@ -902,6 +1298,91 @@ def compose_containers(cfg: Config, stack: Stack) -> list[dict[str, Any]] | None
         )
     containers.sort(key=lambda container: (container["service"], container["name"]))
     return containers
+
+
+def holds_full_secret(containers: list[dict[str, Any]]) -> bool:
+    """Whether a container of SRTL's other than the api has the full secret, as helper 2.0 set it up."""
+    return any(container["fullSecret"] and container["service"] != "api" for container in containers)
+
+
+def worker_secret(stack: Stack, containers: list[dict[str, Any]]) -> str | None:
+    if not stack.is_self or not containers:
+        return None
+    return "full" if holds_full_secret(containers) else "status"
+
+
+def _real_files(text: str) -> list[str]:
+    return [os.path.realpath(item) for item in text.split(",") if item]
+
+
+def update_mismatch(cfg: Config, stack: Stack, setup: ComposeSetup) -> str | None:
+    """Why an update would apply another setup than the one running, or None.
+
+    Compose writes the project name, folder and files of the `up` that made a container on that container.
+    An `up` that leaves a container alone leaves its labels too, so an older container may name fewer files
+    than the newest one, but never a file this update would not use.
+    """
+    assert stack.dir is not None
+    code, output = run_command(compose_command(cfg, setup, "config", "--format", "json"), cwd=stack.dir, timeout=cfg.io_timeout, errors=False)
+    try:
+        name = json.loads(output)["name"] if code == 0 else None
+    except (ValueError, KeyError, TypeError):
+        name = None
+    if not isinstance(name, str) or not name:
+        return f"cannot read the compose files in {stack.dir}"
+    ids: list[str] = []
+    for label in (f"com.docker.compose.project.working_dir={stack.dir}", f"com.docker.compose.project={name}"):
+        code, output = run_command([cfg.docker, "ps", "-a", "-q", "--no-trunc", "--filter", f"label={label}"], timeout=cfg.io_timeout)
+        if code != 0:
+            return "Docker is not answering"
+        ids += [item for item in output.split() if item not in ids]
+    if not ids:
+        return None
+    code, output = run_command([cfg.docker, "inspect", *ids], timeout=cfg.io_timeout)
+    try:
+        raw = json.loads(output) if code == 0 else None
+    except ValueError:
+        raw = None
+    if not isinstance(raw, list):
+        return "Docker is not answering"
+    ours = [os.path.realpath(path) for path in setup.files]
+    folder = os.path.realpath(stack.dir)
+    if os.path.realpath(os.path.dirname(setup.files[0])) != folder:
+        return f"an update would run from {os.path.dirname(setup.files[0])}, but its containers were started from {stack.dir}"
+    newest: tuple[str, list[str]] | None = None
+    for item in raw:
+        labels = (item.get("Config") or {}).get("Labels") or {}
+        if str(labels.get("com.docker.compose.oneoff", "")).lower() == "true":
+            continue
+        container = str(item.get("Name", "")).lstrip("/")
+        project = str(labels.get("com.docker.compose.project", ""))
+        if project != name:
+            return f"{container} runs as project {project or '(none)'}, but an update would use project {name}"
+        running_from = str(labels.get("com.docker.compose.project.working_dir", ""))
+        if os.path.realpath(running_from or "/") != folder:
+            return f"{container} was started from {running_from or 'an unknown folder'}, but an update would run from {stack.dir}"
+        env_files = _real_files(str(labels.get("com.docker.compose.project.environment_file", "")))
+        if env_files and env_files != [os.path.join(folder, ".env")]:
+            return f"{container} was started with --env-file {', '.join(env_files)}, which an update would not use"
+        files = _real_files(str(labels.get("com.docker.compose.project.config_files", "")))
+        if not files or any(path not in ours for path in files):
+            return _files_differ(container, files, ours)
+        created = _iso_utc(str(item.get("Created", ""))) or ""
+        if newest is None or created > newest[0] or (created == newest[0] and files == ours):
+            newest = (created, files)
+            newest_name = container
+    if newest is not None and newest[1] != ours:
+        return _files_differ(newest_name, newest[1], ours)
+    return None
+
+
+def _files_differ(container: str, files: list[str], ours: list[str]) -> str:
+    return f"{container} was started with {', '.join(files) or 'unknown compose files'}, but an update would use {', '.join(ours)}"
+
+
+def compose_command(cfg: Config, setup: ComposeSetup, *args: str) -> list[str]:
+    """docker compose with exactly the files that were checked, so Compose looks for no others."""
+    return [cfg.docker, "compose", *(part for path in setup.files for part in ("-f", path)), *args]
 
 
 def unit_state(cfg: Config, unit: str) -> str:
@@ -1187,6 +1668,9 @@ class Assessment:
     containers: list[dict[str, Any]] = field(default_factory=list)
     need_start: bool = False
     missing: bool = False
+    # Everything that can be checked passes. With a broken URL check the state is still unknown, so SRTL does
+    # not take its storage for up, but an ordered start goes on.
+    ready: bool = False
 
     @property
     def up(self) -> bool:
@@ -1194,23 +1678,48 @@ class Assessment:
 
 
 def assess(cfg: Config, stack: Stack, mounts: list[tuple[str, str]] | None = None) -> Assessment:
+    """One stack's state. A stack that cannot be checked is unknown; it never keeps the others from being checked."""
+    try:
+        return _assess(cfg, stack, mounts)
+    except Exception as error:  # noqa: BLE001
+        return Assessment(stack, "unknown", f"cannot be checked: {error}")
+
+
+def checked(cfg: Config, stack: Stack, mounts: list[tuple[str, str]] | None, containers: list[dict[str, Any]], folder_problem: str | None = None) -> Assessment:
+    """The state of a stack whose containers or unit are up: its mount and URL checks, then what needs fixing."""
+    problem = run_checks(cfg, stack, mounts)
+    if problem is not None:
+        return Assessment(stack, "starting", problem, containers)
+    if stack.url_problem is not None:
+        return Assessment(stack, "unknown", stack.url_problem, containers, ready=True)
+    # The folder's owner says nothing about whether the stack runs: it is up, and the problem is shown.
+    return Assessment(stack, "up", folder_problem, containers, ready=True)
+
+
+def _assess(cfg: Config, stack: Stack, mounts: list[tuple[str, str]] | None) -> Assessment:
     if stack.kind == "systemd":
         assert stack.unit is not None
         state = unit_state(cfg, stack.unit)
         containers = [{"service": stack.unit, "name": stack.unit, "status": state, "health": None, "exitCode": None, "restartPolicy": None, "image": None, "imageId": None, "startedAt": None}]
         if state == "active":
-            problem = run_checks(cfg, stack, mounts)
-            return Assessment(stack, "up" if problem is None else "starting", problem, containers)
+            return checked(cfg, stack, mounts, containers)
         if state in ("activating", "reloading"):
             return Assessment(stack, "starting", f"{stack.unit} is {state}", containers)
         return Assessment(stack, "down", f"{stack.unit} is {state}", containers, need_start=True)
 
-    services = compose_services(cfg, stack)
+    assert stack.dir is not None
+    folder_problem = compose_setup(cfg, stack.dir).problem
+    # Compose never runs in a folder that is not only root's: the stack is judged by the containers it has.
+    services = compose_services(cfg, stack) if folder_problem is None else []
     if services is None:
         return Assessment(stack, "unknown", f"cannot read the compose file in {stack.dir}")
     containers = compose_containers(cfg, stack)
     if containers is None:
         return Assessment(stack, "unknown", "Docker is not answering")
+    if folder_problem is not None:
+        services = sorted({container["service"] for container in containers})
+        if not services:
+            return Assessment(stack, "unknown", folder_problem)
     bad: list[str] = []
     running = 0
     starting = False
@@ -1230,7 +1739,7 @@ def assess(cfg: Config, stack: Stack, mounts: list[tuple[str, str]] | None = Non
                 if stack.health == "healthy" and health not in (None, "healthy"):
                     bad.append(f"{service}: health is {health}")
                     starting = starting or health == "starting"
-            elif status == "exited" and container["exitCode"] == 0 and container["restartPolicy"] == "no":
+            elif finished_one_shot(container):
                 continue  # a finished one-shot helper, such as a migration
             elif status in ("exited", "created", "dead"):
                 bad.append(f"{service}: {status}" + (f" with code {container['exitCode']}" if status == "exited" else ""))
@@ -1239,9 +1748,8 @@ def assess(cfg: Config, stack: Stack, mounts: list[tuple[str, str]] | None = Non
                 bad.append(f"{service}: {status}")
                 starting = starting or status == "restarting"
     if not bad:
-        problem = run_checks(cfg, stack, mounts)
-        return Assessment(stack, "up" if problem is None else "starting", problem, containers)
-    problem = "; ".join(bad)
+        return checked(cfg, stack, mounts, containers, folder_problem)
+    problem = "; ".join([*([folder_problem] if folder_problem else []), *bad])
     if running == 0 and not starting:
         state = "down"
     elif starting and not need_start and not missing:
@@ -1251,6 +1759,10 @@ def assess(cfg: Config, stack: Stack, mounts: list[tuple[str, str]] | None = Non
     return Assessment(stack, state, problem, containers, need_start=need_start, missing=missing)
 
 
+def finished_one_shot(container: dict[str, Any]) -> bool:
+    return container["status"] == "exited" and container["exitCode"] == 0 and container["restartPolicy"] == "no"
+
+
 def run_checks(cfg: Config, stack: Stack, mounts: list[tuple[str, str]] | None) -> str | None:
     if stack.mounts:
         table = mounts if mounts is not None else read_mounts(cfg)
@@ -1258,7 +1770,7 @@ def run_checks(cfg: Config, stack: Stack, mounts: list[tuple[str, str]] | None) 
             problem = check_mount(cfg, check, table)
             if problem:
                 return problem
-    if stack.url:
+    if stack.url and stack.url_problem is None:
         return check_url(stack.url)
     return None
 
@@ -1373,21 +1885,45 @@ class Runner:
     def start(self, stack: Stack, op: Operation, *, create_missing: bool, deadline: float | None = None) -> bool:
         if stack.kind == "systemd":
             return self._systemctl(op, "start", stack, no_block=True)
+        assert stack.dir is not None
+        setup = compose_setup_or_refuse(self.cfg, stack) if create_missing else compose_setup(self.cfg, stack.dir)
         state = assess(self.cfg, stack)
-        if state.up:
+        if state.ready:
             return True
+        limit = self.cfg.step_limit if deadline is None else max(1.0, deadline - time.monotonic())
+        if setup.problem:
+            return self._docker(op, stack, setup.problem, "start", [container["name"] for container in state.containers if container["status"] != "running" and not finished_one_shot(container)], limit)
         if create_missing and state.missing:
+            self.refuse_mismatch(stack, setup)
             op.log(f"{stack.label}: creating missing containers (no image pulls, existing containers kept)")
-            args = [self.cfg.docker, "compose", "--progress", "plain", "up", "-d", "--no-recreate", "--pull", "never"]
+            args = compose_command(self.cfg, setup, "--progress", "plain", "up", "-d", "--no-recreate", "--pull", "never")
         else:
             op.log(f"{stack.label}: starting existing containers")
             args = [self.cfg.docker, "compose", "--progress", "plain", "start"]
-        limit = self.cfg.step_limit if deadline is None else max(1.0, deadline - time.monotonic())
         return run_streaming(args, cwd=stack.dir, timeout=limit, log=lambda line: op.log(f"  {stack.label}: {line}")) == 0
 
-    def stop(self, stack: Stack, op: Operation) -> bool:
+    def _docker(self, op: Operation, stack: Stack, problem: str, verb: str, names: list[str], limit: float) -> bool:
+        """An ordered start or stop of a stack whose folder is not only root's: its existing containers, without Compose."""
+        op.log(f"{stack.label}: {problem}")
+        if not names:
+            return verb == "stop"
+        op.log(f"{stack.label}: docker {verb} of its existing containers")
+        extra = ["-t", str(self.cfg.stop_timeout)] if verb == "stop" else []
+        return run_streaming([self.cfg.docker, verb, *extra, *names], cwd=None, timeout=limit, log=lambda line: op.log(f"  {stack.label}: {line}")) == 0
+
+    def refuse_mismatch(self, stack: Stack, setup: ComposeSetup) -> None:
+        mismatch = update_mismatch(self.cfg, stack, setup)
+        if mismatch:
+            raise RequestError("compose_mismatch", f"Not changed: {mismatch}. Set COMPOSE_FILE and COMPOSE_PROJECT_NAME in {stack.dir}/.env to match, or start the stack once by hand with the files you want: docker compose up -d --force-recreate")
+
+    def stop(self, stack: Stack, op: Operation, *, ordered: bool = False) -> bool:
         if stack.kind == "systemd":
             return self._systemctl(op, "stop", stack)
+        assert stack.dir is not None
+        setup = compose_setup(self.cfg, stack.dir) if ordered else compose_setup_or_refuse(self.cfg, stack)
+        if setup.problem:
+            names = [container["name"] for container in compose_containers(self.cfg, stack) or [] if container["status"] == "running"]
+            return self._docker(op, stack, setup.problem, "stop", names, self.cfg.stop_timeout + self.cfg.step_limit)
         op.log(f"{stack.label}: stopping")
         args = [self.cfg.docker, "compose", "--progress", "plain", "stop", "-t", str(self.cfg.stop_timeout)]
         return run_streaming(args, cwd=stack.dir, timeout=self.cfg.stop_timeout + self.cfg.step_limit, log=lambda line: op.log(f"  {stack.label}: {line}")) == 0
@@ -1396,6 +1932,7 @@ class Runner:
         if stack.kind == "systemd":
             ok = self._systemctl(op, "restart", stack)
         else:
+            compose_setup_or_refuse(self.cfg, stack)
             op.log(f"{stack.label}: restarting")
             args = [self.cfg.docker, "compose", "--progress", "plain", "restart", "-t", str(self.cfg.stop_timeout)]
             ok = run_streaming(args, cwd=stack.dir, timeout=self.cfg.stop_timeout + self.cfg.step_limit, log=lambda line: op.log(f"  {stack.label}: {line}")) == 0
@@ -1404,13 +1941,15 @@ class Runner:
         return self.wait_up(stack, op, retry=lambda: self.start(stack, op, create_missing=False))
 
     def update(self, stack: Stack, op: Operation) -> bool:
+        setup = compose_setup_or_refuse(self.cfg, stack)
+        self.refuse_mismatch(stack, setup)
         op.log(f"{stack.label}: pulling images")
-        pull = [self.cfg.docker, "compose", "--progress", "plain", "pull"]
+        pull = compose_command(self.cfg, setup, "--progress", "plain", "pull")
         if run_streaming(pull, cwd=stack.dir, timeout=self.cfg.step_limit, log=lambda line: op.log(f"  {stack.label}: {line}")) != 0:
             op.log(f"{stack.label}: the pull failed; nothing was restarted")
             return False
         op.log(f"{stack.label}: recreating containers whose image or settings changed")
-        up = [self.cfg.docker, "compose", "--progress", "plain", "up", "-d", "--pull", "never"]
+        up = compose_command(self.cfg, setup, "--progress", "plain", "up", "-d", "--pull", "never")
         if run_streaming(up, cwd=stack.dir, timeout=self.cfg.step_limit, log=lambda line: op.log(f"  {stack.label}: {line}")) != 0:
             return False
         ok = self.wait_up(stack, op, retry=lambda: self.start(stack, op, create_missing=False))
@@ -1442,8 +1981,8 @@ class Runner:
         last_log = -1e18
         while True:
             state = assess(self.cfg, stack)
-            if state.up:
-                op.log(f"{stack.label}: up after {time.monotonic() - started:.0f}s")
+            if state.ready:
+                op.log(f"{stack.label}: up after {time.monotonic() - started:.0f}s" + (f", but needs fixing: {state.problem}" if state.problem else ""))
                 return True
             now = time.monotonic()
             if state.problem != last_reason or now - last_log >= 60:
@@ -1521,11 +2060,11 @@ class Runner:
             return ok and not failed
 
         for index, gate in enumerate(gates):
-            if not self.step(gate, op):
+            run(gate)
+            if not results[gate.name]:
                 left = [stack.label for stack in gates[index + 1 :] + rest]
                 op.log(f"stopped at {gate.label}. Left down: {', '.join(left) or 'nothing'}")
                 return finish(False, [])
-            results[gate.name] = True
         if rest:
             op.log(f"starting together: {', '.join(stack.label for stack in rest)}")
             for thread in launch(rest):
@@ -1541,7 +2080,12 @@ class Runner:
             op.log(f"left running: {', '.join(skipped)}")
         failed = []
         for stack in order:
-            if not self.stop(stack, op):
+            try:
+                stopped = self.stop(stack, op, ordered=True)
+            except Exception as error:  # noqa: BLE001 - one stack never holds back the others
+                op.log(f"{stack.label}: {error}")
+                stopped = False
+            if not stopped:
                 failed.append(stack.label)
                 op.log(f"{stack.label}: the stop failed; carrying on")
         if failed:
@@ -1757,31 +2301,50 @@ class RequestError(Exception):
         self.message = message
 
 
-def read_secret(cfg: Config) -> str:
+def read_secret_file(path: str) -> str:
     try:
-        info = os.stat(cfg.secret_file)
-        with open(cfg.secret_file, encoding="utf-8") as handle:
+        info = os.stat(path)
+        with open(path, encoding="utf-8") as handle:
             secret = handle.read().strip()
-    except OSError as error:
-        raise ConfigError(f"cannot read the secret file {cfg.secret_file}: {error.strerror}") from error
+    except (OSError, UnicodeDecodeError) as error:
+        raise ConfigError(f"cannot read the secret file {path}: {getattr(error, 'strerror', None) or 'not text'}") from error
     if info.st_mode & stat.S_IROTH or info.st_mode & stat.S_IWOTH:
-        raise ConfigError(f"{cfg.secret_file} must not be readable or writable by everyone (chmod 640)")
+        raise ConfigError(f"{path} must not be readable or writable by everyone (chmod 640)")
     if len(secret) < MIN_SECRET_LENGTH or not re.fullmatch(r"[\x21-\x7e]+", secret):
-        raise ConfigError(f"{cfg.secret_file} must hold at least {MIN_SECRET_LENGTH} printable characters with no spaces")
+        raise ConfigError(f"{path} must hold at least {MIN_SECRET_LENGTH} printable characters with no spaces")
     return secret
 
 
-def validate_request(cfg: Config, request: Any, secret: str) -> tuple[str, dict[str, Any]]:
-    """Checks one request. Returns the action and its fields, or raises RequestError.
+def read_secret(cfg: Config) -> str:
+    return read_secret_file(cfg.secret_file)
 
-    The secret is checked before anything else is looked at, so an unauthenticated caller
-    learns nothing about which actions or stacks exist.
+
+def read_status_secret(cfg: Config) -> str | None:
+    """The status-only secret, or None while there is none: an install from helper 2.0 until setup runs again."""
+    return read_secret_file(cfg.status_secret_file) if os.path.lexists(cfg.status_secret_file) else None
+
+
+def authenticate(request: Any, secret: str, status_secret: str | None) -> str:
+    """Which secret the request carries: "full" or "status".
+
+    Checked before anything else is looked at, so an unauthenticated caller learns nothing about
+    which actions or stacks exist.
     """
     if not isinstance(request, dict):
         raise RequestError("bad_request", "The request must be a JSON object.")
     given = request.get("secret")
-    if not isinstance(given, str) or not hmac.compare_digest(given.encode("utf-8", "replace"), secret.encode("utf-8")):
-        raise RequestError("unauthorized", "The secret does not match.")
+    text = given.encode("utf-8", "replace") if isinstance(given, str) else b""
+    full = hmac.compare_digest(text, secret.encode("utf-8"))
+    status = hmac.compare_digest(text, (status_secret or "").encode("utf-8")) and bool(status_secret)
+    if full or status:
+        return "full" if full else "status"
+    raise RequestError("unauthorized", "The secret does not match.")
+
+
+def validate_request(cfg: Config, request: dict[str, Any], role: str) -> tuple[str, dict[str, Any]]:
+    """Checks one authenticated request. Returns the action and its fields, or raises RequestError."""
+    if role != "full" and request.get("action") != "status":
+        raise RequestError("not_allowed", "This secret may only read the status.")
     unknown = sorted(str(key) for key in request if key not in REQUEST_FIELDS)
     if unknown:
         raise RequestError("bad_request", f"Unknown field: {unknown[0][:40]}")
@@ -1868,6 +2431,7 @@ class Helper:
         self.stacks_signature = self.store.signature()
         self.stacks_lock = threading.Lock()
         self.update_lock = threading.Lock()
+        self.places = {role: threading.BoundedSemaphore(count) for role, count in MAX_REQUESTS.items()}
 
     # The stack list ----------------------------------------------------------
 
@@ -1902,9 +2466,18 @@ class Helper:
 
     def stack_list(self) -> dict[str, Any]:
         stacks = self.cfg.stacks
+        setups = {stack.dir: start_compose_setup(stack.dir) for stack in stacks if stack.dir}
+        deadline = time.monotonic() + min(self.cfg.io_timeout, 10.0)
+
+        def folder_problem(stack: Stack) -> str | None:
+            if not stack.dir:
+                return None
+            setup = setups[stack.dir].wait(deadline - time.monotonic(), None)
+            return setup.problem if setup else f"{stack.dir} does not answer"
+
         return {
             "revision": stack_revision(stacks),
-            "stacks": [wire_stack(stack) for stack in stacks],
+            "stacks": [wire_stack(stack, folder_problem(stack)) for stack in stacks],
             "importedFrom": self.stack_meta.get("importedFrom"),
             "importedAt": self.stack_meta.get("importedAt"),
             "savedAt": self.stack_meta.get("savedAt"),
@@ -1980,16 +2553,23 @@ class Helper:
         return body
 
     def _status(self) -> dict[str, Any]:
-        mounts = read_mounts(self.cfg)
-        docker_ok = docker_answers(self.cfg)
+        cfg = self.cfg
+        deadline = time.monotonic() + STATUS_LIMIT_SECONDS
+        mounts = read_mounts(cfg)
+        docker_ok = docker_answers(cfg)
+        # Each stack on its own thread, so a slow mount or URL delays and breaks no other stack.
+        running = {stack.name: Bounded.start(("assess", stack), lambda stack=stack: assess(cfg, stack, mounts)) for stack in cfg.stacks if stack.kind == "systemd" or docker_ok}
         stacks = []
-        for stack in self.cfg.stacks:
-            if stack.kind == "compose" and not docker_ok:
+        secret_held: str | None = None
+        for stack in cfg.stacks:
+            if stack.name not in running:
                 assessment = Assessment(stack, "unknown", "Docker is not answering")
             else:
-                assessment = assess(self.cfg, stack, mounts)
+                assessment = running[stack.name].wait(deadline - time.monotonic(), Assessment(stack, "unknown", "its checks have not finished yet"))
+            secret_held = secret_held or worker_secret(stack, [container for container in assessment.containers if "fullSecret" in container])
             containers = []
             for container in assessment.containers:
+                container = {key: value for key, value in container.items() if key != "fullSecret"}
                 update = self.updates.lookup(container.get("image"), container.get("imageId"))
                 containers.append({**container, "newerImage": update.get("newer") if update else None, "updateNote": update.get("note") if update else None})
             stacks.append(
@@ -2007,7 +2587,7 @@ class Helper:
                     "mounts": [check.path for check in stack.mounts],
                 }
             )
-        return {"helperVersion": HELPER_VERSION, "protocol": PROTOCOL_VERSION, "docker": docker_ok, "stacks": stacks, "updatesCheckedAt": self.updates.checked_at, "checkedAt": now_iso()}
+        return {"helperVersion": HELPER_VERSION, "protocol": PROTOCOL_VERSION, "docker": docker_ok, "stacks": stacks, "workerSecret": secret_held, "updatesCheckedAt": self.updates.checked_at, "checkedAt": now_iso()}
 
     def boot_settings(self) -> dict[str, bool]:
         settings = self.state.read()
@@ -2034,6 +2614,8 @@ class Helper:
             try:
                 ok = work(operation)
                 operation.finish(ok, "done" if ok else "finished with problems")
+            except RequestError as error:
+                operation.finish(False, error.message)
             except Exception as error:  # noqa: BLE001 - reported to the caller, never kills the helper
                 operation.finish(False, f"failed: {error}")
             finally:
@@ -2060,7 +2642,13 @@ class Helper:
             log_line(f"refused a request{peer}: {error}")
             return {"ok": False, "error": "unavailable", "message": "The helper's secret file is missing or unsafe."}
         try:
-            action, fields = validate_request(self.cfg, request, secret)
+            status_secret = read_status_secret(self.cfg)
+        except ConfigError as error:
+            log_line(f"the status-only secret is not used: {error}")
+            status_secret = None
+        try:
+            role = authenticate(request, secret, status_secret)
+            action, fields = validate_request(self.cfg, request, role)
         except RequestError as error:
             if error.code == "unauthorized":
                 log_line(f"refused a request with a wrong secret{peer}")
@@ -2068,6 +2656,8 @@ class Helper:
             else:
                 log_line(f"refused a request{peer}: {error.code}")
             return {"ok": False, "error": error.code, "message": error.message}
+        if not self.places[role].acquire(blocking=False):
+            return {"ok": False, "error": "busy", "message": "Too many requests at once."}
         try:
             return {"ok": True, "result": self.perform(action, fields, peer)}
         except RequestError as error:
@@ -2075,6 +2665,8 @@ class Helper:
         except Exception as error:  # noqa: BLE001
             log_line(f"request failed{peer}: {action}: {error}")
             return {"ok": False, "error": "internal", "message": "The helper could not finish that request. Its log has the details."}
+        finally:
+            self.places[role].release()
 
     def perform(self, action: str, fields: dict[str, Any], peer: str = "") -> dict[str, Any]:
         if action == "status":
@@ -2113,6 +2705,8 @@ class Helper:
             log_line(f"hold for the next boot {'set' if fields['value'] else 'cleared'}{peer}")
             return self.boot_settings()
         stack: Stack | None = fields.get("stack")
+        if stack is not None and stack.kind == "compose":
+            compose_setup_or_refuse(self.cfg, stack)
         log_line(f"accepted {action}{' ' + stack.name if stack else ''}{peer}")
         if action == "start":
             assert stack is not None
@@ -2151,41 +2745,76 @@ def log_line(text: str) -> None:
 # --------------------------------------------------------------------------- socket server
 
 
+class Readers:
+    """The connections still sending their request. SRTL sends a request in one go, so when there are too
+    many, the one that has been at it longest is the one to drop."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.lock = threading.Lock()
+        self.reading: OrderedDict[int, socket.socket] = OrderedDict()
+
+    def read(self, connection: socket.socket) -> bytes | None:
+        """One line, at most one byte over the limit, or None when it did not come in time."""
+        key = connection.fileno()
+        with self.lock:
+            while len(self.reading) >= self.limit:
+                _, oldest = self.reading.popitem(last=False)
+                with contextlib.suppress(OSError):
+                    oldest.shutdown(socket.SHUT_RD)  # ends its recv below
+            self.reading[key] = connection
+        deadline = time.monotonic() + READ_LIMIT_SECONDS
+        line = bytearray()
+        try:
+            while b"\n" not in line and len(line) <= MAX_REQUEST_BYTES:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                connection.settimeout(left)
+                chunk = connection.recv(65536)
+                if not chunk:
+                    break
+                line += chunk
+        except OSError:
+            return None
+        finally:
+            with self.lock:
+                if self.reading.get(key) is connection:
+                    del self.reading[key]
+        end = line.find(b"\n")
+        return bytes(line if end < 0 else line[: end + 1])
+
+
 class _Server(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
     allow_reuse_address = False
+    request_queue_size = 512
 
     def __init__(self, path: str, helper: Helper) -> None:
         self.helper = helper
-        self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self.readers = Readers(MAX_READERS)
         super().__init__(path, _Handler)
 
 
 class _Handler(socketserver.StreamRequestHandler):
-    timeout = 10
-
     def handle(self) -> None:
         server: _Server = self.server  # type: ignore[assignment]
-        if not server.slots.acquire(blocking=False):
-            self._reply({"ok": False, "error": "busy", "message": "Too many connections."})
+        peer = _peer(self.connection)
+        line = server.readers.read(self.connection)
+        with contextlib.suppress(OSError):
+            self.connection.settimeout(10)
+        if line is None:
+            self._reply({"ok": False, "error": "bad_request", "message": "The request did not arrive in time."})
+            return
+        if len(line) > MAX_REQUEST_BYTES:
+            self._reply({"ok": False, "error": "bad_request", "message": "The request is too large."})
             return
         try:
-            peer = _peer(self.connection)
-            try:
-                line = self.rfile.readline(MAX_REQUEST_BYTES + 1)
-            except OSError:
-                return
-            if len(line) > MAX_REQUEST_BYTES:
-                self._reply({"ok": False, "error": "bad_request", "message": "The request is too large."})
-                return
-            try:
-                request = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                self._reply({"ok": False, "error": "bad_request", "message": "The request is not JSON."})
-                return
-            self._reply(server.helper.handle(request, peer))
-        finally:
-            server.slots.release()
+            request = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            self._reply({"ok": False, "error": "bad_request", "message": "The request is not JSON."})
+            return
+        self._reply(server.helper.handle(request, peer))
 
     def _reply(self, body: dict[str, Any]) -> None:
         try:
@@ -2295,8 +2924,9 @@ BOOT_UNIT = "srtl-stack-boot.service"
 # Sorts after the usual drop-in names, so its ExecStart is the one systemd uses.
 DOCKER_DROPIN = "zz-srtl-no-autostart.conf"
 STACKS_COMPOSE = "docker-compose.stacks.yml"
-COMPOSE_NAMES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
-OVERRIDE_NAMES = ("compose.override.yaml", "compose.override.yml", "docker-compose.override.yaml", "docker-compose.override.yml")
+# In the order Compose looks for them.
+COMPOSE_NAMES = ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml")
+OVERRIDE_NAMES = ("compose.override.yml", "compose.override.yaml", "docker-compose.override.yml", "docker-compose.override.yaml")
 CONTAINER_SOCKET_DIR = "/run/srtl-stack-helper"
 CONTAINER_SECRET = "/run/secrets/srtl-stack-helper"
 ENV_HEADER = "# Stack helper: set by srtl-stack-helper setup, removed by srtl-stack-helper uninstall"
@@ -2459,17 +3089,8 @@ def fetch_release_helper(release: str) -> tuple[bytes, str, int]:
 
 
 def write_executable(path: str, data: bytes) -> None:
-    directory = os.path.dirname(path)
-    os.makedirs(directory, mode=0o755, exist_ok=True)
-    temporary = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.new")
-    with open(temporary, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.chmod(temporary, 0o755)
-    if os.geteuid() == 0:
-        os.chown(temporary, 0, 0)
-    os.replace(temporary, path)
+    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    replace_file(path, data, 0o755, (0, 0))
 
 
 def stamp() -> str:
@@ -2480,6 +3101,18 @@ def backups_dir(state_dir: str) -> str:
     path = os.path.join(state_dir, "backups")
     os.makedirs(path, mode=0o700, exist_ok=True)
     return path
+
+
+def back_up(path: str, copy: str) -> str:
+    """Copies a file to `copy`, or to the next free name beside it. Only root can read a backup, whatever the file allowed."""
+    with open(path, "rb") as handle:
+        data = handle.read()
+    for number in range(1, 1000):
+        target = copy if number == 1 else f"{copy}.{number}"
+        with contextlib.suppress(FileExistsError):
+            write_new(target, data)
+            return target
+    raise SetupError(f"{copy} and every name after it is taken")
 
 
 def self_update(release: str, state_dir: str, *, allow_downgrade: bool = False) -> dict[str, Any]:
@@ -2543,18 +3176,9 @@ class Changes:
             return "unchanged"
         backup = None
         if before is not None:
-            backup = f"{path}.pre-stack-helper-{stamp()}" if backup_beside else os.path.join(self.backup_dir(), f"{os.path.basename(path)}.{stamp()}")
-            shutil.copy2(path, backup)
+            backup = back_up(path, f"{path}.pre-stack-helper-{stamp()}" if backup_beside else os.path.join(self.backup_dir(), f"{os.path.basename(path)}.{stamp()}"))
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        temporary = f"{path}.{os.getpid()}.tmp"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, mode)
-        if os.geteuid() == 0:
-            os.chown(temporary, 0, gid if gid is not None else 0)
-        os.replace(temporary, path)
+        replace_file(path, content.encode("utf-8"), mode, (0, gid if gid is not None else 0))
         self.changed += 1
         self.note(f"  created  {path}" if before is None else f"  changed  {path} (backup: {backup})")
         return "created" if before is None else "changed"
@@ -2667,16 +3291,16 @@ def is_stacks_compose(item: str, srtl_dir: str) -> bool:
 
 def stacks_compose_text(cfg: Config) -> str:
     socket_dir = os.path.dirname(cfg.socket)
-    mounts = f"""      - {socket_dir}:{CONTAINER_SOCKET_DIR}:ro
-      - {cfg.secret_file}:{CONTAINER_SECRET}:ro
-"""
+
+    def service(name: str, secret_file: str) -> str:
+        return f"  {name}:\n    volumes:\n      - {socket_dir}:{CONTAINER_SOCKET_DIR}:ro\n      - {secret_file}:{CONTAINER_SECRET}:ro\n"
+
     return (
         "# Written by srtl-stack-helper setup; removed by srtl-stack-helper uninstall.\n"
-        "# Gives SRTL's api and worker the stack helper's socket and its shared secret.\n"
+        "# Gives SRTL's api and worker the stack helper's socket and a secret each: the api's\n"
+        "# allows every action, the worker's only reads the status.\n"
         "# Loaded through COMPOSE_FILE in .env. Edits here are replaced by the next setup.\n"
-        "services:\n"
-        f"  api:\n    volumes:\n{mounts}"
-        f"  worker:\n    volumes:\n{mounts}"
+        "services:\n" + service("api", cfg.secret_file) + service("worker", cfg.status_secret_file)
     )
 
 
@@ -2697,6 +3321,15 @@ def check_srtl_dir(srtl_dir: str) -> tuple[str, int]:
     if not re.fullmatch(r"[0-9]{1,10}", gid):
         raise SetupError(f"{env_path} has no numeric SRTL_GID")
     return srtl_dir, int(gid)
+
+
+def rewrite_env(path: str, text: str, copy: str) -> str:
+    """Replaces .env, which holds SRTL's passwords. It keeps its owner and mode; the backup is root's alone."""
+    path = os.path.realpath(path)
+    backup = back_up(path, copy)
+    info = os.stat(path)
+    replace_file(path, text.encode("utf-8"), stat.S_IMODE(info.st_mode), (info.st_uid, info.st_gid))
+    return backup
 
 
 def wire_srtl(srtl_dir: str, cfg: Config, manifest: dict[str, Any], changes: Changes) -> bool:
@@ -2723,18 +3356,7 @@ def wire_srtl(srtl_dir: str, cfg: Config, manifest: dict[str, Any], changes: Cha
         if env.get(key) != value:
             updated = env_set(updated, key, value)
     if updated != text:
-        mode = stat.S_IMODE(os.stat(env_path).st_mode)
-        gid = os.stat(env_path).st_gid
-        backup = f"{env_path}.pre-stack-helper-{stamp()}"
-        shutil.copy2(env_path, backup)
-        temporary = f"{env_path}.{os.getpid()}.tmp"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            handle.write(updated)
-        os.chmod(temporary, mode)
-        if os.geteuid() == 0:
-            info = os.stat(env_path)
-            os.chown(temporary, info.st_uid, gid)
-        os.replace(temporary, env_path)
+        backup = rewrite_env(env_path, updated, f"{env_path}.pre-stack-helper-{stamp()}")
         changes.changed += 1
         changes.note(f"  changed  {env_path}: {', '.join(key for key, value in wanted.items() if env.get(key) != value)} (backup: {backup})")
     else:
@@ -2781,12 +3403,7 @@ def unwire_srtl(srtl_dir: str, manifest: dict[str, Any], changes: Changes) -> bo
         else:
             changes.note(f"  left     {key} in {env_path}: it was changed after setup")
     if updated != text:
-        backup = f"{env_path}.pre-stack-helper-uninstall-{stamp()}"
-        shutil.copy2(env_path, backup)
-        with open(env_path, "r+", encoding="utf-8") as handle:
-            handle.seek(0)
-            handle.write(updated)
-            handle.truncate()
+        backup = rewrite_env(env_path, updated, f"{env_path}.pre-stack-helper-uninstall-{stamp()}")
         changes.changed += 1
         changes.note(f"  changed  {env_path}: restored {', '.join(restored)} (backup: {backup})")
     return changes.changed > before
@@ -2802,7 +3419,71 @@ def compose_up(docker: str, srtl_dir: str) -> None:
 # setup ----------------------------------------------------------------------------
 
 
-def config_text(gid: int, tools: dict[str, str]) -> str:
+def parse_roots(text: str) -> tuple[str, ...]:
+    roots: list[str] = []
+    for item in (part.strip() for part in text.split(",")):
+        if not item:
+            continue
+        if not item.startswith("/") or UNPRINTABLE_RE.search(item):
+            raise SetupError(f"{item} is not an absolute path")
+        item = os.path.normpath(item)
+        if not os.path.isdir(item):
+            raise SetupError(f"{item} is not a folder")
+        if item not in roots:
+            roots.append(item)
+    if not roots:
+        raise SetupError("name at least one folder")
+    return tuple(roots)
+
+
+def ask_roots(default: str) -> tuple[str, ...]:
+    """Asks on the terminal, which is not stdin while the installer is piped into sh. No terminal: the default."""
+    try:
+        with open("/dev/tty", "w", encoding="utf-8") as out, open("/dev/tty", encoding="utf-8") as answers:
+            for _attempt in range(3):
+                out.write(visible(f"Folders whose Compose projects SRTL may manage, separated by commas [{default}]: "))
+                out.flush()
+                answer = answers.readline()
+                try:
+                    return parse_roots(answer.strip() or default)
+                except SetupError as error:
+                    out.write(visible(f"{error}\n"))
+                if not answer:
+                    break
+    except OSError:
+        return (default,)
+    raise SetupError("no folder was chosen; pass --allowed-roots FOLDER")
+
+
+def with_folder(roots: tuple[str, ...], folder: str) -> tuple[str, ...]:
+    return roots if within_roots(folder, roots) else (*roots, folder)
+
+
+def toml_list(items: tuple[str, ...]) -> str:
+    return "[" + ", ".join(json.dumps(item, ensure_ascii=False) for item in items) + "]"
+
+
+ROOTS_SETTING_RE = re.compile(r"^[ \t]*allowed_roots[ \t]*=[ \t]*\[[^\]]*\]", re.M)
+
+
+def config_with_roots(text: str, path: str, roots: tuple[str, ...]) -> str:
+    """The config file's text with only allowed_roots changed."""
+    line = f"allowed_roots = {toml_list(roots)}"
+    if ROOTS_SETTING_RE.search(text):
+        updated = ROOTS_SETTING_RE.sub(lambda _match: line, text, count=1)
+    else:
+        updated = re.sub(r"^\[helper\][^\n]*$", lambda match: f"{match.group()}\n{line}", text, count=1, flags=re.M)
+    try:
+        before, after = tomllib.loads(text), tomllib.loads(updated)
+    except tomllib.TOMLDecodeError:
+        before = after = {}
+    before.setdefault("helper", {})["allowed_roots"] = list(roots)
+    if not after or before != after:
+        raise SetupError(f"could not set allowed_roots in {path}; set it there by hand: {line}")
+    return updated
+
+
+def config_text(gid: int, tools: dict[str, str], roots: tuple[str, ...]) -> str:
     lines = [
         "# srtl-stack-helper settings, written by `srtl-stack-helper setup`. Every key is in",
         "# config.example.toml and docs/stack-management.md. Check it with: srtl-stack-helper validate-config",
@@ -2814,7 +3495,7 @@ def config_text(gid: int, tools: dict[str, str]) -> str:
         f"socket_group = {gid}",
         "",
         "# Compose projects SRTL may add: only those inside these folders. Empty: any project Docker knows.",
-        "allowed_roots = []",
+        f"allowed_roots = {toml_list(roots)}",
         "# systemd units SRTL may add besides the .mount and .automount units systemd lists.",
         "extra_units = []",
     ]
@@ -2833,9 +3514,28 @@ def config_text(gid: int, tools: dict[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def setup(srtl_dir_arg: str, source: str, restart_srtl: bool) -> int:
-    srtl_dir, gid = check_srtl_dir(srtl_dir_arg)
+def note_projects(cfg: Config, srtl_dir: str, changes: Changes) -> None:
+    """Says now which Compose projects SRTL will not be able to manage, and why."""
+    setups = {directory: start_compose_setup(directory) for directory in {srtl_dir, *(compose_projects(cfg) or {})}}
+    deadline = time.monotonic() + min(cfg.io_timeout, 10.0)
+    for directory, started in sorted(setups.items()):
+        found = started.wait(deadline - time.monotonic(), None)
+        if found is None:
+            changes.note(f"  note     {directory} does not answer")
+        elif not within_roots(directory, cfg.allowed_roots):
+            changes.note(f"  note     SRTL cannot add {directory}: it is outside allowed_roots")
+        elif found.problem:
+            changes.note(f"  note     SRTL cannot start, stop or update {directory}: {found.problem}")
+
+
+def setup(srtl_dir_arg: str | None, source: str, restart_srtl: bool, roots_arg: str | None = None, ask: bool = True) -> int:
     config_path = system_path(DEFAULT_CONFIG)
+    if srtl_dir_arg is None:
+        recorded_dir = load_config(config_path).state_dir if os.path.exists(config_path) else system_path("/var/lib/srtl-stack-helper")
+        srtl_dir_arg = read_manifest(recorded_dir).get("srtlDir")
+        if not isinstance(srtl_dir_arg, str):
+            raise SetupError("SRTL's folder is not known. Pass --srtl-dir FOLDER, the one with SRTL's docker-compose.yml and .env.")
+    srtl_dir, gid = check_srtl_dir(srtl_dir_arg)
     tools = {
         "socket": system_path("/run/srtl-stack-helper/helper.sock"),
         "secret_file": system_path(CONFIG_DIR + "/secret"),
@@ -2858,6 +3558,16 @@ def setup(srtl_dir_arg: str, source: str, restart_srtl: bool) -> int:
         raise SetupError(f"cannot read {source}: {error.strerror}") from error
     version, _protocol = helper_version_of(data)
 
+    # Asked before anything is changed. A config that is already there keeps its folders unless the flag names others.
+    configured = os.path.exists(config_path)
+    roots: tuple[str, ...] | None = None
+    if roots_arg is not None:
+        roots = with_folder(parse_roots(roots_arg), srtl_dir)
+    elif not configured:
+        parent = os.path.dirname(srtl_dir)
+        default_root = parent if parent != "/" else srtl_dir
+        roots = with_folder(ask_roots(default_root) if ask else (default_root,), srtl_dir)
+
     print(f"Installing srtl-stack-helper {version} for SRTL in {srtl_dir}", flush=True)
     state_dir_default = tools["state_dir"]
     changes = Changes(lambda: backups_dir(state_dir_default))
@@ -2872,9 +3582,7 @@ def setup(srtl_dir_arg: str, source: str, restart_srtl: bool) -> int:
     helper_changed = installed != data
     if helper_changed:
         if installed is not None:
-            backup = os.path.join(backups_dir(state_dir_default), f"srtl-stack-helper.{stamp()}")
-            with open(backup, "wb") as handle:
-                handle.write(installed)
+            backup = back_up(helper_path, os.path.join(backups_dir(state_dir_default), f"srtl-stack-helper.{stamp()}"))
             changes.note(f"  changed  {helper_path} (backup: {backup})")
         else:
             changes.note(f"  created  {helper_path}")
@@ -2886,20 +3594,33 @@ def setup(srtl_dir_arg: str, source: str, restart_srtl: bool) -> int:
     # Config, secret, state.
     config_dir = os.path.dirname(config_path)
     os.makedirs(config_dir, mode=0o750, exist_ok=True)
-    if os.path.exists(config_path):
-        changes.note(f"  kept     {config_path}")
+    config_changed = False
+    if not configured:
+        assert roots is not None
+        changes.write(config_path, config_text(gid, tools, roots), 0o640)
+    elif roots is not None and load_config(config_path).allowed_roots != roots:
+        with open(config_path, encoding="utf-8") as handle:
+            text = handle.read()
+        changes.write(config_path, config_with_roots(text, config_path, roots), 0o640)
+        config_changed = True
     else:
-        changes.write(config_path, config_text(gid, tools), 0o640)
+        changes.note(f"  kept     {config_path}")
     cfg = load_config(config_path)
+    if not cfg.allowed_roots:
+        changes.note(f"  note     allowed_roots in {config_path} is empty, so SRTL may add any Compose project. Limit it with: srtl-stack-helper setup --allowed-roots {os.path.dirname(srtl_dir)}")
     if cfg.socket_group != gid:
         changes.note(f"  note     socket_group in {config_path} is {cfg.socket_group}, but SRTL_GID is {gid}. SRTL cannot open the socket until they match.")
     os.makedirs(cfg.state_dir, mode=0o700, exist_ok=True)
-    if os.path.exists(cfg.secret_file):
-        changes.fix_mode(cfg.secret_file, 0o640, gid)
-        changes.note(f"  kept     {cfg.secret_file}")
-    else:
-        changes.write(cfg.secret_file, secrets.token_urlsafe(48) + "\n", 0o640, gid=gid)
-    read_secret(cfg)
+    # The full secret goes to SRTL's api, the status-only one to its worker. Both are there before SRTL's compose
+    # file names them: Docker makes a folder of a bind mount's missing source.
+    for secret_file in (cfg.secret_file, cfg.status_secret_file):
+        if os.path.exists(secret_file):
+            changes.fix_mode(secret_file, 0o640, gid)
+            changes.note(f"  kept     {secret_file}")
+        else:
+            changes.write(secret_file, secrets.token_urlsafe(48) + "\n", 0o640, gid=gid)
+    if read_secret(cfg) == read_status_secret(cfg):
+        raise SetupError(f"{cfg.secret_file} and {cfg.status_secret_file} hold the same secret. Delete the second one and run setup again.")
     manifest = read_manifest(cfg.state_dir)
     manifest["srtlDir"] = srtl_dir
     manifest["helperVersion"] = version
@@ -2915,20 +3636,23 @@ def setup(srtl_dir_arg: str, source: str, restart_srtl: bool) -> int:
         changes.note(f"  started  {HELPER_UNIT}")
     else:
         systemctl_run(cfg.systemctl, "enable", HELPER_UNIT)
-        if helper_changed or unit_changed:
+        if helper_changed or unit_changed or config_changed:
             systemctl_run(cfg.systemctl, "restart", HELPER_UNIT)
             changes.note(f"  restarted {HELPER_UNIT}")
 
     # SRTL.
     wired = wire_srtl(srtl_dir, cfg, manifest, changes)
     write_manifest(cfg.state_dir, manifest)
-    if wired and restart_srtl:
+    note_projects(cfg, srtl_dir, changes)
+    # An earlier run with --no-restart may have left the worker running with the full secret.
+    outdated = wired or holds_full_secret(folder_containers(cfg, srtl_dir) or [])
+    if outdated and restart_srtl:
         compose_up(cfg.docker, srtl_dir)
-    elif wired:
+    elif outdated:
         print(f"SRTL picks this up at its next `docker compose up -d` in {srtl_dir}.", flush=True)
 
     print("")
-    print("Done. In SRTL, Stacks is in the sidebar, and Settings > Stacks holds the stack list." if changes.changed else "Nothing to change: the helper and SRTL were already set up.")
+    print("Done. In SRTL, Stacks is in the sidebar, and Settings > Stacks holds the stack list." if changes.changed or outdated else "Nothing to change: the helper and SRTL were already set up.")
     print("The ordered start at boot stays off. Turn it on with:  srtl-stack-helper boot enable")
     return 0
 
@@ -3139,6 +3863,9 @@ def cli_operation(cfg: Config, action: str, stack: Stack | None, work: Callable[
         ok = work(Runner(cfg), operation)
         operation.finish(ok, "done" if ok else "finished with problems")
         return 0 if ok else 1
+    except RequestError as error:
+        operation.finish(False, error.message)
+        return 1
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         return 130
@@ -3224,7 +3951,7 @@ def print_check(cfg: Config) -> int:
     for stack in cfg.stacks:
         assessment = assess(cfg, stack, mounts)
         if assessment.up:
-            print(f"PASS  {stack.label}")
+            print(f"PASS  {stack.label}" + (f" (needs fixing: {assessment.problem})" if assessment.problem else ""))
         else:
             print(f"FAIL  {stack.label}: {assessment.problem}")
             failed = True
@@ -3249,6 +3976,8 @@ def print_stacks(cfg: Config, meta: dict[str, str | None], as_json: bool) -> int
     for index, stack in enumerate(body["stacks"], start=1):
         flags = ", ".join(flag for flag, on in (("SRTL", stack["self"]), ("gate", stack["gate"]), ("SRTL depends on it", stack["srtlDepends"]), ("left up by down-all", not stack["downAll"])) if on)
         print(f"{index:>2}. {stack['label']} [{stack['name']}] {stack['kind']} {stack['target']}{' (' + flags + ')' if flags else ''}")
+        if stack["problem"]:
+            print(f"      {stack['problem']}")
     origin = f"imported from {body['importedFrom']}" if body["importedFrom"] else None
     saved = f"last saved {body['savedAt']}" if body["savedAt"] else None
     print(f"\n{StackStore(cfg.state_dir).path}" + (f": {'; '.join(item for item in (origin, saved) if item)}" if origin or saved else ""))
@@ -3272,6 +4001,8 @@ def print_candidates(cfg: Config, as_json: bool) -> int:
             print(f"compose  {candidate['project']}  {candidate['target']}  {candidate['running']} of {candidate['total']} running{used}")
         else:
             print(f"systemd  {candidate['target']}  {candidate['state']}{used}")
+        if candidate["problem"]:
+            print(f"         {candidate['problem']}")
     return 0
 
 
@@ -3281,7 +4012,7 @@ def install_command(args: argparse.Namespace) -> int:
         return 77
     try:
         if args.command == "setup":
-            return setup(args.srtl_dir, args.source or os.path.realpath(__file__), not args.no_restart)
+            return setup(args.srtl_dir, args.source or os.path.realpath(__file__), not args.no_restart, args.allowed_roots, not args.yes)
         if args.command == "uninstall":
             if not args.yes:
                 if not sys.stdin.isatty():
@@ -3345,7 +4076,9 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("validate-config", help="check the config file, the secret file and the stack list")
     commands.add_parser("version", help="the helper's version and protocol")
     setup_parser = commands.add_parser("setup", help="install or repair the helper and connect SRTL to it (the installer runs this)")
-    setup_parser.add_argument("--srtl-dir", required=True, help="the folder with SRTL's docker-compose.yml and .env")
+    setup_parser.add_argument("--srtl-dir", default=None, help="the folder with SRTL's docker-compose.yml and .env (default: the one an earlier setup used)")
+    setup_parser.add_argument("--allowed-roots", default=None, metavar="FOLDERS", help="folders whose Compose projects SRTL may manage, separated by commas (default: asked on a first install, else the folder SRTL's own folder is in)")
+    setup_parser.add_argument("--yes", action="store_true", help="ask nothing: use the defaults")
     setup_parser.add_argument("--source", default=None, help="the helper file to install (default: this one)")
     setup_parser.add_argument("--no-restart", action="store_true", help="do not run docker compose up -d for SRTL")
     self_update_parser = commands.add_parser("self-update", help="replace the helper with the one from an SRTL release, checked against its sha256")
@@ -3357,6 +4090,8 @@ def main(argv: list[str] | None = None) -> int:
     uninstall_parser.add_argument("--no-restart", action="store_true", help="do not run docker compose up -d for SRTL")
     uninstall_parser.add_argument("--yes", action="store_true", help="do not ask first")
     args = parser.parse_args(argv)
+    os.environ.setdefault("PYTHON_COLORS", "0")
+    sys.stdout, sys.stderr = VisibleStream(sys.stdout), VisibleStream(sys.stderr)  # type: ignore[assignment]
 
     command = args.command
     if command == "version":
@@ -3373,6 +4108,7 @@ def main(argv: list[str] | None = None) -> int:
     if command == "validate-config":
         try:
             read_secret(cfg)
+            status_secret = read_status_secret(cfg)
         except ConfigError as error:
             print(f"secret: {error}", file=sys.stderr)
             return 78
@@ -3387,7 +4123,13 @@ def main(argv: list[str] | None = None) -> int:
         if checked_meta.get("error"):
             print(f"stack list: {checked_meta['error']}", file=sys.stderr)
             return 78
+        broken = [f"stack {stack.name}: {stack.setting_problem}" for stack in checked.stacks if stack.setting_problem]
+        if broken:
+            print("\n".join([*broken, "Repair it in SRTL under Settings > Stacks."]), file=sys.stderr)
+            return 78
         print(f"{cfg.path}: valid")
+        if status_secret is None:
+            print(f"{cfg.status_secret_file} does not exist yet, so SRTL's worker uses the full secret. Fix it with: srtl-stack-helper setup")
         if store.signature() is not None:
             print(f"stacks: {len(checked.stacks)} in {store.path}" + (f": {', '.join(stack.name for stack in checked.stacks)}" if checked.stacks else ""))
         elif cfg.config_stacks:

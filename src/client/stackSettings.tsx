@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, ArrowUpCircle, Boxes, CheckCircle2, CircleAlert, LoaderCircle, Plus, RotateCcw, Trash2, TriangleAlert, X } from "lucide-react";
-import { stackListLimits, stackNamePattern, type StackCandidate, type StackDefinition, type StackDefinitionInput, type StackHelperCompatibility, type StackHelperUpdateResult, type StackList, type StackListSettings } from "../shared/stacks";
+import { stackListLimits, stackNamePattern, stackUnprintablePattern, stackUrlProblem, type StackCandidate, type StackDefinition, type StackDefinitionInput, type StackHelperCompatibility, type StackHelperUpdateResult, type StackList, type StackListSettings } from "../shared/stacks";
 import { api, request } from "./api";
 import { Panel } from "./App";
 import { useModalLifecycle } from "./appShared";
@@ -53,6 +53,22 @@ export function HelperUpdateNotice({ helper }: { helper: StackHelperCompatibilit
         }}
       />
     </>
+  );
+}
+
+/** SRTL's worker still holds the secret that allows every action, from before helper 2.1. */
+export function WorkerSecretNotice({ command }: { command: string }) {
+  return (
+    <div className="stack-helper-update" role="status">
+      <p className="verification-disabled-warning backup-alert">
+        <CircleAlert size={15} aria-hidden="true" />
+        <span>SRTL's worker still has the stack helper's full secret. Run this on the server:</span>
+      </p>
+      <div className="stack-helper-command">
+        <code aria-label="Setup command">{command}</code>
+        <CopyButton text={command} label="Copy command" />
+      </div>
+    </div>
   );
 }
 
@@ -143,17 +159,26 @@ function listProblem(drafts: Draft[]): string | null {
     if (names.has(name)) return `Name "${name}" is used twice.`;
     names.add(name);
     if (!draft.label.trim()) return `${name}: label is empty.`;
-    if (draft.url?.trim() && !/^https?:\/\/\S+$/.test(draft.url.trim())) return `${name}: the URL check must start with http:// or https://.`;
+    if (stackUnprintablePattern.test(draft.label)) return `${name}: the label has characters that cannot be printed.`;
+    const urlProblem = draft.url?.trim() ? stackUrlProblem(draft.url.trim()) : null;
+    if (urlProblem) return `${name}: ${urlProblem}.`;
     if (draft.mounts.some((mount) => !mount.path.trim().startsWith("/"))) return `${name}: a mount check folder must start with /.`;
+    if (draft.mounts.some((mount) => stackUnprintablePattern.test(mount.path) || stackUnprintablePattern.test(mount.fstype ?? ""))) return `${name}: a mount check has characters that cannot be printed.`;
   }
   const own = drafts.filter((draft) => draft.self).length;
   if (own !== 1) return "Mark exactly one stack as Runs SRTL.";
   return null;
 }
 
-function candidateText(candidate: Pick<StackCandidate, "kind" | "project" | "target" | "running" | "total" | "state">): string {
+function candidateText(candidate: StackCandidate): string {
+  if (blocked(candidate)) return `${candidate.project ?? candidate.target} · ${candidate.problem}`;
   if (candidate.kind === "compose") return `${candidate.project ?? "Compose"} · ${candidate.target}${candidate.total ? ` · ${candidate.running ?? 0}/${candidate.total} running` : ""}`;
   return `${candidate.target}${candidate.state ? ` · ${candidate.state}` : ""}`;
+}
+
+/** The helper will not take it into the list. A stack that is already in it can stay. */
+function blocked(candidate: StackCandidate): boolean {
+  return Boolean(candidate.problem) && !candidate.usedBy;
 }
 
 function suggestedName(candidate: StackCandidate, taken: Set<string>): string {
@@ -191,8 +216,8 @@ function SourceOptions({ candidates }: { candidates: StackCandidate[] }) {
   const units = candidates.filter((candidate) => candidate.kind === "systemd");
   return (
     <>
-      {compose.length ? <optgroup label="Compose projects">{compose.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidateText(candidate)}</option>)}</optgroup> : null}
-      {units.length ? <optgroup label="System units">{units.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidateText(candidate)}</option>)}</optgroup> : null}
+      {compose.length ? <optgroup label="Compose projects">{compose.map((candidate) => <option key={candidate.id} value={candidate.id} disabled={blocked(candidate)}>{candidateText(candidate)}</option>)}</optgroup> : null}
+      {units.length ? <optgroup label="System units">{units.map((candidate) => <option key={candidate.id} value={candidate.id} disabled={blocked(candidate)}>{candidateText(candidate)}</option>)}</optgroup> : null}
     </>
   );
 }
@@ -218,6 +243,7 @@ function StackEditor({ draft, index, count, choices, disabled, onChange, onMove,
         <div className="stack-editor-title">
           <strong>{title}</strong>
           <small>{draft.kind === "compose" ? "Compose" : "System unit"} · <span className="stack-mount-path">{draft.target}</span></small>
+          {draft.problem ? <small className="stack-problem">{draft.problem}</small> : null}
         </div>
         <div className="stack-editor-buttons">
           <button type="button" className="secondary icon-only" aria-label={`Move ${title} up`} disabled={disabled || index === 0} onClick={() => onMove(-1)}><ArrowUp size={15} /></button>
@@ -394,7 +420,8 @@ export function StackSettingsPanel() {
   const change = (index: number, update: Partial<Draft>) => {
     setSaved(false);
     setDrafts((current) => (current ?? []).map((draft, position) => {
-      if (position === index) return { ...draft, ...update };
+      // What the helper said about the saved stack no longer holds once that part is edited.
+      if (position === index) return { ...draft, ...("url" in update || "mounts" in update || "source" in update ? { problem: null } : {}), ...update };
       // Only one stack runs SRTL.
       return update.self ? { ...draft, self: false, downAll: draft.self ? true : draft.downAll } : draft;
     }));
@@ -444,6 +471,7 @@ export function StackSettingsPanel() {
           <p className="verification-disabled-warning backup-alert" role="alert"><TriangleAlert size={15} aria-hidden="true" /> <span>{data.message ?? "The stack helper is not answering."}</span></p>
         ) : null}
         {helper && !helper.upToDate ? <HelperUpdateNotice helper={helper} /> : null}
+        {helper?.secretCommand ? <WorkerSecretNotice command={helper.secretCommand} /> : null}
         {list?.problem ? <p className="verification-disabled-warning backup-alert" role="alert"><TriangleAlert size={15} aria-hidden="true" /> <span>{list.problem}</span></p> : null}
         {data?.candidatesError ? <p className="panel-message action-error" role="alert">{data.candidatesError}</p> : null}
         {data?.candidates && !data.candidates.docker ? <p className="panel-message action-error" role="alert">Docker is not answering on the host.</p> : null}

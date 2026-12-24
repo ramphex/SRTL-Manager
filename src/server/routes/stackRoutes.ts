@@ -19,6 +19,8 @@ import {
   stackNamePattern,
   stackOperationLabels,
   stackSourcePattern,
+  stackUnprintablePattern,
+  stackUrlProblem,
   type StackAction,
   type StackDefinition,
   type StackDefinitionInput,
@@ -50,11 +52,12 @@ const logQuery = z
     lines: z.coerce.number().int().min(1).max(stackLogMaxLines).optional()
   })
   .strict();
+const printable = (value: string) => !stackUnprintablePattern.test(value);
 const operationQuery = z.object({ since: z.coerce.number().int().min(0).max(10_000_000).optional() });
 const mountCheckInput = z
   .object({
-    path: z.string().trim().min(1, "Enter the mount check's folder").max(stackListLimits.pathChars).regex(/^\/[^\0\n\r]*$/, "A mount check's folder must start with /"),
-    fstype: z.string().trim().max(stackListLimits.fstypeChars).nullable(),
+    path: z.string().trim().min(1, "Enter the mount check's folder").max(stackListLimits.pathChars).regex(/^\//, "A mount check's folder must start with /").refine(printable, "A mount check's folder has characters that cannot be printed"),
+    fstype: z.string().trim().max(stackListLimits.fstypeChars).refine(printable, "A filesystem type has characters that cannot be printed").nullable(),
     mountpoint: z.boolean(),
     notEmpty: z.boolean()
   })
@@ -62,14 +65,22 @@ const mountCheckInput = z
 const stackInput = z
   .object({
     name: z.string().regex(stackNamePattern, "A stack name is 1 to 40 lowercase letters, digits or dashes"),
-    label: z.string().trim().min(1, "Enter a label for every stack").max(stackListLimits.labelChars),
+    label: z.string().trim().min(1, "Enter a label for every stack").max(stackListLimits.labelChars).refine(printable, "A label has characters that cannot be printed"),
     source: z.string().regex(stackSourcePattern, "Pick a project or unit for every stack"),
     self: z.boolean(),
     gate: z.boolean(),
     srtlDepends: z.boolean(),
     downAll: z.boolean(),
     health: z.enum(["healthy", "running"]),
-    url: z.string().trim().max(stackListLimits.urlChars).regex(/^https?:\/\/\S+$/, "A URL check must be an http or https address").nullable(),
+    url: z
+      .string()
+      .trim()
+      .max(stackListLimits.urlChars)
+      .superRefine((url, context) => {
+        const problem = stackUrlProblem(url);
+        if (problem) context.addIssue({ code: "custom", message: `${problem.charAt(0).toUpperCase()}${problem.slice(1)}` });
+      })
+      .nullable(),
     mounts: z.array(mountCheckInput).max(stackListLimits.mountChecks)
   })
   .strict();
@@ -124,7 +135,7 @@ export function nowPlayingStreamCount(hub: NowPlayingHub, timeoutMs = 8_000): Pr
 function helperFailure(error: unknown): never {
   if (error instanceof StackHelperError) {
     const status =
-      error.code === "busy" || error.code === "conflict" || error.code === "downgrade"
+      error.code === "busy" || error.code === "conflict" || error.code === "downgrade" || error.code === "unsafe_folder" || error.code === "compose_mismatch"
         ? 409
         : error.code === "not_published" || error.code === "download_failed" || error.code === "verify_failed"
           ? 502
@@ -257,11 +268,13 @@ export function registerStackRoutes(app: FastifyInstance, db: Db, options: Stack
     let status: StackHelperStatus | null = null;
     let problem: StacksState["problem"] = null;
     let message: string | null = null;
+    let failure: StackHelperError | null = null;
     try {
       status = await helper.status();
       await clearStaleHold(status);
     } catch (error) {
       if (!(error instanceof StackHelperError)) throw error;
+      failure = error;
       problem = error.problem;
       message = error.message;
     }
@@ -270,7 +283,7 @@ export function registerStackRoutes(app: FastifyInstance, db: Db, options: Stack
       helper,
       async () => {
         if (status) return status;
-        throw new StackHelperError(problem ?? "unreachable", message ?? "");
+        throw failure ?? new StackHelperError("unreachable", "");
       },
       requiredMounts
     );

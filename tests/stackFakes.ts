@@ -59,8 +59,9 @@ export class FakeStackHelper implements StackHelper {
   failWith: StackHelperError | null = null;
   autostart = true;
   holdNext = false;
-  helperVersion = "2.0.0";
+  helperVersion = "2.1.0";
   protocol = 2;
+  workerSecret: "full" | "status" | null = null;
   /** Projects and units the fake finds on the host besides the ones already in the list. */
   extraCandidates: StackCandidate[] = [
     { id: "compose:6e65770000000000", kind: "compose", project: "new", target: "/srv/stacks/new", running: 1, total: 1, state: null, usedBy: null },
@@ -92,7 +93,8 @@ export class FakeStackHelper implements StackHelper {
       updatesCheckedAt: null,
       checkedAt: new Date().toISOString(),
       operation: this.operation_?.state === "running" ? this.operation_ : null,
-      boot: { autostart: this.autostart, holdNextBoot: this.holdNext }
+      boot: { autostart: this.autostart, holdNextBoot: this.holdNext },
+      workerSecret: this.workerSecret
     };
   }
 

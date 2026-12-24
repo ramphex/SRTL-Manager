@@ -6,7 +6,8 @@
 # Each SRTL release carries this script as install-stack-helper.sh, with the release's
 # version filled in below. It downloads the helper of the same release, checks it
 # against the release's SHA256SUMS, and runs `srtl-stack-helper setup`, which:
-#   - installs the helper, its config, its shared secret and srtl-stack-helper.service;
+#   - installs the helper, its config, its two secrets (one for SRTL's api, and one that
+#     only reads the status for its worker) and srtl-stack-helper.service;
 #   - adds docker-compose.stacks.yml to SRTL's folder and, in SRTL's .env, COMPOSE_FILE,
 #     SRTL_STACKS and SRTL_STACK_HELPER_SECRET_FILE (each changed file is backed up first);
 #   - runs docker compose up -d for SRTL.
@@ -14,9 +15,12 @@
 # start at boot; that is `srtl-stack-helper boot enable`.
 #
 # Options (after `sh -s --` when piped):
-#   --srtl-dir DIR     SRTL's folder (the one with docker-compose.yml and .env); asked otherwise
-#   --no-restart       do not run docker compose up -d for SRTL
-#   --helper-file FILE install this copy of the helper instead of downloading one
+#   --srtl-dir DIR        SRTL's folder (the one with docker-compose.yml and .env); asked otherwise
+#   --allowed-roots DIRS  folders whose Compose projects SRTL may manage, separated by commas; asked on
+#                         a first install, and without a terminal the folder SRTL's folder is in
+#   --yes                 ask nothing: use the defaults
+#   --no-restart          do not run docker compose up -d for SRTL
+#   --helper-file FILE    install this copy of the helper instead of downloading one
 set -eu
 
 RELEASE="__SRTL_RELEASE__"
@@ -26,6 +30,8 @@ proto="=https"
 srtl_dir=""
 helper_file=""
 no_restart=""
+allowed_roots=""
+yes=""
 
 fail() {
   printf 'install-stack-helper: %s\n' "$*" >&2
@@ -37,8 +43,11 @@ while [ $# -gt 0 ]; do
     --srtl-dir) [ $# -ge 2 ] || fail "--srtl-dir needs a folder"; srtl_dir="$2"; shift 2 ;;
     --srtl-dir=*) srtl_dir="${1#*=}"; shift ;;
     --helper-file) [ $# -ge 2 ] || fail "--helper-file needs a file"; helper_file="$2"; shift 2 ;;
+    --allowed-roots) [ $# -ge 2 ] || fail "--allowed-roots needs a folder"; allowed_roots="$2"; shift 2 ;;
+    --allowed-roots=*) allowed_roots="${1#*=}"; shift ;;
+    --yes) yes="--yes"; shift ;;
     --no-restart) no_restart="--no-restart"; shift ;;
-    -h|--help) sed -n '2,22p' "$0" 2>/dev/null || true; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0" 2>/dev/null || true; exit 0 ;;
     *) fail "unknown option $1" ;;
   esac
 done
@@ -109,7 +118,8 @@ except Exception:
   elif looks_like_srtl "$(pwd)"; then
     default="$(pwd)"
   fi
-  if [ -r /dev/tty ] && { : </dev/tty; } 2>/dev/null; then
+  # In a subshell: without a terminal the failed redirection would end this script.
+  if [ -z "$yes" ] && (: </dev/tty) 2>/dev/null; then
     printf "SRTL's folder (with docker-compose.yml and .env)%s: " "${default:+ [$default]}" >/dev/tty
     read -r answer </dev/tty || answer=""
     srtl_dir="${answer:-$default}"
@@ -120,5 +130,5 @@ except Exception:
 fi
 
 status=0
-python3 -I "$work/srtl-stack-helper" setup --srtl-dir "$srtl_dir" --source "$work/srtl-stack-helper" $no_restart || status=$?
+python3 -I "$work/srtl-stack-helper" setup --srtl-dir "$srtl_dir" --source "$work/srtl-stack-helper" ${allowed_roots:+--allowed-roots "$allowed_roots"} $yes $no_restart || status=$?
 exit "$status"
