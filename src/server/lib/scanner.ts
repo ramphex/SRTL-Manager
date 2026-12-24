@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import type { Dir, Dirent } from "node:fs";
 import path from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
+import { emptiedSection, EmptiedSectionsError } from "./linkDrops";
 import { and, count, desc, eq, getTableColumns, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
@@ -23,6 +24,7 @@ import { headerCheckDue, headerQueueRoots, headerStateOf, linkedStorageFileIds, 
 import type { HeaderCheckResult } from "./fileHeaders";
 import type {
   InventorySummary,
+  LinkDrop,
   InventoryScanTimestamps,
   LinkKind,
   MediaLinkRow,
@@ -631,7 +633,8 @@ export async function scanLibrary(
   options: ScanOptions = defaultScanOptions,
   isCancelled?: ScanCancellationCheck,
   onProgress?: ScanActivityReporter,
-  requiredStorageRoots: RequiredStorageRoot[] = []
+  requiredStorageRoots: RequiredStorageRoot[] = [],
+  linksBefore: ReadonlyMap<string, number> = new Map()
 ): Promise<ScanResult> {
   const assertRequiredStorageRootsMounted = async () => {
     for (const required of requiredStorageRoots) await assertStorageRootMounted(paths, required);
@@ -677,8 +680,10 @@ export async function scanLibrary(
   }
 
   if (options.scanSymlinks) {
+    const emptied: LinkDrop[] = [];
     for (const section of symlinkSections) {
       await throwIfScanCancelled(isCancelled);
+      const linksFoundBefore = links.length;
       const sectionRoot = path.join(paths.symlinkDir, section);
       await assertReadableDirectory(sectionRoot, `Symlink folder "${section}"`);
       const scopedTitles = titleScopesBySection?.get(section);
@@ -759,7 +764,12 @@ export async function scanLibrary(
         const completedUpdate = reportSymlinkActivity("checking_symlinks", section, `Finished checking ${scanLabel}`, true);
         if (completedUpdate) await completedUpdate;
       }
+      if (links.length > linksFoundBefore) continue;
+      // An unmounted library folder lists nothing. Taking that as "no links" would turn every file it linked into an orphan.
+      const empty = emptiedSection(options, settings, section, linksBefore.get(section) ?? 0);
+      if (empty && (!scopedTitles?.length || (await withFilesystemTimeout(fs.readdir(sectionRoot), `Reading symlink directory ${sectionRoot}`)).length === 0)) emptied.push(empty);
     }
+    if (emptied.length > 0) throw new EmptiedSectionsError(emptied, !titleScopesBySection);
   }
 
   // A mount that dropped while targets were being checked would have turned every link on it broken.
@@ -2231,6 +2241,7 @@ function scanOptionsFromProgress(progress: string, optionsJson: string): Partial
       symlinkSections: stringArrayFromUnknown(options.symlinkSections),
       localSections: stringArrayFromUnknown(options.localSections),
       titleScopes: scanTitleScopesFromUnknown(options.titleScopes),
+      ...(typeof options.confirmBrokenLinks === "number" ? { confirmBrokenLinks: options.confirmBrokenLinks } : {}),
       sections: stringArrayFromUnknown(options.sections)
     };
   } catch {
@@ -2279,11 +2290,19 @@ export async function completeSymlinkScanTimes(db: Db, configuredSections: strin
   return times;
 }
 
+export interface WholeLibraryScan {
+  startedAt: string;
+  finishedAt: string | null;
+  brokenLinks: number;
+  /** The broken link count the person who started this scan confirmed as real. */
+  confirmedBrokenLinks: number | null;
+}
+
 /**
  * Completed symlink scans that covered every configured library folder, newest first, with the broken links each found.
  * Title rescans and folder-scoped scans are left out, since their counts cover only part of the library.
  */
-export async function wholeLibrarySymlinkScans(db: Db, configuredSections: string[], limit: number): Promise<Array<{ startedAt: string; finishedAt: string | null; brokenLinks: number }>> {
+export async function wholeLibrarySymlinkScans(db: Db, configuredSections: string[], limit: number): Promise<WholeLibraryScan[]> {
   const rows = await dbAll<{ startedAt: string; finishedAt: string | null; progress: string; options: string; brokenLinks: number }>(db, sql`
     select
       sr.started_at as "startedAt",
@@ -2293,17 +2312,17 @@ export async function wholeLibrarySymlinkScans(db: Db, configuredSections: strin
       sr.broken_links as "brokenLinks"
     from scan_runs sr
     left join jobs j on j.id = sr.job_id
-    where sr.status = 'completed'
+    where sr.status = 'completed' and sr.options not like '%"titleScopes"%'
     order by sr.finished_at desc nulls last, sr.started_at desc, sr.id desc
-    limit 200
+    limit ${Math.max(200, limit * 3)}
   `);
-  const result: Array<{ startedAt: string; finishedAt: string | null; brokenLinks: number }> = [];
+  const result: WholeLibraryScan[] = [];
   for (const row of rows) {
     const options = scanOptionsFromProgress(row.progress, row.options);
     if (!options?.scanSymlinks || options.titleScopes?.length) continue;
     const covered = new Set(selectedScanSections(options.symlinkSections, options.sections, configuredSections));
     if (configuredSections.some((section) => !covered.has(section))) continue;
-    result.push({ startedAt: row.startedAt, finishedAt: row.finishedAt, brokenLinks: Number(row.brokenLinks) });
+    result.push({ startedAt: row.startedAt, finishedAt: row.finishedAt, brokenLinks: Number(row.brokenLinks), confirmedBrokenLinks: options.confirmBrokenLinks ?? null });
     if (result.length >= limit) break;
   }
   return result;

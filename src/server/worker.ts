@@ -1,3 +1,4 @@
+import "./lib/threadPool";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { loadConfig, secretKeyOptions } from "./config";

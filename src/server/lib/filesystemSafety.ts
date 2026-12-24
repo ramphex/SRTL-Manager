@@ -1,3 +1,4 @@
+import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isPathInside } from "./media";
@@ -36,8 +37,44 @@ export async function withFilesystemTimeout<T>(operation: Promise<T>, descriptio
   }
 }
 
+/** Opens a regular file for reading. Anything else, such as a pipe, is refused without waiting for its other end. */
+export async function openRegularFile(filePath: string): Promise<Awaited<ReturnType<typeof fs.open>>> {
+  const handle = await fs.open(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    if (!(await handle.stat()).isFile()) throw Object.assign(new Error(`${filePath} is not a regular file`), { code: "ENOTREG" });
+    return handle;
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+/** Sets the mode of a file or folder just created, through an open handle: a symlink put in its place is refused, not followed. */
+export async function setCreatedMode(target: string, mode: number, kind: "file" | "folder"): Promise<void> {
+  const handle = await fs.open(target, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = await handle.stat();
+    if (kind === "file" ? !stat.isFile() : !stat.isDirectory()) throw new Error(`The new ${kind} was replaced before it could be checked`);
+    if ((stat.mode & 0o777) !== mode) await handle.chmod(mode);
+  } finally {
+    await handle.close();
+  }
+}
+
+type EntryStat = Pick<Awaited<ReturnType<typeof fs.lstat>>, "dev" | "ino" | "size" | "mtimeMs" | "mode">;
+
+/**
+ * Whether two lstat results are the same entry. Some network and FUSE mounts number files by path or afresh each time,
+ * so a different inode still counts as the same when the type, size and time all match.
+ */
+export function sameEntry(before: EntryStat, after: EntryStat): boolean {
+  if (before.dev !== after.dev) return false;
+  if (before.ino === after.ino) return true;
+  return before.mode === after.mode && before.size === after.size && before.mtimeMs === after.mtimeMs;
+}
+
 export async function openFileWithTimeout(filePath: string, description: string, timeoutMs?: number): Promise<Awaited<ReturnType<typeof fs.open>>> {
-  const opening = fs.open(filePath, "r");
+  const opening = openRegularFile(filePath);
   try {
     return await withFilesystemTimeout(opening, description, timeoutMs);
   } catch (error) {

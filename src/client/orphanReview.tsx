@@ -5,6 +5,7 @@ import { Link } from "@tanstack/react-router";
 import { Archive, ArrowDown, ArrowUp, Check, ChevronDown, Equal, LoaderCircle, OctagonX, RotateCcw, Search, Trash2, TriangleAlert, X } from "lucide-react";
 import type { JobRecord, OrphanRestoreJobProgress, OrphanPurgeMode, OrphanReview, OrphanReviewItem, OrphanReviewLabel, StorageRootType } from "../shared/types";
 import { api } from "./api";
+import { LinkDropsAction } from "./confirmScan";
 import { InfoTooltip, Panel } from "./App";
 import { formatBytes, formatDate, formatNumber, recordFromUnknown, useModalLifecycle } from "./appShared";
 import { filterOrphans, isPurgeable, isRecentOnly, modifiedAgoText, purgeBatches, planPurgeAll, sortOrphans, type OrphanReleaseFilter, type OrphanSizeFilter, type OrphanSort } from "./orphanPurgePlan";
@@ -446,6 +447,7 @@ export function OrphanReviewPanel({ rootType, rootLabel, autoOpenPurgeAll = fals
           <div className="orv-banner orv-banner-bad" role="alert">
             <TriangleAlert size={18} aria-hidden />
             <div>{data.staleWarning}</div>
+            <LinkDropsAction drops={data.linkDrops ?? []} />
           </div>
         ) : null}
         {extraSymlinks?.problems.length ? (

@@ -5,6 +5,7 @@ import { Check, ChevronDown, LoaderCircle, OctagonX, RefreshCw, Search, Trash2, 
 import type { ArrDiskCheckState, ArrDiskMismatch, BrokenLinkCleanupRecord, BrokenLinkItem, BrokenLinkRescanResult, JobRecord } from "../shared/types";
 import { createSearchMatcher } from "../shared/search";
 import { api } from "./api";
+import { ConfirmScanAction } from "./confirmScan";
 import { Panel } from "./App";
 import { formatDate, formatNumber, recordFromUnknown } from "./appShared";
 import { brokenLinkSections, brokenLinkTitleCount, filterBrokenLinks, groupBrokenLinks } from "./brokenLinkPlan";
@@ -197,6 +198,9 @@ export function BrokenLinkReviewPanel() {
             <div>
               <strong>Deleting is blocked.</strong> <span>{warning}</span>
             </div>
+            {!mountDown && data.safety.spike?.message === warning ? (
+              <ConfirmScanAction label="They are gone" options={{ scanSymlinks: true, scanLocal: false, scanRemote: false, confirmBrokenLinks: data.safety.spike.current }} />
+            ) : null}
           </div>
         ))}
         {data && !data.rechecked ? (

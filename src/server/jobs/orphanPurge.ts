@@ -2,19 +2,22 @@ import fs from "node:fs/promises";
 import { linkedFileCondition } from "../lib/headerChecks";
 import path from "node:path";
 import { and, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
-import type { HeldOrphanFile, OrphanCameBackAfterPurge, OrphanCategory, OrphanPurgeItem, OrphanPurgeItemOutcome, OrphanPurgeItemPage, OrphanInUseReason, OrphanSkippedInUse, OrphanLeftoverFolder, OrphanProtectedKind, OrphanPurgeMode, OrphanReview, OrphanReviewItem, OrphanReviewLabel, OrphanSizeComparison, PathsSettings, SectionSettings, StorageRootType } from "../../shared/types";
+import type { HeldOrphanFile, LinkDrop, OrphanCameBackAfterPurge, OrphanCategory, OrphanPurgeItem, OrphanPurgeItemOutcome, OrphanPurgeItemPage, OrphanInUseReason, OrphanSkippedInUse, OrphanLeftoverFolder, OrphanProtectedKind, OrphanPurgeMode, OrphanReview, OrphanReviewItem, OrphanReviewLabel, OrphanSizeComparison, PathsSettings, SectionSettings, StorageRootType } from "../../shared/types";
 import { getJsonSetting, getSectionSettings, nowIso, type Db, type DbExecutor } from "../db/database";
 import * as schema from "../db/schema";
 import { ConflictError, publicErrorMessage } from "../errors";
 import { parseEpisodeNumbers } from "../lib/episodeNumbers";
-import { extraLinkCovering, extraLinkTouchingFolder, extraSymlinkFolders, extraSymlinkRefusal, readExtraSymlinks, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
+import { addIndirectLibraryLinks, extraLinkCovering, extraLinkTouchingFolder, extraSymlinkFolders, extraSymlinkRefusal, isLibraryLink, readExtraSymlinks, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
 import { assertExistingPathInside, assertPathParentInside, withFilesystemTimeout } from "../lib/filesystemSafety";
 import { openAndClose, openErrorCode, type OpenCheck } from "../lib/openCheck";
-import { assertStillInside, deleteHoldingEntry, moveIntoHoldingArea, moveOutOfHoldingArea, removeEmptyHoldingFolders } from "../lib/holdingArea";
+import { assertStillInside, deleteHoldingEntry, ensureFolderInside, inspectHoldingEntry, moveIntoHoldingArea, moveOutOfHoldingArea, removeEmptyHoldingFolders } from "../lib/holdingArea";
 import { removeExpectedSymlink } from "./symlinkCleanup";
 import { holdingFolderName, isCoveredByPath, isMediaFile, isPathInside, pathAndAncestors } from "../lib/media";
 import { effectiveIntegrity } from "../lib/mediaIntegrity";
 import { buildTitleIndex, matchReleaseTitles, releaseKeyOf, releaseNameOf, type IndexedTitle, type TitleIndex } from "../lib/releaseTitles";
+import { jobErrorMessage } from "./jobErrors";
+import { linkDropWarning, openLinkDrops } from "../lib/linkDrops";
+import { assertStorageMounted, StorageNotMountedError } from "../lib/storageMounts";
 import { completeSymlinkScanTimes, getInventoryScanTimestamps } from "../lib/scanner";
 import { unresolvedCopyReconciliation } from "./copyReconciliation";
 import { withResourceMutationGuard } from "./resourceMutationGuard";
@@ -254,7 +257,7 @@ async function sectionFolderMayHoldLinks(symlinkDir: string, section: string): P
   }
 }
 
-export async function symlinkInventoryStaleness(db: DbExecutor, now = Date.now()): Promise<{ at: string | null; warning: string | null }> {
+export async function symlinkInventoryStaleness(db: DbExecutor, now = Date.now()): Promise<{ at: string | null; warning: string | null; linkDrops?: LinkDrop[] }> {
   const settings = await getSectionSettings(db);
   const sectionsWithLinks = new Set(
     (await db.execute<{ section: string }>(sql`select distinct section from media_links where missing_since is null`)).rows.map((row) => row.section)
@@ -277,8 +280,9 @@ export async function symlinkInventoryStaleness(db: DbExecutor, now = Date.now()
   if (settings.sections.length === 0) return { at, warning: "No library folders are set up yet, so there is nothing to compare files against." };
   const rescan = "Run a full symlink scan of those folders before purging, so linked files are not treated as orphans. A rescan of a single title does not count.";
   if (never.length > 0) return { at, warning: `No complete symlink scan has finished for ${never.join(", ")}. ${rescan}` };
-  if (stale.length > 0) return { at, warning: `The last complete symlink scan of ${stale.join(", ")} started more than 24 hours ago. ${rescan}` };
-  return { at, warning: null };
+  const linkDrops = await openLinkDrops(db, settings);
+  if (stale.length > 0) return { at, linkDrops, warning: `The last complete symlink scan of ${stale.join(", ")} started more than 24 hours ago. ${rescan}` };
+  return { at, linkDrops, warning: linkDrops.length > 0 ? linkDropWarning(linkDrops) : null };
 }
 
 function ancestorDirectories(paths: Iterable<string>): Set<string> {
@@ -336,7 +340,9 @@ function leftoverProtection(
   if (copyDirectories.has(directory)) return { kind: "copy", reason: "Part of an unfinished copy", inUse: null };
   // Any link counts, whatever the file type it points at, and so does a link to this folder or one above it.
   if (linkedDirectories.has(directory) || isCoveredByPath(linkedTargets, directory)) return { kind: "link", reason: "A symlink points into this folder", inUse: "library_link" };
-  if (extra && (extraDirectories.has(directory) || extraLinkCovering(extra, directory))) return { kind: "link", reason: "A symlink in an extra symlink folder points into this folder", inUse: "extra_link" };
+  const extraLink = extra ? (extraLinkCovering(extra, directory) ?? (extraDirectories.has(directory) ? extraLinkTouchingFolder(extra, directory) : null)) : null;
+  if (extraLink && isLibraryLink(extra!, extraLink)) return { kind: "link", reason: "A symlink points into this folder", inUse: "library_link" };
+  if (extraLink) return { kind: "link", reason: "A symlink in an extra symlink folder points into this folder", inUse: "extra_link" };
   if (now - Number(row.newestMtimeMs) < purgeGraceMs) return { ...recentProtection, inUse: null };
   return null;
 }
@@ -390,6 +396,7 @@ async function purgedFiles(db: DbExecutor, rootType: StorageRootType): Promise<M
 export async function listOrphanReview(db: Db, rootType: StorageRootType, holdDays: number, now = Date.now()): Promise<OrphanReview> {
   const [settings, paths] = await Promise.all([getSectionSettings(db), getJsonSetting<PathsSettings>(db, "paths", { symlinkDir: "", localDir: "", remoteDir: "" })]);
   const extra = await readExtraSymlinks(paths, settings.sections);
+  await addIndirectLibraryLinks(extra, paths, await linksWithoutFile(db));
   const [rows, library, staleness, storageInventory, folders, purged] = await Promise.all([
     orphanRows(db, rootType),
     libraryLinks(db, settings, now),
@@ -439,7 +446,12 @@ export async function listOrphanReview(db: Db, rootType: StorageRootType, holdDa
     return matches;
   };
   const noTitles: IndexedTitle[] = [];
-  const shownRows = rows.flatMap((row, index) => (extraLinkCovering(extra, row.file_path) ? [] : [{ row, index }]));
+  const fileLinks: string[] = [];
+  const shownRows = rows.flatMap((row, index) => {
+    const link = extraLinkCovering(extra, row.file_path);
+    if (link) fileLinks.push(link);
+    return link ? [] : [{ row, index }];
+  });
   const items: OrphanReviewItem[] = shownRows.map(({ row, index }) => {
     const category = classify(row, library);
     const sizeBytes = Number(row.size_bytes);
@@ -503,24 +515,27 @@ export async function listOrphanReview(db: Db, rootType: StorageRootType, holdDa
     symlinkInventoryAt: staleness.at,
     storageInventoryAt: storageInventory,
     staleWarning: staleness.warning,
+    linkDrops: staleness.linkDrops ?? [],
     storageStaleWarning: storageStaleness(storageInventory, now),
     extraSymlinks: { folders: extra.folders, linkCount: extra.linkCount, unmatchedCount: extra.unmatchedCount, problems: extra.problems },
-    skippedInUse: skippedInUseSummary(rows.length - shownRows.length, folders),
+    skippedInUse: skippedInUseSummary(fileLinks, extra, folders),
     cameBackAfterPurgeCount: items.filter((item) => item.cameBackAfterPurge).length,
     holdDays
   };
 }
 
-// Library-linked files are never orphan rows, so every skipped file is held by an extra folder link.
-function skippedInUseSummary(extraLinkedFiles: number, folders: LeftoverFolderReview[]): OrphanSkippedInUse {
-  const byReason: Record<OrphanInUseReason, number> = { library_link: 0, extra_link: extraLinkedFiles };
+// Files the inventory ties to a library link are never orphan rows. A skipped one is held by a link in an extra folder,
+// or by a library link that reaches it by another path.
+function skippedInUseSummary(fileLinks: string[], extra: ExtraSymlinks, folders: LeftoverFolderReview[]): OrphanSkippedInUse {
+  const byLibrary = fileLinks.filter((link) => isLibraryLink(extra, link)).length;
+  const byReason: Record<OrphanInUseReason, number> = { library_link: byLibrary, extra_link: fileLinks.length - byLibrary };
   let skippedFolders = 0;
   for (const folder of folders) {
     if (!folder.inUse) continue;
     byReason[folder.inUse] += 1;
     skippedFolders += 1;
   }
-  return { total: extraLinkedFiles + skippedFolders, files: extraLinkedFiles, folders: skippedFolders, byReason };
+  return { total: fileLinks.length + skippedFolders, files: fileLinks.length, folders: skippedFolders, byReason };
 }
 
 // Recomputed under the job's admission transaction so only files that are orphans right now can be queued.
@@ -548,7 +563,16 @@ export async function extraSymlinksForPurge(db: DbExecutor, paths: PathsSettings
   const extra = await readExtraSymlinks(paths, extraSymlinkFolders().length > 0 ? (await getSectionSettings(db)).sections : []);
   const refusal = extraSymlinkRefusal(extra);
   if (refusal) throw new ConflictError(refusal);
+  await addIndirectLibraryLinks(extra, paths, await linksWithoutFile(db));
   return extra;
+}
+
+// Links the inventory could not tie to a stored file by path alone.
+async function linksWithoutFile(db: DbExecutor): Promise<Array<{ linkPath: string; targetPath: string }>> {
+  return db
+    .select({ linkPath: schema.mediaLinks.linkPath, targetPath: schema.mediaLinks.targetPath })
+    .from(schema.mediaLinks)
+    .where(and(isNull(schema.mediaLinks.missingSince), isNull(schema.mediaLinks.resolvedStorageFileId)));
 }
 
 // Recomputed under the job's admission transaction, like purgeableOrphans. A damaged file may have library symlinks: they go with it.
@@ -572,7 +596,9 @@ export async function purgeableDamagedFiles(db: DbExecutor, storageFileIds: numb
   return { eligible, rejected };
 }
 
-async function findLiveSymlinkTo(directory: string, target: string, depth = 3): Promise<string | null> {
+async function findLiveSymlinkTo(directory: string, target: string, depth = 3, realTarget?: string): Promise<string | null> {
+  // Another spelling of the same path, such as a second mount, is only followed for links with the file's own name.
+  const real = realTarget ?? (await withFilesystemTimeout(fs.realpath(target), `Resolving ${target}`).catch(() => target));
   let entries: import("node:fs").Dirent[];
   try {
     entries = await withFilesystemTimeout(fs.readdir(directory, { withFileTypes: true }), `Reading symlink folder ${directory}`);
@@ -584,9 +610,11 @@ async function findLiveSymlinkTo(directory: string, target: string, depth = 3): 
     const entryPath = path.join(directory, entry.name);
     if (entry.isSymbolicLink()) {
       const raw = await withFilesystemTimeout(fs.readlink(entryPath), `Reading symlink ${entryPath}`);
-      if (path.resolve(path.dirname(entryPath), raw) === target) return entryPath;
+      const linked = path.resolve(path.dirname(entryPath), raw);
+      if (linked === target) return entryPath;
+      if (path.basename(linked) === path.basename(target) && (await withFilesystemTimeout(fs.realpath(linked), `Resolving symlink ${entryPath}`).catch(() => null)) === real) return entryPath;
     } else if (entry.isDirectory() && depth > 0) {
-      const found = await findLiveSymlinkTo(entryPath, target, depth - 1);
+      const found = await findLiveSymlinkTo(entryPath, target, depth - 1, real);
       if (found) return found;
     }
   }
@@ -752,7 +780,7 @@ async function confirmFileDeleteRounds(filePath: string, before: Pick<Stat, "siz
 async function moveOrRemove(root: string, from: string, to: string | null, expect?: (stat: Stat) => void): Promise<Stat> {
   const stat = await assertStillInside(root, from, "file", from);
   expect?.(stat);
-  if (to) await moveIntoHoldingArea(root, from, to);
+  if (to) await moveIntoHoldingArea(root, from, to, stat);
   else await withFilesystemTimeout(fs.unlink(from), `Deleting ${from}`);
   return stat;
 }
@@ -838,6 +866,11 @@ function holdingAreaError(error: unknown, heldPath: string | null): unknown {
     return new Error(`This storage does not support moving files into the holding area (${code}); purge with immediate deletion instead`, { cause: error });
   }
   return error;
+}
+
+// "Not found" only means "already gone" on storage that is there: an unmounted share answers the same for every file on it.
+function assertGoneFromMountedStorage(db: DbExecutor, paths: PathsSettings, operation: PurgeOperation, missingPath = operation.filePath): Promise<void> {
+  return assertStorageMounted(db, paths, operation.rootType as StorageRootType, { nearPath: missingPath, missing: true });
 }
 
 type FolderContents = { files: string[]; directories: string[] };
@@ -1031,6 +1064,7 @@ async function executeLeftoverFolderPurge(db: DbExecutor, operation: PurgeOperat
     stat = await withFilesystemTimeout(fs.lstat(directory), `Inspection of ${directory}`);
   } catch (error) {
     if (errorCode(error) !== "ENOENT") throw error;
+    await assertGoneFromMountedStorage(db, paths, operation);
     await db.delete(schema.storageLeftoverFolders).where(eq(schema.storageLeftoverFolders.id, folder.id));
     return { stage: "already_missing", heldPath: null, extras: [], removedLinks: [], linkErrors: [], ...once };
   }
@@ -1047,9 +1081,9 @@ async function executeLeftoverFolderPurge(db: DbExecutor, operation: PurgeOperat
   let unreadable = 0;
   try {
     // The walks above take time, so the folder is checked again right before it is moved or deleted.
-    await assertStillInside(root, directory, "folder", "Leftover folder");
+    const folderStat = await assertStillInside(root, directory, "folder", "Leftover folder");
     if (heldPath) {
-      await moveIntoHoldingArea(root, directory, heldPath);
+      await moveIntoHoldingArea(root, directory, heldPath, folderStat);
     } else {
       for (;;) {
         const result = await deleteFolderFileByFile(directory, contents, fs, async (target, kind) => {
@@ -1110,6 +1144,7 @@ export async function executeOrphanPurgeOperation(db: DbExecutor, operation: Pur
     stat = await withFilesystemTimeout(fs.lstat(operation.filePath), `Inspection of ${operation.filePath}`);
   } catch (error) {
     if (errorCode(error) !== "ENOENT") throw error;
+    await assertGoneFromMountedStorage(db, context.paths, operation);
     await db.update(schema.storageFiles).set({ missingSince: nowIso(), updatedAt: nowIso() }).where(eq(schema.storageFiles.id, operation.storageFileId));
     return { stage: "already_missing", heldPath: null, extras: [], removedLinks: [], linkErrors: [], ...once };
   }
@@ -1151,7 +1186,7 @@ export async function executeOrphanPurgeOperation(db: DbExecutor, operation: Pur
       extras.push(...(await cleanFolderAfterPurge(root, stopAt, path.dirname(operation.filePath), null, extra).catch(() => [])));
       return stat;
     } catch (error) {
-      throw new Error(`Another copy appeared at this path after the delete, and ${again}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+      throw new Error(`Another copy appeared at this path after the delete, and ${again}: ${jobErrorMessage(error)}`, { cause: error });
     }
   });
   await db.update(schema.storageFiles).set({ missingSince: nowIso(), updatedAt: nowIso() }).where(eq(schema.storageFiles.id, operation.storageFileId));
@@ -1187,7 +1222,7 @@ async function assertNoLiveLink(db: DbExecutor, operation: PurgeOperation, stora
 }
 
 // A library link to this folder or any folder above it.
-async function linkToFolderAbove(db: DbExecutor, directory: string): Promise<string | null> {
+export async function linkToFolderAbove(db: DbExecutor, directory: string): Promise<string | null> {
   const row = (
     await db.execute<{ link_path: string }>(sql`
       select link_path from media_links
@@ -1250,6 +1285,7 @@ async function executeDamagedFilePurge(db: DbExecutor, operation: PurgeOperation
     stat = await withFilesystemTimeout(fs.lstat(operation.filePath), `Inspection of ${operation.filePath}`);
   } catch (error) {
     if (errorCode(error) !== "ENOENT") throw error;
+    await assertGoneFromMountedStorage(db, context.paths, operation);
     const links = await removeLinksToFile(db, operation.filePath, operation.storageFileId, symlinkDir, titleFolder);
     await db.update(schema.storageFiles).set({ missingSince: nowIso(), updatedAt: nowIso() }).where(eq(schema.storageFiles.id, operation.storageFileId));
     return { stage: "already_missing", heldPath: null, extras: [], removedLinks: links.removed, linkErrors: links.errors, ...once };
@@ -1319,8 +1355,9 @@ async function restoreRemovedLinks(db: DbExecutor, symlinkDir: string, links: Re
     if (!symlinkDir || !isPathInside(symlinkDir, link.linkPath)) continue;
     const occupied = await fs.lstat(link.linkPath).then(() => true, () => false);
     if (occupied) continue;
-    await fs.mkdir(path.dirname(link.linkPath), { recursive: true });
+    // Checked before any folder is created, and again for each one that is.
     await assertPathParentInside(symlinkDir, link.linkPath, "Restored symlink");
+    await ensureFolderInside(symlinkDir, path.dirname(link.linkPath), "Restored symlink");
     await fs.symlink(link.targetPath, link.linkPath);
     await db.update(schema.mediaLinks).set({ missingSince: null, updatedAt: nowIso() }).where(eq(schema.mediaLinks.linkPath, link.linkPath));
   }
@@ -1338,12 +1375,23 @@ export async function restoreHeldOrphan(transaction: DbExecutor, paths: PathsSet
   if (!root || !isPathInside(holdRoot, operation.heldPath!) || !isPathInside(root, operation.filePath) || isPathInside(holdRoot, operation.filePath)) {
     throw new ConflictError(`Held file #${operationId} is outside its storage root.`);
   }
+  const removedLinks = parseRemovedLinks(operation.removedLinks).filter((link) => paths.symlinkDir && isPathInside(paths.symlinkDir, link.linkPath));
+  if (removedLinks.length > 0) {
+    // Before the file moves: its symlinks must be able to go back too.
+    const library = await withFilesystemTimeout(fs.readdir(paths.symlinkDir), "Library folder check").catch(() => []);
+    if (library.length === 0) throw new StorageNotMountedError("The library folder is empty or cannot be read; it may not be mounted. Nothing was changed.");
+    for (const link of removedLinks) {
+      await assertPathParentInside(paths.symlinkDir, link.linkPath, "Restored symlink").catch((error: unknown) => {
+        throw new ConflictError(`Held file #${operationId} could not be restored safely.`, { detail: jobErrorMessage(error) });
+      });
+    }
+  }
   try {
     // Checks the holding area folder by folder, creates the way back inside the root, and never replaces anything.
     await moveOutOfHoldingArea(root, operation.heldPath!, operation.filePath, `Held file #${operationId}`);
   } catch (error) {
     if (errorCode(error) === "EEXIST") throw new ConflictError(`A file now exists where held file #${operationId} came from; restore it manually.`, { detail: operation.filePath });
-    if (errorCode(error) === "EUNSAFEPATH") throw new ConflictError(`Held file #${operationId} could not be restored safely: ${error instanceof Error ? error.message : String(error)}`);
+    if (errorCode(error) === "EUNSAFEPATH") throw new ConflictError(`Held file #${operationId} could not be restored safely.`, { detail: jobErrorMessage(error) });
     throw error;
   }
   for (const extra of parseExtras(operation.extras)) {
@@ -1352,7 +1400,7 @@ export async function restoreHeldOrphan(transaction: DbExecutor, paths: PathsSet
     await moveOutOfHoldingArea(root, extra.to, extra.from, "Sidecar").catch(() => undefined);
   }
   await removeEmptyHoldingFolders(root, path.dirname(operation.heldPath!));
-  await restoreRemovedLinks(transaction, paths.symlinkDir, parseRemovedLinks(operation.removedLinks));
+  await restoreRemovedLinks(transaction, paths.symlinkDir, removedLinks);
   const timestamp = nowIso();
   // A restored folder is found again by the next storage scan.
   if (operation.targetKind !== "folder") {
@@ -1411,6 +1459,9 @@ export async function expireHeldOrphans(db: Db, paths: PathsSettings, now = Date
     const targets = [operation.heldPath, ...parseExtras(operation.extras).map((extra) => extra.to)].filter((value): value is string => Boolean(value));
     if (!root || targets.some((target) => !isPathInside(holdRoot, target))) continue;
     try {
+      for (const target of targets) {
+        if (!(await inspectHoldingEntry(root, target))) await assertGoneFromMountedStorage(db, paths, operation, target);
+      }
       for (const target of targets) {
         await deleteHoldingEntry(root, target, operation.targetKind === "folder");
         await removeEmptyHoldingFolders(root, path.dirname(target));

@@ -1,3 +1,4 @@
+import "./lib/threadPool";
 import { createApp } from "./app";
 
 const { app, config } = await createApp();

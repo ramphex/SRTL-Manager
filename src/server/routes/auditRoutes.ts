@@ -103,7 +103,7 @@ export function registerAuditRoutes(app: FastifyInstance, db: Db, jobs: JobRunne
 
   app.post("/api/audits", { bodyLimit: largeSelectionBodyLimitBytes }, async (request) => {
     const body = auditOptionsSchema.parse(request.body);
-    return { jobId: await jobs.startAudit(auditOptionsFromBody(body, (await getSectionSettings(db)).sections)) };
+    return { jobId: await jobs.startAudit(auditOptionsFromBody(body, (await getSectionSettings(db)).sections), request.adminUser?.userId ?? null) };
   });
 
   app.get("/api/audits", async () => listAuditHistory(db));

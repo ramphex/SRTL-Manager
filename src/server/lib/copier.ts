@@ -6,8 +6,10 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { defaultCopyJobBehaviorSettings } from "../../shared/advancedSettings";
 import type { AuditMode, CopyDirection, CopyJobBehaviorSettings, CopyLocalConflictStrategy, MediaLinkRow, PathsSettings, StorageRootType } from "../../shared/types";
+import { ConflictError } from "../errors";
 import { isMediaFile, isPathInside } from "./media";
-import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, assertReadableRegularFile } from "./filesystemSafety";
+import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, assertReadableRegularFile, setCreatedMode, withFilesystemTimeout } from "./filesystemSafety";
+import { childEnvironment, localInputArgs } from "./mediaCommands";
 import { appendBoundedOutput, commandTimeoutMs, terminateChildProcess } from "./processSafety";
 import { describeInspectionFailure, evaluateFfmpegValidation, inspectMediaContent, readMatroskaTail, reportsPrematureEnd, type MediaExpectation, type MediaInspection } from "./mediaIntegrity";
 
@@ -82,6 +84,9 @@ export interface CopyOperationUpdate {
 
 export type CopyOperationReporter = (update: CopyOperationUpdate) => Promise<void>;
 
+/** Throws when the storage the copy goes to is not there; the path is where the file will land. */
+export type CopyDestinationCheck = (destinationPath: string) => Promise<void>;
+
 export type CopyMutationGuard = <T>(mutation: () => Promise<T>) => Promise<T>;
 
 export class CopyReconciliationRequiredError extends Error {
@@ -118,7 +123,7 @@ function runCommand(command: string, args: string[], signal?: AbortSignal): Prom
       reject(abortError(signal));
       return;
     }
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], env: childEnvironment() });
     let output = "";
     let settled = false;
     let killTimer: ReturnType<typeof setTimeout> | null = null;
@@ -310,7 +315,7 @@ function nullOutputPath(): string {
 }
 
 async function readMediaDurationSeconds(targetPath: string, signal?: AbortSignal): Promise<number | null> {
-  const result = await runCommand("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", targetPath], signal);
+  const result = await runCommand("ffprobe", ["-v", "error", ...localInputArgs, "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", targetPath], signal);
   if (result.status === "fail") return null;
   const duration = Number.parseFloat(result.output.trim());
   return Number.isFinite(duration) && duration > 0 ? duration : null;
@@ -349,9 +354,9 @@ export async function runFfmpegWithProgress(mode: AuditMode, targetPath: string,
     // video (excluding cover art) and first audio track are mapped. The demuxer still reads every stream.
     const args =
       mode === "fast"
-        ? ["-v", "error", "-nostats", "-progress", "pipe:1", "-i", targetPath, "-map", "0:V:0?", "-map", "0:a:0?", "-c", "copy", "-f", "null", nullOutputPath()]
-        : ["-v", "error", "-nostats", "-progress", "pipe:1", "-i", targetPath, "-map", "0:V:0?", "-map", "0:a:0?", "-sn", "-dn", "-f", "null", nullOutputPath()];
-    const child = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+        ? ["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1", ...localInputArgs, "-i", targetPath, "-map", "0:V:0?", "-map", "0:a:0?", "-c", "copy", "-f", "null", nullOutputPath()]
+        : ["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1", ...localInputArgs, "-i", targetPath, "-map", "0:V:0?", "-map", "0:a:0?", "-sn", "-dn", "-f", "null", nullOutputPath()];
+    const child = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"], env: childEnvironment() });
     let output = "";
     let killTimer: ReturnType<typeof setTimeout> | null = null;
     const abort = () => {
@@ -616,32 +621,43 @@ async function assertExistingSourcePathInside(root: string, sourcePath: string, 
   throw lastError;
 }
 
+/** Whether a rename moved the file that was verified. Some mounts give a renamed file a new inode, so size and time decide then. */
+function sameMovedFile(before: CopyFileIdentity, after: CopyFileIdentity): boolean {
+  return before.dev === after.dev && (before.ino === after.ino || (before.size === after.size && before.mtimeNs === after.mtimeNs));
+}
+
+/** Kept free on the destination after a copy, or 1% of a storage smaller than 50 GB. */
+const freeSpaceMarginBytes = 512 * 1024 * 1024;
+
+/** Refuses a copy that would not fit. Storage that does not report usable numbers is not held up. */
+async function assertEnoughFreeSpace(destinationRoot: string, destinationPath: string, sizeBytes: number): Promise<void> {
+  // The nearest folder that exists, because a folder inside the storage can be a mount of its own.
+  let directory = path.dirname(destinationPath);
+  while (directory !== path.resolve(destinationRoot) && isPathInside(destinationRoot, directory) && !(await fs.lstat(directory).catch(() => null))) directory = path.dirname(directory);
+  const stat = await withFilesystemTimeout(fs.statfs(directory), "Free space check").catch(() => null);
+  if (!stat || !(stat.bsize > 0) || !(stat.blocks > 0) || !(stat.bavail >= 0) || stat.bavail > stat.blocks) return;
+  const free = stat.bavail * stat.bsize;
+  const needed = sizeBytes + Math.min(freeSpaceMarginBytes, Math.floor(stat.blocks * stat.bsize * 0.01));
+  if (free >= needed) return;
+  const gigabytes = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  throw new ConflictError(`Not enough free space on the destination storage: the copy needs ${gigabytes(needed)} and ${gigabytes(free)} is free. Nothing was changed.`, { code: "not_enough_space" });
+}
+
 async function createDestinationParent(destinationRoot: string, destinationPath: string): Promise<void> {
   const destinationDirectory = path.dirname(destinationPath);
   const missingDirectories: string[] = [];
-  let current = destinationDirectory;
-
-  while (isPathInside(destinationRoot, current)) {
+  for (let current = destinationDirectory; isPathInside(destinationRoot, current); current = path.dirname(current)) {
     try {
       await fs.lstat(current);
       break;
     } catch (error) {
       if (!isMissingPathError(error)) throw error;
-      missingDirectories.push(current);
+      missingDirectories.unshift(current);
     }
-
-    if (path.resolve(current) === path.resolve(destinationRoot)) break;
-    current = path.dirname(current);
   }
-
   await fs.mkdir(destinationDirectory, { recursive: true, mode: copyDirectoryMode });
   await assertPathParentInside(destinationRoot, destinationPath, "Destination path");
-
-  for (const directory of missingDirectories.reverse()) {
-    const stat = await fs.lstat(directory);
-    if (!stat.isDirectory()) throw new Error(`Created destination path is not a directory: ${directory}`);
-    await fs.chmod(directory, copyDirectoryMode);
-  }
+  for (const directory of missingDirectories) await setCreatedMode(directory, copyDirectoryMode, "folder");
 }
 
 async function destinationDisplacementPath(destinationPath: string, strategy: CopyLocalConflictStrategy): Promise<string> {
@@ -820,7 +836,8 @@ export async function copyMediaLink(
   localConflictStrategy?: CopyLocalConflictStrategy,
   reportOperation?: CopyOperationReporter,
   assertMutationAllowed?: CopyMutationGuard,
-  sourceExpectation?: MediaExpectation
+  sourceExpectation?: MediaExpectation,
+  assertDestinationMounted?: CopyDestinationCheck
 ): Promise<CopyMediaResult> {
   throwIfAborted(signal);
   let mutationAuthorityLost = false;
@@ -914,6 +931,16 @@ export async function copyMediaLink(
   await assertDestinationPathInside(destinationRoot, destinationPath, "Destination path");
   const baseProgress = { sourcePath, destinationPath, linkPath: link.linkPath, sizeBytes: sourceStatBefore.size };
   const canResolveLocalDestination = direction === "to_local" && (localConflictStrategy === "replace" || localConflictStrategy === "keep_both");
+  // Before anything is created: with the storage unmounted, the folders and the file would land on the disk under it.
+  await assertDestinationMounted?.(destinationPath);
+  const destinationDevice = (await withFilesystemTimeout(fs.stat(destinationRoot, { bigint: true }), "Destination root check")).dev;
+  const assertDestinationStillMounted = async () => {
+    await assertDestinationMounted?.(destinationPath);
+    const { dev } = await withFilesystemTimeout(fs.stat(destinationRoot, { bigint: true }), "Destination root check");
+    if (dev !== destinationDevice) throw new Error("Destination storage was unmounted or replaced during the copy; the symlink was not changed");
+  };
+  // With no file there yet a transfer is certain, so space is checked before any folder is created.
+  if (!(await destinationState(destinationPath))) await assertEnoughFreeSpace(destinationRoot, destinationPath, sourceStatBefore.size);
   await createDestinationParent(destinationRoot, destinationPath);
 
   const initialDestinationState = await destinationState(destinationPath);
@@ -928,6 +955,7 @@ export async function copyMediaLink(
       throwIfAborted(signal);
       const finalStat = await statRegularFile(destinationPath, "Destination file");
       await reportCopyProgress(reportProgress, { stage: "symlinking", message: "Repointing symlink to existing verified file", sourcePath, destinationPath, linkPath: link.linkPath, sizeBytes: finalStat.size });
+      await assertDestinationStillMounted();
       await reportOperation?.({
         stage: "repointed",
         destinationIdentity: serializeCopyFileIdentity(initialDestinationState),
@@ -975,6 +1003,7 @@ export async function copyMediaLink(
     });
   }
 
+  if (initialDestinationState) await assertEnoughFreeSpace(destinationRoot, destinationPath, sourceStatBefore.size);
   const tempPath = tempFilePath(destinationPath);
   let displacedDestinationPath: string | null = null;
   let destinationDisplaced = false;
@@ -1040,7 +1069,7 @@ export async function copyMediaLink(
       }
     }
     throwIfAborted(signal);
-    await fs.chmod(tempPath, copyFileMode);
+    await setCreatedMode(tempPath, copyFileMode, "file");
     const tempStat = await statRegularFile(tempPath, "Temporary copy");
     if (tempStat.size !== sourceStatBefore.size) {
       throw new Error(`Size mismatch after copy (${sourceStatBefore.size} != ${tempStat.size})`);
@@ -1058,6 +1087,7 @@ export async function copyMediaLink(
     if (sourceStatAfter.size !== sourceStatBefore.size || sourceStatAfter.mtimeMs !== sourceStatBefore.mtimeMs) {
       throw new Error("Source file changed during copy; destination was not promoted");
     }
+    await assertDestinationStillMounted();
     const destinationStateBeforePromotion = await destinationState(destinationPath);
     if (destinationStateBeforePromotion) {
       const cmp = await compareMediaBytes(runner, sourcePath, destinationPath, reportProgress, baseProgress, "Destination appeared during copy; comparing before promotion", signal);
@@ -1070,6 +1100,7 @@ export async function copyMediaLink(
         tempIdentity = null;
         throwIfAborted(signal);
         await reportCopyProgress(reportProgress, { stage: "symlinking", message: "Repointing symlink to matching destination", sourcePath, destinationPath, linkPath: link.linkPath, sizeBytes: tempStat.size });
+        await assertDestinationStillMounted();
         await reportOperation?.({
           stage: "repointed",
           tempPath: null,
@@ -1120,6 +1151,7 @@ export async function copyMediaLink(
         await fs.rename(destinationPath, displacedDestinationPath!);
         destinationDisplaced = true;
         displacedIdentity = await requireCopyFileIdentity(displacedDestinationPath!, "Displaced destination");
+        if (destinationStateBeforePromotion && !sameMovedFile(destinationStateBeforePromotion, displacedIdentity)) throw new Error("The existing destination was replaced while it was being moved aside; the symlink was not changed");
       });
       if (!displacedIdentity) throw new Error("Displaced destination identity was not captured");
       await reportOperation?.({
@@ -1154,6 +1186,8 @@ export async function copyMediaLink(
       await fs.rename(tempPath, destinationPath);
       promotedPath = destinationPath;
       promotedIdentity = await requireCopyFileIdentity(destinationPath, "Promoted destination file");
+      if (tempIdentity && !sameMovedFile(tempIdentity, promotedIdentity)) throw new Error("The copied file was replaced while it was being put in place; the symlink was not changed");
+      await assertExistingPathInside(destinationRoot, destinationPath, "Destination path");
     });
     if (!promotedIdentity) throw new Error("Promoted destination identity was not captured");
     const installedDestinationIdentity = promotedIdentity;
@@ -1166,6 +1200,7 @@ export async function copyMediaLink(
       displacedIdentity: displacedIdentity ? serializeCopyFileIdentity(displacedIdentity) : null,
       sizeBytes: tempStat.size
     });
+    await assertDestinationStillMounted();
     await reportOperation?.({
       stage: "repointed",
       tempPath: null,

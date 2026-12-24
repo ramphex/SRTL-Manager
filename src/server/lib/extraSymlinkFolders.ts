@@ -42,6 +42,10 @@ export interface ExtraSymlinks {
   linkCount: number;
   // Links whose targets are outside both storage roots, so they cannot protect anything.
   unmatchedCount: number;
+  // Library links that reach storage by another spelling of its path, and are in `targets` as well.
+  libraryLinks?: Set<string>;
+  // Library links that lead outside both storage roots and cannot be followed right now, by the last part of their target.
+  unfollowed?: Map<string, { linkPath: string; targetPath: string }>;
   // Anything here means the targets are incomplete, so nothing may be purged on the strength of them.
   problems: string[];
 }
@@ -60,6 +64,67 @@ function reasonOf(error: unknown): string {
 
 type StorageRoot = { root: string; real: string };
 
+async function storageRootsOf(paths: PathsSettings): Promise<StorageRoot[]> {
+  return Promise.all(
+    [paths.localDir, paths.remoteDir].filter(Boolean).map(async (configuredRoot) => {
+      const root = path.resolve(configuredRoot);
+      return { root, real: await withFilesystemTimeout(fs.realpath(root), `Resolving ${root}`).catch(() => root) };
+    })
+  );
+}
+
+function storagePathOf(real: string, storageRoots: StorageRoot[]): string | null {
+  const storage = storageRoots.find((candidate) => isPathInside(candidate.real, real));
+  return storage ? path.join(storage.root, path.relative(storage.real, real)) : null;
+}
+
+const resolveConcurrency = 16;
+
+/**
+ * Adds library links whose targets are written outside both storage roots but still end up at a stored file, for
+ * example through a second mount or a symlinked folder. Without this they would not protect the file they use.
+ * One that cannot be followed right now may lead there too, so files with its name count as in use.
+ */
+export async function addIndirectLibraryLinks(extra: ExtraSymlinks, paths: PathsSettings, links: Array<{ linkPath: string; targetPath: string }>): Promise<void> {
+  const roots = [paths.localDir, paths.remoteDir].filter(Boolean);
+  const outside = links.filter((link) => !roots.some((root) => isPathInside(root, link.targetPath)));
+  if (outside.length === 0) return;
+  const storageRoots = await storageRootsOf(paths);
+  const libraryLinks = new Set<string>();
+  const unfollowed = new Map<string, { linkPath: string; targetPath: string }>();
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(resolveConcurrency, outside.length) }, async () => {
+      while (next < outside.length) {
+        const link = outside[next++]!;
+        const real = await withFilesystemTimeout(fs.realpath(link.targetPath), `Resolving symlink ${link.linkPath}`).catch(() => null);
+        if (real === null) {
+          unfollowed.set(path.basename(link.targetPath), link);
+          continue;
+        }
+        const target = storagePathOf(real, storageRoots);
+        if (!target || extra.targets.has(target)) continue;
+        extra.targets.set(target, link.linkPath);
+        libraryLinks.add(link.linkPath);
+      }
+    })
+  );
+  extra.libraryLinks = libraryLinks;
+  extra.unfollowed = unfollowed;
+}
+
+/** Whether a link that cannot be followed may lead to this path: the same file name, or the same folder in the same parent. */
+function unfollowedLinkTo(extra: ExtraSymlinks, targetPath: string): string | null {
+  if (!extra.unfollowed?.size) return null;
+  const file = extra.unfollowed.get(path.basename(targetPath));
+  if (file) return file.linkPath;
+  for (let current = path.dirname(targetPath); path.dirname(current) !== current; current = path.dirname(current)) {
+    const folder = extra.unfollowed.get(path.basename(current));
+    if (folder && path.basename(path.dirname(folder.targetPath)) === path.basename(path.dirname(current))) return folder.linkPath;
+  }
+  return null;
+}
+
 async function resolveTarget(linkPath: string, storageRoots: StorageRoot[]): Promise<string | null> {
   const raw = await withFilesystemTimeout(fs.readlink(linkPath), `Reading symlink ${linkPath}`);
   const target = path.resolve(path.dirname(linkPath), raw);
@@ -67,8 +132,7 @@ async function resolveTarget(linkPath: string, storageRoots: StorageRoot[]): Pro
   // A link to another link, such as one in the library, still ends up at a stored file.
   const real = await withFilesystemTimeout(fs.realpath(target), `Resolving symlink ${linkPath}`).catch(() => null);
   if (!real) return null;
-  const storage = storageRoots.find((candidate) => isPathInside(candidate.real, real));
-  return storage ? path.join(storage.root, path.relative(storage.real, real)) : null;
+  return storagePathOf(real, storageRoots);
 }
 
 async function walkFolder(directory: string, isRoot: boolean, storageRoots: StorageRoot[], result: ExtraSymlinks): Promise<void> {
@@ -107,18 +171,19 @@ export async function readExtraSymlinks(paths: PathsSettings, sections: string[]
   if (folders.length === 0) return result;
   result.problems.push(...extraSymlinkFolderProblems(folders, paths, sections));
   if (result.problems.length > 0) return result;
-  const storageRoots = await Promise.all(
-    [paths.localDir, paths.remoteDir].filter(Boolean).map(async (configuredRoot) => {
-      const root = path.resolve(configuredRoot);
-      return { root, real: await withFilesystemTimeout(fs.realpath(root), `Resolving ${root}`).catch(() => root) };
-    })
-  );
+  const storageRoots = await storageRootsOf(paths);
   for (const folder of folders) await walkFolder(folder, true, storageRoots, result);
   return result;
 }
 
+export function isLibraryLink(extra: ExtraSymlinks, linkPath: string): boolean {
+  return Boolean(extra.libraryLinks?.has(linkPath)) || [...(extra.unfollowed?.values() ?? [])].some((link) => link.linkPath === linkPath);
+}
+
 /** The link that points at this path or at a folder above it. Links are often made to a whole release folder. */
 export function extraLinkCovering(extra: ExtraSymlinks, targetPath: string): string | null {
+  const unfollowed = unfollowedLinkTo(extra, targetPath);
+  if (unfollowed) return unfollowed;
   if (extra.targets.size === 0) return null;
   let current = path.resolve(targetPath);
   while (true) {
@@ -135,6 +200,7 @@ export function extraLinkTouchingFolder(extra: ExtraSymlinks, directory: string)
   const covering = extraLinkCovering(extra, directory);
   if (covering) return covering;
   for (const [target, link] of extra.targets) if (isPathInside(directory, target)) return link;
+  for (const link of extra.unfollowed?.values() ?? []) if (path.basename(path.dirname(link.targetPath)) === path.basename(directory)) return link.linkPath;
   return null;
 }
 

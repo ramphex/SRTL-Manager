@@ -29,7 +29,7 @@ export const brokenLinkJump = { factor: 3, minimum: 50 } as const;
 export const brokenLinkRule =
   `Deleting is blocked while a storage location the links point into looks down or empty, and when the broken count is at least ${brokenLinkJump.factor} times ` +
   `the full scan before it and at least ${brokenLinkJump.minimum} higher. A mount that restarts during a scan makes every link into it look broken. ` +
-  "A full symlink scan with the mount up clears the jump: either the links work again, or the scan finds the same number and confirms them.";
+  "The jump clears when a full symlink scan with the mount up finds the links working again, or when you confirm that the files really are gone.";
 
 export function isBrokenLinkJump(current: number, previous: number): boolean {
   return current >= previous * brokenLinkJump.factor && current - previous >= brokenLinkJump.minimum;
@@ -106,6 +106,28 @@ export async function brokenLinkMountChecks(paths: PathsSettings, targetRoots: I
   return checks;
 }
 
+/**
+ * Why a missing target outside both storage locations may only be out of reach, or null. There is no root to check for
+ * these, so the closest folder that does exist must hold something, and must say something about the target's own place:
+ * a folder that also holds the library or a storage location, such as the parent of several mounts, does not.
+ */
+export async function outsideTargetProblem(paths: PathsSettings, targetPath: string): Promise<string | null> {
+  if (brokenLinkTargetRoot(paths, targetPath) !== "other") return null;
+  const roots = [paths.symlinkDir, paths.localDir, paths.remoteDir].filter(Boolean);
+  for (let folder = path.dirname(path.resolve(targetPath)); path.dirname(folder) !== folder; folder = path.dirname(folder)) {
+    let names: string[];
+    try {
+      names = await withFilesystemTimeout(fs.readdir(folder), `Target folder check for ${targetPath}`);
+    } catch (error) {
+      if (isNotFound(error)) continue;
+      return "The folder the link points into could not be read.";
+    }
+    if (names.length > 0 && !roots.some((root) => isPathInside(folder, root))) return null;
+    break;
+  }
+  return "The link points outside both storage locations, to a place that may not be mounted.";
+}
+
 export function mountWarning(check: BrokenLinkMountCheck): string {
   return `The ${rootLabel(check.rootType)} storage at ${check.path || "(not set)"} looks down: ${check.reason ?? "it lists nothing."} Every link into it looks broken while it is down, so nothing can be deleted or rescanned until it is back and a full symlink scan has run.`;
 }
@@ -115,17 +137,32 @@ export async function currentBrokenLinkCount(db: Db): Promise<number> {
   return Number(row?.value ?? 0);
 }
 
-/** A jump in broken links that a mount restart would explain, or null. */
+// How far back the count from before a jump is looked for.
+const spikeHistoryScans = 500;
+
+/**
+ * A jump in broken links that a mount restart would explain, or null. The count is compared with the last full scan
+ * before the jump, however many scans found the same high number since: half-mounted storage gives the same wrong
+ * answer every time. Only a lower count or a person's confirmation ends it.
+ */
 export async function brokenLinkSpike(db: Db, currentCount: number): Promise<BrokenLinkSafety["spike"]> {
   const sections = (await getSectionSettings(db)).sections;
   if (sections.length === 0) return null;
-  const [latest, previous] = await wholeLibrarySymlinkScans(db, sections, 2);
-  if (!latest) return null;
-  if (previous && isBrokenLinkJump(latest.brokenLinks, previous.brokenLinks)) {
+  const scans = await wholeLibrarySymlinkScans(db, sections, spikeHistoryScans);
+  if (scans.length === 0) return null;
+  let baseline: number | null = null;
+  let jumped = false;
+  for (const scan of scans.reverse()) {
+    const accepted = scan.confirmedBrokenLinks !== null && !isBrokenLinkJump(scan.brokenLinks, scan.confirmedBrokenLinks);
+    jumped = baseline !== null && !accepted && isBrokenLinkJump(scan.brokenLinks, baseline);
+    if (!jumped) baseline = scan.brokenLinks;
+  }
+  const latest = scans[scans.length - 1]!;
+  if (jumped) {
     return {
-      current: latest.brokenLinks,
-      previous: previous.brokenLinks,
-      message: `The last full symlink scan found ${latest.brokenLinks.toLocaleString()} broken links, up from ${previous.brokenLinks.toLocaleString()} in the full scan before it. That looks like a storage mount that dropped during the scan. Run a full symlink scan with the mount up before deleting.`
+      current: Math.max(latest.brokenLinks, currentCount),
+      previous: baseline!,
+      message: `The last full symlink scan found ${latest.brokenLinks.toLocaleString()} broken links, up from ${baseline!.toLocaleString()} before. That looks like a storage mount that is down or half mounted. Run a full symlink scan with the mount up, or confirm that these files are gone.`
     };
   }
   if (isBrokenLinkJump(currentCount, latest.brokenLinks)) {
@@ -179,7 +216,13 @@ export async function listBrokenLinkReview(db: Db): Promise<BrokenLinkReview> {
   const mountsUp = safety.mounts.every((check) => check.mounted);
   const notListed = { targetExists: 0, changed: 0, unchecked: 0 };
   // With a mount down every recheck would say "gone", so the last scan's list is shown as it is, and nothing can be deleted.
-  const states = mountsUp ? await mapLimit(rows, recheckConcurrency, (row) => inspectBrokenLink(row.linkPath, row.targetPath)) : null;
+  const states = mountsUp
+    ? await mapLimit(rows, recheckConcurrency, async (row): Promise<BrokenLinkDiskState> => {
+        const state = await inspectBrokenLink(row.linkPath, row.targetPath);
+        const problem = state.state === "broken" ? await outsideTargetProblem(paths, row.targetPath) : null;
+        return problem ? { state: "unchecked", detail: problem } : state;
+      })
+    : null;
   const items: BrokenLinkItem[] = [];
   rows.forEach((row, index) => {
     const state = states?.[index]?.state ?? "broken";

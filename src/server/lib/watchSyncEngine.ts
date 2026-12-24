@@ -14,6 +14,8 @@ import type {
 } from "../../shared/watchSync";
 import { nowIso, type Db } from "../db/database";
 import * as schema from "../db/schema";
+import { AppError, publicErrorMessage } from "../errors";
+import { jobErrorMessage } from "../jobs/jobErrors";
 import type { JobContext } from "../jobs/jobRunner";
 import { JellyfinClient, type JellyfinItem } from "./jellyfinClient";
 import { PlexServerClient, type PlexItem } from "./plexClient";
@@ -194,12 +196,19 @@ interface PairRuntime {
   signal?: AbortSignal;
 }
 
+/** Unexpected errors can hold SQL or addresses, so only the log gets their text. */
+function watchSyncMessage(error: unknown, fallback: string): string {
+  const message = publicErrorMessage(error, fallback);
+  if (!(error instanceof AppError)) console.error(`Watch sync: ${jobErrorMessage(error)}`);
+  return message;
+}
+
 async function onServer<T>(server: StoredServer, action: () => Promise<T>): Promise<T> {
   try {
     return await action();
   } catch (error) {
     if (error instanceof ServerFailure) throw error;
-    const message = error instanceof Error ? error.message : "Request failed.";
+    const message = watchSyncMessage(error, "The request failed.");
     throw new ServerFailure(server.id, `${server.name}: ${message}`, error instanceof WatchSyncError && error.retryable);
   }
 }
@@ -479,7 +488,7 @@ async function syncObservations(db: Db, rt: PairRuntime, collected: Collected, p
           done.set(key, false);
           outcome.failed += 1;
           consecutiveFailures += 1;
-          const message = `Could not update "${entry.title}" on ${sideLabel(write.target)}: ${error instanceof Error ? error.message : "request failed"}`;
+          const message = `Could not update "${entry.title}" on ${sideLabel(write.target)}: ${watchSyncMessage(error, "the change could not be made")}`;
           await recordActivity(db, [{ pairId: rt.pair.id, at: nowIso(), level: "error", direction: transferFrom(otherSide(write.target)), action: write.action, linkPath: entry.linkPath, message, jobId: reporter.jobId }]);
           if (reporter.event) await reporter.event("warn", `${rt.label}: ${message}`, { pairId: rt.pair.id, linkPath: entry.linkPath });
           // A server that keeps failing is down; the rest of the pass waits for the next attempt.
@@ -590,7 +599,7 @@ function backoffAt(pair: PairRow, intervalMinutes: number): string {
 }
 
 async function recordPairFailure(db: Db, pair: PairRow, error: unknown, intervalMinutes: number, jobId: number | null): Promise<string> {
-  const message = error instanceof Error ? error.message : "Watch sync failed.";
+  const message = watchSyncMessage(error, "Watch sync failed.");
   await db.update(schema.watchSyncPairs).set({ lastError: message, errorCount: pair.errorCount + 1, nextAttemptAt: backoffAt(pair, intervalMinutes), updatedAt: nowIso() }).where(eq(schema.watchSyncPairs.id, pair.id));
   await recordActivity(db, [{ pairId: pair.id, at: nowIso(), level: "error", message, jobId }]);
   if (error instanceof ServerFailure) await recordServerStatus(db, error.serverId, message);
@@ -727,7 +736,7 @@ async function restorePass(db: Db, rt: PairRuntime, side: Side, backup: WatchSyn
       await recordActivity(db, [{ pairId: rt.pair.id, at: nowIso(), level: "info", action: plan.action, linkPath: entry.linkPath, message, jobId: controls.jobId }]);
     } catch (error) {
       outcome.failed += 1;
-      await recordActivity(db, [{ pairId: rt.pair.id, at: nowIso(), level: "error", action: plan.action, linkPath: entry.linkPath, message: `Could not restore "${entry.title}": ${error instanceof Error ? error.message : "request failed"}`, jobId: controls.jobId }]);
+      await recordActivity(db, [{ pairId: rt.pair.id, at: nowIso(), level: "error", action: plan.action, linkPath: entry.linkPath, message: `Could not restore "${entry.title}": ${watchSyncMessage(error, "the change could not be made")}`, jobId: controls.jobId }]);
     }
   }
   // Snapshots are left as they are: the next sync compares the restored side against them like any other change.
@@ -780,7 +789,7 @@ export async function runWatchSyncJob(db: Db, options: WatchSyncJobOptions, cont
       } catch (error) {
         if (controls.signal.aborted) throw error;
         failedPairs += 1;
-        const message = writes ? await recordPairFailure(db, pair, error, settings.intervalMinutes, controls.jobId) : error instanceof Error ? error.message : "Preview failed.";
+        const message = writes ? await recordPairFailure(db, pair, error, settings.intervalMinutes, controls.jobId) : watchSyncMessage(error, "Preview failed.");
         if (error instanceof ServerFailure) serverResults.set(error.serverId, false);
         await controls.event("error", `${rt?.label ?? `Pair #${pair.id}`}: ${message}`, { pairId: pair.id });
       }

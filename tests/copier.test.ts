@@ -851,6 +851,35 @@ describe("copy runner", () => {
     }
   });
 
+  it("does not use a file that took the place of the verified copy while it was being installed", async () => {
+    const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "srtl-copier-swap-")));
+    const rename = fs.rename;
+    try {
+      const paths = { symlinkDir: path.join(directory, "symlinks"), localDir: path.join(directory, "local"), remoteDir: path.join(directory, "remote") };
+      const relativePath = path.join("Swap Title", "swap.mkv");
+      const sourcePath = path.join(paths.remoteDir, "items", relativePath);
+      const linkPath = path.join(paths.symlinkDir, "items", relativePath);
+      const destinationPath = path.join(paths.localDir, "items", relativePath);
+      for (const folder of [path.dirname(sourcePath), path.dirname(linkPath), paths.localDir]) await fs.mkdir(folder, { recursive: true });
+      await fs.writeFile(sourcePath, "the verified bytes");
+      await fs.symlink(sourcePath, linkPath);
+      vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+        if (to === destinationPath) {
+          await fs.unlink(from);
+          await fs.writeFile(from, "something else entirely");
+        }
+        return rename(from, to);
+      });
+      const copy = copyMediaLink(remoteCopyLink("Swap Title", relativePath, linkPath, sourcePath, 18), paths, "to_local", fileRunner, undefined, { profile: "off", byteCompare: false, mediaValidation: "off" });
+      await expect(copy).rejects.toThrow(/replaced while it was being put in place|reconcil/i);
+      await expect(fs.readlink(linkPath)).resolves.toBe(sourcePath);
+      await expect(fs.readFile(sourcePath, "utf8")).resolves.toBe("the verified bytes");
+    } finally {
+      vi.restoreAllMocks();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("rechecks cancellation after the lease guard finishes waiting", async () => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "srtl-copier-cancel-lease-"));
     try {

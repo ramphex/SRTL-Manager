@@ -5,6 +5,7 @@ import { getRouteApi } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, ArrowUp, CheckCircle2, FileText, FolderCog, ListChecks, Plus, Search, ServerCog, Settings, Trash2, TriangleAlert, UserCog, X } from "lucide-react";
 import { api } from "./api";
+import { EmptiedSectionsAction } from "./confirmScan";
 import { BackupSettingsPanel } from "./backupSettings";
 import { DefaultPolicySettings } from "./defaultPolicySettings";
 import { IntegrationSettings } from "./integrationSettings";
@@ -1486,6 +1487,7 @@ export function LogsPage() {
           >
             {effectiveJob ? <SelectedLogJobSummary job={effectiveJob} sections={sectionRows} timeFormat={timeFormat} /> : <p className="panel-message">No job selected.</p>}
             {effectiveJob ? <CopyRetryAction key={effectiveJob.id} job={effectiveJob} /> : null}
+            {effectiveJob ? <EmptiedSectionsAction key={`emptied-${effectiveJob.id}`} job={effectiveJob} /> : null}
             {effectiveJob?.type === "orphan_purge" ? (
               <button type="button" className="secondary" onClick={() => setPurgeStatusPrompt(orphanPurgeStatusPromptFromJob(effectiveJob))}>
                 <Search size={15} />

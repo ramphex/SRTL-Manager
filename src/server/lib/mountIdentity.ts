@@ -29,7 +29,7 @@ export function findMountIdentity(realPath: string, mounts: PathMountIdentity[])
   let match: PathMountIdentity | null = null;
   for (const mount of mounts) {
     const relative = path.relative(mount.mountPoint, candidate);
-    const containsCandidate = relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+    const containsCandidate = relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
     if (containsCandidate && (!match || mount.mountPoint.length > match.mountPoint.length)) match = mount;
   }
   return match;

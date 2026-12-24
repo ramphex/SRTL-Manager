@@ -1771,7 +1771,7 @@ describe("api app", () => {
     await expect(runQueuedJob(jobId, { auditRunner })).resolves.toMatchObject({
       status: "completed",
       selection: { total: 1, titles: [{ section: "movies", itemName: "No Compare Movie", count: 1 }], unavailable: 0 },
-      progress: expect.objectContaining({ options: { mode: "fast", byteCompare: false }, checked: 1, passed: 1 })
+      progress: expect.objectContaining({ options: expect.objectContaining({ mode: "fast", byteCompare: false }), checked: 1, passed: 1 })
     });
 
     const history = await ctx.app.inject({ method: "GET", url: "/api/audits", headers: { cookie } });

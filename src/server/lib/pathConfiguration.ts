@@ -148,15 +148,7 @@ export function validateManagedPaths(paths: PathsSettings): string[] {
   const configured = roots.filter(([, value]) => Boolean(value));
   for (let left = 0; left < configured.length; left += 1) {
     for (let right = left + 1; right < configured.length; right += 1) {
-      const leftPath = path.resolve(configured[left][1]);
-      const rightPath = path.resolve(configured[right][1]);
-      const leftRelative = path.relative(leftPath, rightPath);
-      const rightRelative = path.relative(rightPath, leftPath);
-      const overlaps =
-        leftRelative === "" ||
-        (!leftRelative.startsWith("..") && !path.isAbsolute(leftRelative)) ||
-        (!rightRelative.startsWith("..") && !path.isAbsolute(rightRelative));
-      if (overlaps) {
+      if (physicalPathOverlap(configured[left][1], configured[right][1])) {
         errors.push(`${configured[left][0]} and ${configured[right][0]} cannot use the same or overlapping path.`);
       }
     }
@@ -207,7 +199,7 @@ function parseIdentity(raw: string): PathRootIdentity | null {
   }
 }
 
-async function inspectRoot(root: string): Promise<PathRootIdentity> {
+async function inspectRoot(root: string, timeoutMs = rootInspectionTimeoutMs): Promise<PathRootIdentity> {
   if (!root) return { available: false, realPath: null, device: null, inode: null, mount: null, error: "Path is not configured" };
   try {
     return await withTimeout(
@@ -225,7 +217,7 @@ async function inspectRoot(root: string): Promise<PathRootIdentity> {
         return { available: true, realPath, device: String(stat.dev), inode: String(stat.ino), mount, error: null };
       })(),
       `Inspection of ${root}`,
-      rootInspectionTimeoutMs
+      timeoutMs
     );
   } catch (error: unknown) {
     return { available: false, realPath: null, device: null, inode: null, mount: null, error: errorMessage(error) };
@@ -295,13 +287,7 @@ async function readTargetIdentity(targetPath: string): Promise<PathMigrationTarg
 }
 
 function physicalPathOverlap(left: string, right: string): boolean {
-  const leftRelative = path.relative(path.resolve(left), path.resolve(right));
-  const rightRelative = path.relative(path.resolve(right), path.resolve(left));
-  return (
-    leftRelative === "" ||
-    (!leftRelative.startsWith("..") && !path.isAbsolute(leftRelative)) ||
-    (!rightRelative.startsWith("..") && !path.isAbsolute(rightRelative))
-  );
+  return isPathInside(left, right) || isPathInside(right, left);
 }
 
 function inspectedPathErrors(identities: InspectedPaths): string[] {
@@ -386,6 +372,20 @@ function configurationIdentities(row: PathConfigurationRow | null): Record<Manag
     local: row ? parseIdentity(row.localIdentity) : null,
     remote: row ? parseIdentity(row.remoteIdentity) : null
   };
+}
+
+/**
+ * Whether a storage root is still the storage the active configuration was set up with. "unknown" when nothing
+ * comparable was recorded, so installs without a recorded identity are never held back by this check.
+ */
+export async function storageRootIdentityState(db: DbExecutor, root: Exclude<ManagedPathRoot, "symlink">, rootPath: string): Promise<"same" | "different" | "unreadable" | "unknown"> {
+  const active = (await first(db.select().from(schema.pathConfigurations).where(eq(schema.pathConfigurations.status, "active")).limit(1))) ?? null;
+  const expected = configurationIdentities(active)[root];
+  const configuredPath = root === "local" ? active?.localDir : active?.remoteDir;
+  const actual = await inspectRoot(rootPath, filesystemReadTimeoutMs);
+  if (!actual.available) return "unreadable";
+  if (!expected?.available || !configuredPath || path.resolve(configuredPath) !== path.resolve(rootPath)) return "unknown";
+  return persistentRootIdentityMatch(expected, actual) ? "same" : "different";
 }
 
 async function latestBlockingMigration(db: Db): Promise<PathMigrationRow | null> {
@@ -852,7 +852,7 @@ export async function getPathConfigurationState(db: Db, environmentPaths: PathsS
 function isPathInside(root: string, candidate: string): boolean {
   if (!root || !candidate) return false;
   const relative = path.relative(path.resolve(root), path.resolve(candidate));
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
 function rebasePath(value: string, oldRoot: string, newRoot: string): string {

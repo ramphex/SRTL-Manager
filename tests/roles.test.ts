@@ -16,6 +16,7 @@ import { persistSectionSettings } from "../src/server/lib/sectionSettings";
 import { routeTableEntries, routeTableEntry } from "../src/server/routeAccess";
 import { accountRoles, canManageRole, manageableRoles, rolePermissions, roleHasPermission, type AccountRole, type Permission } from "../src/shared/permissions";
 import { jellyfinVideoTranscodeWithBurnIn, plexHardwareTranscodeEpisode } from "./nowPlayingFixtures";
+import { recordSymlinkScan } from "./scanFixtures";
 import { createTestDatabase, type TestDatabaseHandle } from "./testDb";
 import { readSetupToken } from "./authHelpers";
 
@@ -1197,6 +1198,7 @@ describe("what a moderator's job can do", () => {
     expect((await harness.app.jobs.getJob(moderatorJob))?.options).not.toHaveProperty("deleteRemoteSource");
     expect((await harness.app.jobs.getJob(adminJob))?.options).toMatchObject({ deleteRemoteSource: true });
 
+    await recordSymlinkScan(harness.app.database.db);
     const worker = new JobWorker(harness.app.database.db, { workerId: "roles-test", logger: quietLogger, copyRunner: passingRunner });
     while (await worker.runOnce()) {
       // drain

@@ -261,7 +261,7 @@ export async function runOnceMountsUp(
 export function stackForMount(mountPath: string, stacks: ReadonlyArray<{ name: string; mounts?: string[] }>): string | null {
   const inside = (child: string, parent: string) => {
     const relative = path.relative(parent, child);
-    return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+    return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
   };
   let best: { name: string; length: number } | null = null;
   for (const stack of stacks) {
