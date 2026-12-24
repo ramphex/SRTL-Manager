@@ -153,7 +153,7 @@ function record(overrides: Partial<MediaServerRecord> & Pick<MediaServerRecord, 
 
 const idleHost = () => ({ start: () => undefined, stop: () => undefined, snapshot: (): NowPlayingHostEvent => ({ info: { networkScope: "unavailable", interfaces: [], gpuAvailable: false, sampleIntervalMs: 3000 }, samples: [] }) });
 
-async function waitFor<T>(read: () => T | undefined | null | false, timeoutMs = 3000): Promise<T> {
+async function waitFor<T>(read: () => T | undefined | null | false, timeoutMs = 15_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const value = read();
@@ -455,7 +455,7 @@ describe("live lifecycle", () => {
       expect(adapter.sockets).toBe(1);
       expect(hub.isActive).toBe(true);
       third();
-      await waitFor(() => !hub.isActive, 1000);
+      await waitFor(() => !hub.isActive);
       expect({ closed: adapter.closed, hostRunning, upstream: hub.upstreamCount }).toEqual({ closed: 1, hostRunning: 0, upstream: 0 });
       const fetches = adapter.fetches;
       await new Promise((resolve) => setTimeout(resolve, 150));

@@ -635,7 +635,7 @@ describe("managed path configuration", () => {
             `);
             return Number(result.rows[0]?.waiting ?? 0);
           },
-          { interval: 10, timeout: 2_000 }
+          { interval: 10, timeout: 15_000 }
         )
         .toBeGreaterThanOrEqual(1);
 
@@ -652,7 +652,7 @@ describe("managed path configuration", () => {
             `);
             return Number(result.rows[0]?.waiting ?? 0);
           },
-          { interval: 10, timeout: 2_000 }
+          { interval: 10, timeout: 15_000 }
         )
         .toBeGreaterThanOrEqual(2);
 

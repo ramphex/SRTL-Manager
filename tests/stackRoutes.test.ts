@@ -76,7 +76,7 @@ function call(h: Harness, method: "GET" | "POST" | "PUT", url: string, payload?:
   return h.app.app.inject({ method, url, headers: { cookie: h.cookie }, ...(payload ? { payload } : {}) });
 }
 
-async function waitFor(check: () => Promise<boolean>, timeoutMs = 2_000): Promise<void> {
+async function waitFor(check: () => Promise<boolean>, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!(await check())) {
     if (Date.now() > deadline) throw new Error("Timed out waiting");

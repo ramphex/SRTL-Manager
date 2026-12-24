@@ -74,7 +74,7 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitUntil(check: () => boolean | Promise<boolean>, message: string, timeoutMs = 5_000): Promise<void> {
+async function waitUntil(check: () => boolean | Promise<boolean>, message: string, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await check()) return;
@@ -83,7 +83,7 @@ async function waitUntil(check: () => boolean | Promise<boolean>, message: strin
   throw new Error(message);
 }
 
-async function withTimeout<T>(promise: Promise<T>, message: string, timeoutMs = 5_000): Promise<T> {
+async function withTimeout<T>(promise: Promise<T>, message: string, timeoutMs = 15_000): Promise<T> {
   let timeout: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([

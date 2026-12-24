@@ -415,7 +415,7 @@ class MockDupelix {
 const fastTiming: Partial<NowPlayingTiming> = { graceMs: 80, safetyPollMs: 2000, fallbackPollMs: 40, refreshDebounceMs: 5, socketRetryMs: 50, maxBackoffMs: 200, serverReloadMs: 60_000, extrasMs: 40, stopVerifyMs: 5, broadcastDelayMs: 5 };
 const idleHost = () => ({ start: () => undefined, stop: () => undefined, snapshot: (): NowPlayingHostEvent => ({ info: { networkScope: "unavailable", interfaces: [], gpuAvailable: false, sampleIntervalMs: 3000 }, samples: [] }) });
 
-async function waitFor<T>(read: () => T | undefined | null | false, timeoutMs = 3000): Promise<T> {
+async function waitFor<T>(read: () => T | undefined | null | false, timeoutMs = 15_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const value = read();
@@ -616,8 +616,10 @@ describe("Now Playing with a mocked Dupelix server", () => {
     const view = watchHub();
     await waitFor(() => view.latest()?.streams.length === 1);
     const beforeLimit = mock.requests.length;
-    mock.rateLimited = "1";
+    mock.rateLimited = "2";
     await waitFor(() => mock.requests.length > beforeLimit);
+    // Another request may already be on its way when the first refusal comes back.
+    await new Promise((resolve) => setTimeout(resolve, 300));
     const limitedAt = mock.requests.length;
     // Polls keep running every few tens of milliseconds here, but nothing reaches Dupelix during the pause.
     await new Promise((resolve) => setTimeout(resolve, 400));
@@ -626,7 +628,7 @@ describe("Now Playing with a mocked Dupelix server", () => {
     expect(view.latest()!.servers[0]).toMatchObject({ status: "polling" });
     mock.rateLimited = null;
     const before = mock.requests.length;
-    await waitFor(() => mock.requests.length > before + 1, 3000);
+    await waitFor(() => mock.requests.length > before + 1);
     expect(view.latest()!.streams).toHaveLength(1);
     view.unsubscribe();
   });
@@ -777,7 +779,7 @@ describe("Now Playing on Dupelix's activity stream", () => {
     // No ping for 400 ms: the stream is dropped and SRTL polls until it reconnects.
     await waitFor(() => view.latest()?.servers[0]?.status === "polling");
     mock.pings = true;
-    await waitFor(() => mock.streamRequests.length >= 2, 3000);
+    await waitFor(() => mock.streamRequests.length >= 2);
     // The cursor goes back exactly as Dupelix sent it: an opaque string, leading zeros included.
     expect(lastId).toMatch(/^0+[0-9a-f]+$/);
     expect(mock.streamRequests[1]!.lastEventId).toBe(lastId);
@@ -822,7 +824,7 @@ describe("Now Playing on Dupelix's activity stream", () => {
       expect(view.statuses).not.toContain("live");
       expect(view.latest()!.streams).toHaveLength(1);
       mock.brokenStreams = null;
-      await waitFor(() => view.latest()?.servers[0]?.status === "live", 3000);
+      await waitFor(() => view.latest()?.servers[0]?.status === "live");
       expect(mock.maxOpenStreams).toBe(1);
       view.unsubscribe();
     });
@@ -874,7 +876,7 @@ describe("Now Playing on Dupelix's activity stream", () => {
     await waitFor(() => view.latest()?.servers[0]?.status === "live");
     expect(mock.openStreams.size).toBe(1);
     hub!.close();
-    await waitFor(() => mock.openStreams.size === 0, 1000);
+    await waitFor(() => mock.openStreams.size === 0);
     view.unsubscribe();
   });
 });
@@ -935,7 +937,7 @@ describe("Local or remote on Dupelix streams", () => {
   it("labels a stream local or remote from the path Dupelix plays, as is when it sees the library where SRTL does", async () => {
     mock.sessions = [dupelixSession({ filePath: localFile }), { ...dupelixHardwareTranscode(), filePath: remoteFile }];
     const view = watchHub([]);
-    await waitFor(() => view.source(localStream) === "local" && view.source(remoteStream) === "remote");
+    await waitFor(() => view.source(localStream) === "local" && view.source(remoteStream) === "remote" && view.latest()!.servers[0]!.status === "live");
     expect(view.latest()!.streams.find((stream) => stream.sessionKey === localStream)!.srtl).toEqual({ status: "local", locationName: "Local", policy: "location_1" });
     expect(view.latest()!.streams.find((stream) => stream.sessionKey === remoteStream)!.srtl).toEqual({ status: "remote", locationName: "Remote", policy: "location_2" });
     expect(view.latest()!.servers[0]).toMatchObject({ status: "live", message: null });

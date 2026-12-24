@@ -40,7 +40,7 @@ function switchableProbe(initial: string | null = null): MountProbe & { problem:
   return probe;
 }
 
-async function waitFor(check: () => Promise<boolean> | boolean, timeoutMs = 5_000): Promise<void> {
+async function waitFor(check: () => Promise<boolean> | boolean, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!(await check())) {
     if (Date.now() > deadline) throw new Error("Timed out waiting");

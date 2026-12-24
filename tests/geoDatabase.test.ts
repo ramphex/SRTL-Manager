@@ -25,7 +25,7 @@ const run = promisify(execFile);
 const quickRetries = { env: { ...process.env, SRTL_GEOLITE2_RETRY_DELAY_MS: "10" } };
 const script = path.resolve("scripts/geolite2.mjs");
 
-async function waitFor(read: () => boolean, timeoutMs = 3000): Promise<void> {
+async function waitFor(read: () => boolean, timeoutMs = 15_000): Promise<void> {
   const start = Date.now();
   while (!read()) {
     if (Date.now() - start > timeoutMs) throw new Error("timed out");

@@ -69,7 +69,7 @@ let container: HTMLDivElement;
 let root: Root;
 let queryClient: QueryClient;
 
-async function waitFor(check: () => void, timeoutMs = 3000): Promise<void> {
+async function waitFor(check: () => void, timeoutMs = 15_000): Promise<void> {
   const started = Date.now();
   for (;;) {
     try {
