@@ -12,6 +12,7 @@ import { searchesPerMinute } from "../src/server/lib/searchGuard";
 import { maxSearchLength, maxSearchWords } from "../src/server/lib/textSearch";
 import { RejectedWebhookLog } from "../src/server/securityEvents";
 import { readSetupToken } from "./authHelpers";
+import { makeBackupTestDir } from "./backupHelpers";
 import { createTestDatabase, type TestDatabaseHandle } from "./testDb";
 
 const shellMarker = '<div id="root"></div>';
@@ -354,7 +355,10 @@ describe("web server hardening", () => {
       expect((await call("POST", "/api/settings/watch-sync/pause", { paused: !settings.paused })).statusCode).toBe(200);
       expect((await trail())[0]).toMatchObject({ action: "watch_sync.settings_change", targets: { fields: ["paused"] } });
 
-      const location = path.join(root, "nightly-copies");
+      // Not under the temp folder, which a backup location may not be in.
+      const backupFolder = await makeBackupTestDir();
+      onTestFinished(() => fs.rm(backupFolder, { recursive: true, force: true }));
+      const location = path.join(backupFolder, "nightly-copies");
       expect((await call("PUT", "/api/backups/settings", { enabled: true, time: "03:30", keep: 7, location })).statusCode).toBe(200);
       expect((await trail())[0]).toMatchObject({ action: "backup.settings_change", targets: { fields: ["location"] } });
       expect(JSON.stringify(await trail())).not.toContain("nightly-copies");

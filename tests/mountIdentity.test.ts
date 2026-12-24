@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findMountIdentity, parseLinuxMountInfo, persistentRootIdentityMatch } from "../src/server/lib/mountIdentity";
+import { findMountIdentity, parseLinuxMountInfo, persistentRootIdentityMatch, rootIdentityIsProven } from "../src/server/lib/mountIdentity";
 import type { PathRootIdentity } from "../src/shared/types";
 
 const remoteMount = {
@@ -47,6 +47,13 @@ describe("managed root mount identity", () => {
 
   it("upgrades a legacy identity without mount metadata using its canonical path", () => {
     expect(persistentRootIdentityMatch({ ...rootIdentity("79"), mount: null }, rootIdentity("65"))).toBe(true);
+  });
+
+  it("proves storage by its mount or device, and not by its path alone", () => {
+    const mountedWithoutRecord = { ...rootIdentity("79"), mount: null };
+    expect(rootIdentityIsProven(rootIdentity("79"), rootIdentity("65"))).toBe(true);
+    expect(rootIdentityIsProven(mountedWithoutRecord, rootIdentity("79"))).toBe(true);
+    expect(rootIdentityIsProven(mountedWithoutRecord, rootIdentity("65"))).toBe(false);
   });
 
   it("does not upgrade a legacy mounted identity onto the host root filesystem", () => {

@@ -87,19 +87,18 @@ it("expects files held after the storage was confirmed as emptied", async () => 
 });
 
 it.each([
-  ["keeps the remote source of a copy to it when nothing shows that it is mounted", false],
-  ["deletes the remote source of a copy to it when it is the storage that was set up", true]
-])("%s", async (_name, proven) => {
+  // What SRTL recorded about local storage when it was set up. Before 0.1.2 that was the device, without the mount.
+  ["keeps the remote source of a copy to it when nothing about the storage was recorded", () => ({ available: false }), false],
+  ["deletes the remote source of a copy to it when it is the storage that was set up", (recorded: object) => recorded, true],
+  ["deletes the remote source of a copy to it when only its device was recorded, and it is the same", (recorded: object) => ({ ...recorded, mount: null }), true]
+] as const)("%s", async (_name, recordedAs, proven) => {
   const { db } = library.app.database;
   const source = await library.put(path.join(library.paths.remoteDir, "C.2002/C.mkv"));
   const link = await library.link("movies", "C (2002)/C.mkv", source);
   await setSetting(db, "advancedSettings", { cleanup: { deleteRemoteSourceAfterCopy: true, holdDays: 7, reRequestsPerMinute: 6 }, copy: { byteCompare: true } });
   await library.scan();
-  if (!proven) {
-    const [active] = await db.select().from(schema.pathConfigurations).where(eq(schema.pathConfigurations.status, "active"));
-    const { mount: _mount, device: _device, ...identity } = JSON.parse(active!.localIdentity) as Record<string, unknown>;
-    await db.update(schema.pathConfigurations).set({ localIdentity: JSON.stringify({ ...identity, mount: null, device: null }) }).where(eq(schema.pathConfigurations.id, active!.id));
-  }
+  const [active] = await db.select().from(schema.pathConfigurations).where(eq(schema.pathConfigurations.status, "active"));
+  await db.update(schema.pathConfigurations).set({ localIdentity: JSON.stringify(recordedAs(JSON.parse(active!.localIdentity) as object)) }).where(eq(schema.pathConfigurations.id, active!.id));
   await unmount(library.paths.localDir);
   expect((await library.scan({ confirmEmptyStorage: ["local"] })).status).toBe("completed");
   await db.update(schema.mediaLinks).set({ storagePolicy: "location_1" }).where(eq(schema.mediaLinks.linkPath, link));
