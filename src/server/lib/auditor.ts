@@ -1,3 +1,4 @@
+import { childEnvironment } from "./mediaCommands";
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import type { AuditMode, MediaLinkRow } from "../../shared/types";
@@ -44,7 +45,7 @@ function runCommand(command: string, args: string[], signal?: AbortSignal): Prom
       reject(abortError());
       return;
     }
-    const child = spawn(command, args, { stdio: ["ignore", "ignore", "pipe"] });
+    const child = spawn(command, args, { stdio: ["ignore", "ignore", "pipe"], env: childEnvironment() });
     let output = "";
     let settled = false;
     let killTimer: ReturnType<typeof setTimeout> | null = null;

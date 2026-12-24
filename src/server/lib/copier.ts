@@ -6,8 +6,10 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { defaultCopyJobBehaviorSettings } from "../../shared/advancedSettings";
 import type { AuditMode, CopyDirection, CopyJobBehaviorSettings, CopyLocalConflictStrategy, MediaLinkRow, PathsSettings, StorageRootType } from "../../shared/types";
+import { ConflictError } from "../errors";
 import { isMediaFile, isPathInside } from "./media";
-import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, assertReadableRegularFile, withFilesystemTimeout } from "./filesystemSafety";
+import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, assertReadableRegularFile, setCreatedMode, withFilesystemTimeout } from "./filesystemSafety";
+import { childEnvironment, localInputArgs } from "./mediaCommands";
 import { appendBoundedOutput, commandTimeoutMs, terminateChildProcess } from "./processSafety";
 import { describeInspectionFailure, evaluateFfmpegValidation, inspectMediaContent, readMatroskaTail, reportsPrematureEnd, type MediaExpectation, type MediaInspection } from "./mediaIntegrity";
 
@@ -121,7 +123,7 @@ function runCommand(command: string, args: string[], signal?: AbortSignal): Prom
       reject(abortError(signal));
       return;
     }
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], env: childEnvironment() });
     let output = "";
     let settled = false;
     let killTimer: ReturnType<typeof setTimeout> | null = null;
@@ -313,7 +315,7 @@ function nullOutputPath(): string {
 }
 
 async function readMediaDurationSeconds(targetPath: string, signal?: AbortSignal): Promise<number | null> {
-  const result = await runCommand("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", targetPath], signal);
+  const result = await runCommand("ffprobe", ["-v", "error", ...localInputArgs, "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", targetPath], signal);
   if (result.status === "fail") return null;
   const duration = Number.parseFloat(result.output.trim());
   return Number.isFinite(duration) && duration > 0 ? duration : null;
@@ -352,9 +354,9 @@ export async function runFfmpegWithProgress(mode: AuditMode, targetPath: string,
     // video (excluding cover art) and first audio track are mapped. The demuxer still reads every stream.
     const args =
       mode === "fast"
-        ? ["-v", "error", "-nostats", "-progress", "pipe:1", "-i", targetPath, "-map", "0:V:0?", "-map", "0:a:0?", "-c", "copy", "-f", "null", nullOutputPath()]
-        : ["-v", "error", "-nostats", "-progress", "pipe:1", "-i", targetPath, "-map", "0:V:0?", "-map", "0:a:0?", "-sn", "-dn", "-f", "null", nullOutputPath()];
-    const child = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+        ? ["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1", ...localInputArgs, "-i", targetPath, "-map", "0:V:0?", "-map", "0:a:0?", "-c", "copy", "-f", "null", nullOutputPath()]
+        : ["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1", ...localInputArgs, "-i", targetPath, "-map", "0:V:0?", "-map", "0:a:0?", "-sn", "-dn", "-f", "null", nullOutputPath()];
+    const child = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"], env: childEnvironment() });
     let output = "";
     let killTimer: ReturnType<typeof setTimeout> | null = null;
     const abort = () => {
@@ -619,32 +621,40 @@ async function assertExistingSourcePathInside(root: string, sourcePath: string, 
   throw lastError;
 }
 
+/** Whether a rename moved the file that was verified. Some mounts give a renamed file a new inode, so size and time decide then. */
+function sameMovedFile(before: CopyFileIdentity, after: CopyFileIdentity): boolean {
+  return before.dev === after.dev && (before.ino === after.ino || (before.size === after.size && before.mtimeNs === after.mtimeNs));
+}
+
+/** Kept free on the destination after a copy, or 1% of a storage smaller than 50 GB. */
+const freeSpaceMarginBytes = 512 * 1024 * 1024;
+
+/** Refuses a copy that would not fit. Storage that does not report usable numbers is not held up. */
+async function assertEnoughFreeSpace(directory: string, sizeBytes: number): Promise<void> {
+  const stat = await withFilesystemTimeout(fs.statfs(directory), "Free space check").catch(() => null);
+  if (!stat || !(stat.bsize > 0) || !(stat.blocks > 0) || !(stat.bavail >= 0) || stat.bavail > stat.blocks) return;
+  const free = stat.bavail * stat.bsize;
+  const needed = sizeBytes + Math.min(freeSpaceMarginBytes, Math.floor(stat.blocks * stat.bsize * 0.01));
+  if (free >= needed) return;
+  const gigabytes = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  throw new ConflictError(`Not enough free space on the destination storage: the copy needs ${gigabytes(needed)} and ${gigabytes(free)} is free. Nothing was changed.`, { code: "not_enough_space" });
+}
+
 async function createDestinationParent(destinationRoot: string, destinationPath: string): Promise<void> {
   const destinationDirectory = path.dirname(destinationPath);
   const missingDirectories: string[] = [];
-  let current = destinationDirectory;
-
-  while (isPathInside(destinationRoot, current)) {
+  for (let current = destinationDirectory; isPathInside(destinationRoot, current); current = path.dirname(current)) {
     try {
       await fs.lstat(current);
       break;
     } catch (error) {
       if (!isMissingPathError(error)) throw error;
-      missingDirectories.push(current);
+      missingDirectories.unshift(current);
     }
-
-    if (path.resolve(current) === path.resolve(destinationRoot)) break;
-    current = path.dirname(current);
   }
-
   await fs.mkdir(destinationDirectory, { recursive: true, mode: copyDirectoryMode });
   await assertPathParentInside(destinationRoot, destinationPath, "Destination path");
-
-  for (const directory of missingDirectories.reverse()) {
-    const stat = await fs.lstat(directory);
-    if (!stat.isDirectory()) throw new Error(`Created destination path is not a directory: ${directory}`);
-    await fs.chmod(directory, copyDirectoryMode);
-  }
+  for (const directory of missingDirectories) await setCreatedMode(directory, copyDirectoryMode, "folder");
 }
 
 async function destinationDisplacementPath(destinationPath: string, strategy: CopyLocalConflictStrategy): Promise<string> {
@@ -988,6 +998,7 @@ export async function copyMediaLink(
     });
   }
 
+  await assertEnoughFreeSpace(path.dirname(destinationPath), sourceStatBefore.size);
   const tempPath = tempFilePath(destinationPath);
   let displacedDestinationPath: string | null = null;
   let destinationDisplaced = false;
@@ -1053,7 +1064,7 @@ export async function copyMediaLink(
       }
     }
     throwIfAborted(signal);
-    await fs.chmod(tempPath, copyFileMode);
+    await setCreatedMode(tempPath, copyFileMode, "file");
     const tempStat = await statRegularFile(tempPath, "Temporary copy");
     if (tempStat.size !== sourceStatBefore.size) {
       throw new Error(`Size mismatch after copy (${sourceStatBefore.size} != ${tempStat.size})`);
@@ -1169,6 +1180,8 @@ export async function copyMediaLink(
       await fs.rename(tempPath, destinationPath);
       promotedPath = destinationPath;
       promotedIdentity = await requireCopyFileIdentity(destinationPath, "Promoted destination file");
+      if (tempIdentity && !sameMovedFile(tempIdentity, promotedIdentity)) throw new Error("The copied file was replaced while it was being put in place; the symlink was not changed");
+      await assertExistingPathInside(destinationRoot, destinationPath, "Destination path");
     });
     if (!promotedIdentity) throw new Error("Promoted destination identity was not captured");
     const installedDestinationIdentity = promotedIdentity;

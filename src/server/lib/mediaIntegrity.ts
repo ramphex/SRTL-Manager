@@ -1,3 +1,4 @@
+import { childEnvironment, localInputArgs } from "./mediaCommands";
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -224,7 +225,7 @@ function spawnCapture(command: string, args: string[], signal?: AbortSignal): Pr
       reject(signal.reason instanceof Error ? signal.reason : new Error("Operation aborted"));
       return;
     }
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], env: childEnvironment() });
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -257,7 +258,7 @@ function spawnCapture(command: string, args: string[], signal?: AbortSignal): Pr
 
 export const probeMedia: MediaProber = async (filePath, signal) => {
   // A bounded probe reads a few megabytes, which keeps remote sources cheap to check before a full transfer.
-  const result = await spawnCapture("ffprobe", ["-v", "error", "-probesize", "50M", "-analyzeduration", "20M", "-show_entries", "format=duration:stream=codec_type", "-of", "json", filePath], signal);
+  const result = await spawnCapture("ffprobe", ["-v", "error", ...localInputArgs, "-probesize", "50M", "-analyzeduration", "20M", "-show_entries", "format=duration:stream=codec_type", "-of", "json", filePath], signal);
   if (result.code !== 0) return { ok: false, error: result.stderr.trim() || "ffprobe exited non-zero", durationSeconds: null, streamTypes: [] };
   try {
     const parsed = JSON.parse(result.stdout) as { format?: { duration?: string }; streams?: Array<{ codec_type?: string }> };
