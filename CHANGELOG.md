@@ -33,7 +33,9 @@ Fixes from a full security review: copies and purges are much more careful when 
 - Files on storage that is not mounted are no longer treated as already deleted, so their links stay.
 - Files that a link reaches by another path, such as a symlinked folder inside storage, are no longer listed or purged as orphans.
 - A title rescan no longer marks links missing when the rest of its library folder is gone too.
-- Purges and source deletes follow every library link again right before deleting, so a storage folder that was moved or replaced by a symlink since the last scan keeps its files.
+- Purges and source deletes follow every library link again right before deleting, so a storage folder that was moved or replaced by a symlink since the last scan keeps its files. Nothing is deleted while SRTL cannot tell where a link leads, for example because storage does not answer.
+- A file swapped in while a copy, purge or delete is running is recognised on Linux, which reuses file numbers.
+- Storage that does not answer no longer holds up new jobs.
 - Broken links are not deleted while the storage they point to may be unmounted.
 - Opening and closing Now Playing quickly no longer uses up its connections. Each account has its own limit, and some places are kept for admins.
 - A mistyped health check address on one stack no longer breaks the Stacks page, the status or the start order.
