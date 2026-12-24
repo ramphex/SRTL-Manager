@@ -11,6 +11,8 @@ import { probeMedia } from "../src/server/lib/mediaIntegrity";
 import { isPathInside, safeRelativePath } from "../src/server/lib/media";
 import { openAndClose } from "../src/server/lib/openCheck";
 import { sectionNameSchema } from "../src/server/lib/sectionSettings";
+import { deleteAfterSettingAside } from "../src/server/lib/setAsideDelete";
+import { removeExpectedSymlink } from "../src/server/jobs/symlinkCleanup";
 import { exists } from "./libraryHarness";
 
 let root: string;
@@ -94,12 +96,74 @@ describe("the holding area", () => {
     await expect(exists(path.join(outside, "job-1/movies/A.mkv"))).resolves.toBe(false);
   });
 
-  it("accepts a new inode after a move only for an otherwise identical entry", () => {
-    const stat = { dev: 1, ino: 2, size: 3, mtimeMs: 4, mode: 0o100644 };
+  // Linux gives the inode number of a deleted file to the next new one, so the number alone shows nothing.
+  it("puts back a file written in the place of the checked one after that was deleted", async () => {
+    const from = await write(path.join(root, "movies/A.mkv"), "checked");
+    beforeFirstRename(async () => {
+      await fs.unlink(from);
+      await write(from, "a different file");
+    });
+    await expect(moveIntoHoldingArea(root, from, path.join(root, ".srtl-purged/job-1/movies/A.mkv"))).rejects.toThrow("the move was undone");
+    await expect(fs.readFile(from, "utf8")).resolves.toBe("a different file");
+  });
+
+  it("puts back a folder made in the place of the checked one after that was deleted", async () => {
+    const from = path.join(root, "movies/A");
+    await fs.mkdir(from, { recursive: true });
+    beforeFirstRename(async () => {
+      await fs.rmdir(from);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await write(path.join(from, "new.srt"), "new");
+    });
+    await expect(moveIntoHoldingArea(root, from, path.join(root, ".srtl-purged/job-1/movies/A"))).rejects.toThrow("the move was undone");
+    await expect(fs.readFile(path.join(from, "new.srt"), "utf8")).resolves.toBe("new");
+  });
+
+  it("moves a folder something was added to meanwhile", async () => {
+    const from = path.join(root, "movies/A");
+    await fs.mkdir(from, { recursive: true });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    beforeFirstRename(async () => void (await write(path.join(from, "new.srt"), "new")));
+    await moveIntoHoldingArea(root, from, path.join(root, ".srtl-purged/job-1/movies/A"));
+    await expect(exists(path.join(root, ".srtl-purged/job-1/movies/A/new.srt"))).resolves.toBe(true);
+  });
+
+  it("tells entries apart by type, size and time, not by inode", () => {
+    const stat = { dev: 1, ino: 2, size: 3, mtimeMs: 4, mode: 0o100644, birthtimeMs: 5 };
     expect(sameEntry(stat, { ...stat, ino: 9 })).toBe(true);
     expect(sameEntry(stat, { ...stat, ino: 9, size: 5 })).toBe(false);
     expect(sameEntry(stat, { ...stat, dev: 7 })).toBe(false);
+    expect(sameEntry(stat, { ...stat, size: 5 })).toBe(false);
+    expect(sameEntry(stat, { ...stat, mtimeMs: 5 })).toBe(false);
+    expect(sameEntry(stat, { ...stat, mode: 0o120777 })).toBe(false);
+    const folder = { ...stat, mode: 0o040755 };
+    expect(sameEntry(folder, { ...folder, mtimeMs: 6 })).toBe(true);
+    expect(sameEntry(folder, { ...folder, mtimeMs: 6, birthtimeMs: 6 })).toBe(false);
+    expect(sameEntry(folder, { ...folder, mtimeMs: 6, ino: 9 })).toBe(false);
   });
+});
+
+it("keeps a file written in the place of the one it was about to delete", async () => {
+  const filePath = await write(path.join(root, "A.mkv"), "checked");
+  const expected = await fs.lstat(filePath);
+  await fs.unlink(filePath);
+  await write(filePath, "a different file");
+  const confirm = vi.fn(async () => undefined);
+  await expect(deleteAfterSettingAside({ filePath, asidePath: `${filePath}.aside`, expected, confirm })).rejects.toThrow("it was replaced while it was being checked");
+  expect(confirm).not.toHaveBeenCalled();
+  await expect(fs.readFile(filePath, "utf8")).resolves.toBe("a different file");
+});
+
+it("keeps a symlink made in the place of the one it was about to remove", async () => {
+  const linkPath = path.join(root, "A.mkv");
+  await fs.symlink("/storage/A.mkv", linkPath);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const beforeUnlink = async () => {
+    await fs.unlink(linkPath);
+    await fs.symlink("/storage/A.mkv", linkPath);
+  };
+  await expect(removeExpectedSymlink(root, linkPath, "/storage/A.mkv", { beforeUnlink })).rejects.toThrow("The library path changed while the link was being checked");
+  await expect(fs.readlink(linkPath)).resolves.toBe("/storage/A.mkv");
 });
 
 it("does not change the mode of a file behind a symlink", async () => {

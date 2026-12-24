@@ -1,4 +1,4 @@
-import { constants, type Dir } from "node:fs";
+import { constants, type Dir, type Stats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isPathInside } from "./media";
@@ -61,16 +61,17 @@ export async function setCreatedMode(target: string, mode: number, kind: "file" 
   }
 }
 
-type EntryStat = Pick<Awaited<ReturnType<typeof fs.lstat>>, "dev" | "ino" | "size" | "mtimeMs" | "mode">;
+type EntryStat = Pick<Stats, "dev" | "ino" | "size" | "mtimeMs" | "mode" | "birthtimeMs">;
 
 /**
- * Whether two lstat results are the same entry. Some network and FUSE mounts number files by path or afresh each time,
- * so a different inode still counts as the same when the type, size and time all match.
+ * Whether two lstat results are the same entry, before and after a move. An inode number does not tell: Linux gives the
+ * number of a deleted file to the next new one, and some network and FUSE mounts number files afresh each time. So the
+ * type, size and time decide. The time of a folder changes with what is in it; it may also match by when it was created.
  */
 export function sameEntry(before: EntryStat, after: EntryStat): boolean {
-  if (before.dev !== after.dev) return false;
-  if (before.ino === after.ino) return true;
-  return before.mode === after.mode && before.size === after.size && before.mtimeMs === after.mtimeMs;
+  if (before.dev !== after.dev || before.mode !== after.mode) return false;
+  if (before.size === after.size && before.mtimeMs === after.mtimeMs) return true;
+  return (before.mode & constants.S_IFMT) === constants.S_IFDIR && before.ino === after.ino && before.birthtimeMs === after.birthtimeMs;
 }
 
 async function openWithTimeout<T extends { close(): Promise<void> }>(opening: Promise<T>, description: string, timeoutMs?: number): Promise<T> {

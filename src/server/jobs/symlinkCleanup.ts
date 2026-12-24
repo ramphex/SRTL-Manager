@@ -5,7 +5,7 @@ import type { CopyFailureItem, CopyFailureList, MediaLinkRow } from "../../share
 import type { DbExecutor } from "../db/database";
 import * as schema from "../db/schema";
 import { ConflictError } from "../errors";
-import { assertPathParentInside, withFilesystemTimeout } from "../lib/filesystemSafety";
+import { assertPathParentInside, sameEntry, withFilesystemTimeout } from "../lib/filesystemSafety";
 import { StorageNotMountedError } from "../lib/storageMounts";
 import { unresolvedCopyReconciliation } from "./copyReconciliation";
 
@@ -356,7 +356,7 @@ export async function removeExpectedSymlink(symlinkRoot: string, linkPath: strin
 
   await assertPathParentInside(symlinkRoot, linkPath, label);
   const finalStat = await withFilesystemTimeout(fs.lstat(linkPath), `Final inspection of ${lower} ${linkPath}`);
-  if (!finalStat.isSymbolicLink() || finalStat.dev !== firstStat.dev || finalStat.ino !== firstStat.ino) {
+  if (!finalStat.isSymbolicLink() || finalStat.ino !== firstStat.ino || !sameEntry(firstStat, finalStat)) {
     throw new ConflictError("Symlink changed while cleanup was being prepared; nothing was removed");
   }
   if (options.beforeUnlink) {
@@ -367,7 +367,7 @@ export async function removeExpectedSymlink(symlinkRoot: string, linkPath: strin
       throw error;
     });
     const lastTarget = lastStat?.isSymbolicLink() ? await withFilesystemTimeout(fs.readlink(linkPath), `Last target read for ${lower} ${linkPath}`) : null;
-    if (!lastStat || lastTarget !== rawTarget || lastStat.dev !== firstStat.dev || lastStat.ino !== firstStat.ino) {
+    if (!lastStat || lastTarget !== rawTarget || lastStat.ino !== firstStat.ino || !sameEntry(firstStat, lastStat)) {
       throw new ConflictError("The library path changed while the link was being checked; nothing was removed");
     }
   }

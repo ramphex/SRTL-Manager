@@ -621,9 +621,12 @@ async function assertExistingSourcePathInside(root: string, sourcePath: string, 
   throw lastError;
 }
 
-/** Whether a rename moved the file that was verified. Some mounts give a renamed file a new inode, so size and time decide then. */
+/**
+ * Whether a rename moved the file that was verified. The inode does not tell: some mounts give a renamed file a new
+ * one, and Linux gives the number of a deleted file to the next new one.
+ */
 function sameMovedFile(before: CopyFileIdentity, after: CopyFileIdentity): boolean {
-  return before.dev === after.dev && (before.ino === after.ino || (before.size === after.size && before.mtimeNs === after.mtimeNs));
+  return before.dev === after.dev && before.size === after.size && before.mtimeNs === after.mtimeNs;
 }
 
 /** Kept free on the destination after a copy, or 1% of a storage smaller than 50 GB. */
