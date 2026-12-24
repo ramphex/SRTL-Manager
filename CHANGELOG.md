@@ -4,6 +4,52 @@ All notable changes are documented here. The project follows Semantic Versioning
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-24
+
+Everything from 0.1.6-beta.1 to 0.1.6-beta.8. The beta sections below have the full detail.
+
+### Added
+
+- **Dupelix in Now Playing.** Dupelix servers are added in **Settings > Media servers** next to Plex and Jellyfin, and their streams show live with Stop, local or remote, and the real send rate where the API key allows it.
+- **A broken link review.** **Library > Broken links** lists library symlinks whose target is gone, deletes them safely and asks Radarr or Sonarr to rescan. Another list shows file records Radarr or Sonarr still has with nothing on disk.
+- **Client locations from a GeoLite2 City database** that comes with SRTL and updates itself every week. There is nothing to set up. **Settings > About** has the license and credits.
+- **Required mounts.** With `SRTL_REQUIRED_MOUNTS`, scans, copies and purges wait while a storage mount is down. See [Required mounts](docs/required-mounts.md).
+- **Stack management (optional, off by default).** A Stacks page starts, stops and updates the Docker Compose stacks on the host through a small helper that one command installs, and can start them in order at boot. See [Stack management](docs/stack-management.md).
+- **Invitations (optional, off by default).** Invite links let people join your Plex and Jellyfin servers and remove their access again when it runs out. See [Invitations](docs/invitations.md).
+- **Safety checks for storage.** Copies check the free space first. Scans stop when a library or storage folder is suddenly empty, and purges wait for you when many links disappear at once.
+- **Signed images.** Published images carry a build provenance statement that the GitHub CLI can verify.
+
+### Changed
+
+- **Delete remote source after copy now works for scanned links.** Before, the source was usually kept. The local copy and the library's other links are checked again right before the source is deleted.
+- **Staying signed in.** A browser is signed out after 7 days without activity instead of 12 hours, and 30 days after sign-in instead of 14. Installs that set `SRTL_SESSION_IDLE_HOURS` or `SRTL_SESSION_MAX_AGE_DAYS` keep their own values.
+- **Recent jobs** shows 25 rows at a time.
+- `docker-compose.yml` runs Postgres with a read-only root filesystem and minimal privileges, rotates container logs, limits process counts, and offers optional memory limits.
+- SRTL's app, data and web folders are refused as the backup location, and library folder names can no longer start with a dot.
+
+### Fixed
+
+- A copy no longer writes to the disk under an unmounted storage folder, and files on storage that is not mounted are no longer treated as deleted.
+- Files that a link reaches by another path, such as a symlinked folder inside storage, are no longer listed or purged as orphans. Purges follow every library link again right before deleting.
+- Opening and closing Now Playing quickly no longer uses up its connections.
+- The dashboard no longer flickers with Now Playing in Safari.
+- Invalid ids get a clear error instead of a server error, and failed jobs no longer show database queries.
+
+### Security
+
+- **A signed-in moderator could run some actions meant for admins** by dropping the connection while the server was busy. The web framework is updated to a version that fixes this (GHSA-xf8g-mcp2-r5vm). It could not be done without signing in.
+- One person can no longer block sign-in, library search or Now Playing for everyone else, and repeated wrong passwords at a password prompt pause that prompt.
+- Media tools run without SRTL's environment and can only open local files, outbound address checks cover more IPv6 forms, and inline styles are no longer allowed.
+- The image has no setuid programs, picks up Debian's security fixes on every build day, and both platforms are scanned before publishing. Dependencies are updated.
+
+### Upgrade notes
+
+Upgrading from 0.1.5 applies database migrations 38 to 43 automatically. **Back up the database first**: migrations can't be undone by going back to an older image. No setting in `.env` needs to change.
+
+- A library with more than 5,000 links needs one full symlink scan after the update before orphan purges and remote source deletes work.
+- With Docker Compose, use the new `docker-compose.yml`. It adds a `/geoip` mount (`SRTL_GEOIP_HOST_PATH`, default `./geoip`, owned by `SRTL_UID`) so location updates survive restarts. The database folder stays the same.
+- From an earlier 0.1.6 beta with stack management, update the helper to 2.1.0 and run `sudo srtl-stack-helper setup` once.
+
 ## [0.1.6-beta.8] - 2026-12-24
 
 Fixes from a full security review: copies and purges are much more careful when storage goes missing, one person can no longer block Now Playing or library search for everyone, and the stack helper and invitations close several gaps. Database migrations 42 and 43 record where library links into storage really lead and which copies are deleting their source.
