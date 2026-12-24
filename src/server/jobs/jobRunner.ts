@@ -108,6 +108,8 @@ const maxAdvisorySelectionLinkIds = 1_000;
 // A long purge follows every link again after this long.
 const followLinksAgainMs = 10 * 60_000;
 const settleSourceDeletesMs = 60_000;
+// Queued jobs wait this long for that look, so a job that needs such a file finds it, and storage that hangs holds up no other.
+const settleSourceDeletesWaitMs = 3_000;
 
 /** Aborts a running job whose files sit on a stack that went down; the job is requeued, not failed. */
 class StackHoldPauseError extends Error {
@@ -3707,6 +3709,8 @@ export class JobWorker {
   private readonly activeAbortControllers = new Map<number, AbortController>();
   private readonly activeRuns = new Set<Promise<void>>();
   private sourceDeletesSettledAt: number | null = null;
+  private settlingSourceDeletes: Promise<void> | null = null;
+  private settleAbort = new AbortController();
   private activeBackupRuns = 0;
   private stopRequested = false;
   private loopRunning = false;
@@ -3750,6 +3754,7 @@ export class JobWorker {
     if (this.loopRunning) return;
     this.loopRunning = true;
     this.stopRequested = false;
+    this.settleAbort = new AbortController();
     this.logger.info(
       `SRTL worker ${this.workerId} started with limits: jobs=${this.concurrency.maxRunningJobs}, scans=${this.concurrency.maxRunningScans}, audits=${this.concurrency.maxRunningAudits}, copies=${this.concurrency.maxRunningCopies}`
     );
@@ -3786,10 +3791,11 @@ export class JobWorker {
       }
     } finally {
       this.stopRequested = true;
+      this.settleAbort.abort();
       for (const abortController of this.activeAbortControllers.values()) {
         if (!abortController.signal.aborted) abortController.abort(new WorkerShutdownError());
       }
-      await Promise.allSettled([...this.activeRuns]);
+      await Promise.allSettled([...this.activeRuns, this.settlingSourceDeletes]);
       this.loopRunning = false;
       this.logger.info(`SRTL worker ${this.workerId} stopped`);
     }
@@ -3802,6 +3808,7 @@ export class JobWorker {
 
   stop(): void {
     this.stopRequested = true;
+    this.settleAbort.abort();
     for (const abortController of this.activeAbortControllers.values()) {
       if (!abortController.signal.aborted) abortController.abort(new WorkerShutdownError());
     }
@@ -3825,11 +3832,21 @@ export class JobWorker {
 
   /** A look now and then at files whose delete was cut short by a job that will not run again. */
   private async settleSourceDeletesIfDue(): Promise<void> {
-    if (this.sourceDeletesSettledAt !== null && Date.now() - this.sourceDeletesSettledAt < settleSourceDeletesMs) return;
-    this.sourceDeletesSettledAt = Date.now();
+    if (this.settlingSourceDeletes || (this.sourceDeletesSettledAt !== null && Date.now() - this.sourceDeletesSettledAt < settleSourceDeletesMs)) return;
+    const settling = this.settleInterruptedSourceDeletes().finally(() => {
+      this.sourceDeletesSettledAt = Date.now();
+      this.settlingSourceDeletes = null;
+    });
+    this.settlingSourceDeletes = settling;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([settling, new Promise<void>((resolve) => (timer = setTimeout(resolve, settleSourceDeletesWaitMs)))]);
+    clearTimeout(timer);
+  }
+
+  private async settleInterruptedSourceDeletes(): Promise<void> {
     try {
       if ((await this.stackHoldReason()) !== null || (await isPathConfigurationBlocked(this.db))) return;
-      await settleSourceDeletes(this.db, await getJsonSetting<PathsSettings>(this.db, "paths", { symlinkDir: "", localDir: "", remoteDir: "" }));
+      await settleSourceDeletes(this.db, await getJsonSetting<PathsSettings>(this.db, "paths", { symlinkDir: "", localDir: "", remoteDir: "" }), { signal: this.settleAbort.signal });
     } catch (error: unknown) {
       this.logger.warn(`SRTL worker ${this.workerId} could not look for interrupted source deletes: ${errorMessage(error)}`);
     }

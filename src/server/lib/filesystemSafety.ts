@@ -25,10 +25,13 @@ function configuredTimeoutMs(): number {
   return Math.min(parsed, 5 * 60_000);
 }
 
+/** Storage did not answer in time. What was asked of it may still happen. */
+export class FilesystemTimeoutError extends Error {}
+
 export async function withFilesystemTimeout<T>(operation: Promise<T>, description: string, timeoutMs = configuredTimeoutMs()): Promise<T> {
   let timeout: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_resolve, reject) => {
-    timeout = setTimeout(() => reject(new Error(`${description} timed out after ${(timeoutMs / 1_000).toFixed(1)} seconds`)), timeoutMs);
+    timeout = setTimeout(() => reject(new FilesystemTimeoutError(`${description} timed out after ${(timeoutMs / 1_000).toFixed(1)} seconds`)), timeoutMs);
   });
   try {
     return await Promise.race([operation, deadline]);

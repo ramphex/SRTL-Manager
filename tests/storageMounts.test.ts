@@ -7,6 +7,7 @@ import { createApp, type AppContext } from "../src/server/app";
 import { setSetting } from "../src/server/db/database";
 import * as schema from "../src/server/db/schema";
 import { JobWorker } from "../src/server/jobs/jobRunner";
+import { settleSourceDeletes } from "../src/server/jobs/sourceDeletes";
 import type { CopyCommandRunner } from "../src/server/lib/copier";
 import { markOnboardingCompleteForExistingInstall } from "../src/server/lib/onboarding";
 import { setAsidePath } from "../src/server/lib/setAsideDelete";
@@ -320,8 +321,8 @@ describe("deleting the remote source after a copy", () => {
   });
 
   /** What a worker that crashed in the middle of the delete leaves behind: a queued job, and a source with its set-aside name. */
-  async function crashedDelete() {
-    const link = await scannedLink("A");
+  async function crashedDelete(name = "A") {
+    const link = await scannedLink(name);
     const rename = fs.rename.bind(fs);
     const block = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
       if (String(from) === link.targetPath) throw Object.assign(new Error("not supported"), { code: "ENOTSUP" });
@@ -410,6 +411,31 @@ describe("deleting the remote source after a copy", () => {
       await expect(fs.readdir(path.dirname(link.targetPath))).resolves.toEqual(["A.mkv"]);
     });
 
+    it("stops at the first interrupted delete it gets no answer for, and never gives up on it for that", async () => {
+      const crashed: Awaited<ReturnType<typeof crashedDelete>>[] = [];
+      for (const name of ["A", "B"]) {
+        const one = await crashedDelete(name);
+        await ctx.jobs.terminate(one.jobId);
+        crashed.push(one);
+      }
+      // Running the second job gave the first source its name back.
+      await fs.rename(crashed[0]!.link.targetPath, crashed[0]!.asidePath);
+      const updatedAt = new Date(Date.now() - 2 * 3_600_000).toISOString();
+      await ctx.database.db.update(schema.copyOperations).set({ sourceDeletePending: true, updatedAt });
+      const lstat = fs.lstat.bind(fs) as (...args: unknown[]) => Promise<never>;
+      const asked: string[] = [];
+      vi.spyOn(fs, "lstat").mockImplementation(((...args: unknown[]) => {
+        if (!crashed.some(({ asidePath }) => asidePath === args[0])) return lstat(...args);
+        asked.push(String(args[0]));
+        return new Promise(() => undefined);
+      }) as never);
+      await expect(settleSourceDeletes(ctx.database.db, paths)).resolves.toBe(0);
+      expect(asked).toHaveLength(1);
+      for (const { jobId } of crashed) await expect(isPending(jobId)).resolves.toBe(true);
+      vi.restoreAllMocks();
+      await expect(settleSourceDeletes(ctx.database.db, paths)).resolves.toBe(2);
+    });
+
     it("closes a copy that opened too late", async () => {
       const link = await scannedLink("A");
       const copy = path.join(paths.localDir, "movies/A/A.mkv");
@@ -429,6 +455,30 @@ describe("deleting the remote source after a copy", () => {
       await expect(exists(link.targetPath)).resolves.toBe(true);
     });
   });
+
+  it("runs new jobs while storage does not answer for an interrupted delete", async () => {
+    const { link, jobId: crashedId, asidePath } = await crashedDelete();
+    await ctx.jobs.terminate(crashedId);
+    const lstat = fs.lstat.bind(fs) as (...args: unknown[]) => Promise<never>;
+    let answer = () => undefined as void;
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    vi.spyOn(fs, "lstat").mockImplementation((async (...args: unknown[]) => {
+      if (args[0] === asidePath) await answered;
+      return lstat(...args);
+    }) as never);
+    const jobId = await ctx.jobs.startScan({ scanSymlinks: true, scanLocal: false, scanRemote: false });
+    const worker = new JobWorker(ctx.database.db, { workerId: "storage-mounts", pollIntervalMs: 10, logger: silentLogger, copyRunner: plainRunner });
+    const run = worker.start();
+    try {
+      await vi.waitFor(async () => expect((await ctx.jobs.getJob(jobId))?.finishedAt).toBeTruthy(), { timeout: 9_000, interval: 50 });
+      answer();
+      await vi.waitFor(() => expect(exists(link.targetPath)).resolves.toBe(true), { timeout: 5_000, interval: 50 });
+    } finally {
+      answer();
+      worker.stop();
+      await run;
+    }
+  }, 30_000);
 
   it("deletes the source after a restart when the worker stopped while it read the library", async () => {
     const link = await scannedLink("A");
