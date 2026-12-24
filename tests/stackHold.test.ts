@@ -8,7 +8,7 @@ import * as schema from "../src/server/db/schema";
 import { JobWorker } from "../src/server/jobs/jobRunner";
 import type { AuditCommandRunner } from "../src/server/lib/auditor";
 import { StackHelperError } from "../src/server/lib/stackHelper";
-import { clearStackHold, evaluateStackHold, helperSilentReason, holdReasonFromStatus, readStackHold, setStackHold, stackHoldLifetimeMs, StackHoldMonitor } from "../src/server/lib/stackHold";
+import { clearStackHold, evaluateStackHold, helperRefusedReason, helperSilentReason, holdReasonFromStatus, readStackHold, setStackHold, stackHoldLifetimeMs, StackHoldMonitor } from "../src/server/lib/stackHold";
 import { isStackHeldJobType } from "../src/shared/stacks";
 import { createTestDatabase, type TestDatabaseHandle } from "./testDb";
 import { FakeStackHelper, fakeStack } from "./stackFakes";
@@ -250,6 +250,12 @@ describe("stack hold", () => {
     expect(await evaluateStackHold(db, helper)).toEqual({ held: true, reason: helperSilentReason });
     helper.failWith = new StackHelperError("not_configured", "The stack helper is not set up");
     expect(await evaluateStackHold(db, helper)).toEqual({ held: false, reason: null });
+    // A helper that is there but refuses SRTL says nothing about the storage either.
+    for (const code of ["unauthorized", "unavailable", "secret_unreadable", "socket_denied"]) {
+      helper.failWith = new StackHelperError("not_configured", "The stack helper does not accept SRTL's secret", code);
+      expect(await evaluateStackHold(db, helper), code).toEqual({ held: true, reason: helperRefusedReason });
+      expect(await new StackHoldMonitor(db, helper).reason(), code).toBe(helperRefusedReason);
+    }
   });
 
   it("asks the helper at most once per interval and reports each change once", async () => {

@@ -74,11 +74,18 @@ export function holdReasonFromStatus(status: StackHelperStatus): string | null {
 }
 
 export const helperSilentReason = "The stack helper is not answering, so SRTL cannot tell whether its storage is up";
+export const helperRefusedReason = "SRTL cannot read the stack helper's status, so it cannot tell whether its storage is up";
+
+/** Why a failed status holds SRTL's file work, or null when no helper is set up. */
+function holdReasonFromError(error: unknown): string | null {
+  if (!(error instanceof StackHelperError) || error.problem !== "not_configured") return helperSilentReason;
+  return error.absent ? null : helperRefusedReason;
+}
 
 /**
  * Whether SRTL holds its scans, copies and purges now. Holds while its own record of a stack
  * action is current, while a required mount is down, while a stack it depends on is not up, and
- * while the installed helper does not answer. With no required mounts and the helper off or never
+ * while the installed helper does not answer or refuses SRTL's secret. With no required mounts and the helper off or never
  * set up, nothing is held.
  */
 export async function evaluateStackHold(
@@ -96,8 +103,8 @@ export async function evaluateStackHold(
     const reason = holdReasonFromStatus(await (status ?? (() => helper.status()))());
     return { held: reason !== null, reason };
   } catch (error) {
-    if (error instanceof StackHelperError && error.problem === "not_configured") return { held: false, reason: null };
-    return { held: true, reason: helperSilentReason };
+    const reason = holdReasonFromError(error);
+    return { held: reason !== null, reason };
   }
 }
 
@@ -182,8 +189,7 @@ export class StackHoldMonitor {
       try {
         return holdReasonFromStatus(await helper.status());
       } catch (error) {
-        if (error instanceof StackHelperError && error.problem === "not_configured") return null;
-        return helperSilentReason;
+        return holdReasonFromError(error);
       }
     })().then((reason) => {
       this.statusCache = { at: this.now(), reason };

@@ -13,7 +13,7 @@ import { createTestDatabase, type TestDatabaseHandle } from "./testDb";
 import { readSetupToken } from "./authHelpers";
 import { FakeStackHelper, fakeDefinition, fakeStack } from "./stackFakes";
 import { stackListChange } from "../src/server/routes/stackRoutes";
-import type { StackDefinitionInput, StackListSettings } from "../src/shared/stacks";
+import type { StackDefinitionInput, StackListSettings, StacksState } from "../src/shared/stacks";
 
 const packageVersion = (JSON.parse(await fs.readFile(path.join(import.meta.dirname, "..", "package.json"), "utf8")) as { version: string }).version;
 
@@ -385,7 +385,7 @@ describe("the stack list in Settings", () => {
     expect(response.statusCode).toBe(200);
     expect(response.headers["cache-control"]).toBe("no-store");
     const body = response.json() as StackListSettings;
-    expect(body).toMatchObject({ configured: true, problem: null, helper: { upToDate: true, version: "2.0.0", protocol: 2 } });
+    expect(body).toMatchObject({ configured: true, problem: null, helper: { upToDate: true, version: "2.1.0", protocol: 2 } });
     expect(body.list!.stacks.map((stack) => stack.name)).toEqual(["nas", "remote", "media", "srtl"]);
     expect(body.candidates!.candidates.filter((candidate) => !candidate.usedBy).map((candidate) => candidate.id)).toEqual(["compose:6e65770000000000", "systemd:mnt-backup.mount"]);
     expect(h.helper.changes()).toEqual([]);
@@ -447,6 +447,52 @@ describe("the stack list in Settings", () => {
     expect(unknown.json()).toMatchObject({ code: "unknown_source" });
   });
 
+  it("refuses a malformed URL check or port, and text a terminal would act on, before the helper is asked", async () => {
+    const h = await setup();
+    const { list } = (await call(h, "GET", "/api/stacks/list")).json() as StackListSettings;
+    const stacks = inputs(h);
+    for (const item of [
+      { ...stacks[2]!, url: "http://127.0.0.1:99999/" },
+      { ...stacks[2]!, url: "http://127.0.0.1:80a/health" },
+      { ...stacks[2]!, url: "http://[::1/health" },
+      { ...stacks[2]!, label: "a\u001b[2Jb" },
+      { ...stacks[2]!, mounts: [{ path: "/mnt/\u001b[2J", fstype: null, mountpoint: false, notEmpty: false }] },
+    ]) {
+      const response = await call(h, "PUT", "/api/stacks/list", { password, revision: list!.revision, stacks: [stacks[3]!, item] });
+      expect(response.statusCode, JSON.stringify(item)).toBe(400);
+    }
+    expect(h.helper.changes()).toEqual([]);
+  });
+
+  it("passes on why the helper refuses a folder or an update", async () => {
+    const h = await setup();
+    for (const code of ["unsafe_folder", "compose_mismatch"]) {
+      h.helper.onAct = () => { throw new StackHelperError("rejected", "/srv/stacks/media can be written by group users.", code); };
+      const response = await call(h, "POST", "/api/stacks/media/update", { password });
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({ code, error: "/srv/stacks/media can be written by group users." });
+    }
+  });
+
+  it("gives the command that takes the full secret away from the worker, once the helper is up to date", async () => {
+    const h = await setup();
+    const command = async () => ((await call(h, "GET", "/api/stacks")).json() as StacksState).helper!.secretCommand;
+    expect(await command()).toBeNull();
+    h.helper.workerSecret = "full";
+    expect(await command()).toBe("sudo srtl-stack-helper setup");
+    h.helper.helperVersion = "2.0.0";
+    expect(await command()).toBeNull();
+    h.helper.helperVersion = "2.1.0";
+    h.helper.workerSecret = "status";
+    expect(await command()).toBeNull();
+  });
+
+  it("holds file work, and says why, when the helper refuses SRTL's secret", async () => {
+    const h = await setup();
+    h.helper.failWith = new StackHelperError("not_configured", "The stack helper does not accept SRTL's secret.", "unauthorized");
+    expect((await call(h, "GET", "/api/stacks")).json()).toMatchObject({ configured: false, message: "The stack helper does not accept SRTL's secret.", hold: { held: true } });
+  });
+
   it("refuses a save made from an older read", async () => {
     const h = await setup();
     const response = await call(h, "PUT", "/api/stacks/list", { password, revision: "00000000000000ff", stacks: inputs(h) });
@@ -459,7 +505,7 @@ describe("the stack list in Settings", () => {
     h.helper.helperVersion = "1.2.0";
     h.helper.protocol = 1;
     const body = (await call(h, "GET", "/api/stacks/list")).json() as StackListSettings;
-    expect(body).toMatchObject({ configured: true, list: null, candidates: null, helper: { upToDate: false, version: "1.2.0", requiredVersion: "2.0.0" } });
+    expect(body).toMatchObject({ configured: true, list: null, candidates: null, helper: { upToDate: false, version: "1.2.0", requiredVersion: "2.1.0" } });
     // A 1.x helper cannot update itself: the installer of this release, run again, does it.
     expect(body.helper!.canUpdate).toBe(false);
     expect(body.helper!.updateCommand).toBe(`curl -fsSL https://github.com/ramphex/SRTL-Manager/releases/download/v${packageVersion}/install-stack-helper.sh | sudo sh`);

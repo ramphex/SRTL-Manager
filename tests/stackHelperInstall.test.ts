@@ -85,6 +85,7 @@ async function makeScratch(options: { override?: boolean; env?: string } = {}): 
     FAKE_DOCKER_CALLS: callsPath,
     SRTL_STACK_HELPER_ROOT: root,
     SRTL_STACK_HELPER_TEST_RELEASES: url,
+    SRTL_STACK_HELPER_TEST_TRUSTED: base,
     PYTHONDONTWRITEBYTECODE: "1"
   };
   delete env.SRTL_STACK_HELPER_CONFIG;
@@ -116,7 +117,8 @@ async function helperWithVersion(version: string): Promise<Buffer> {
 /** Async, so the release server in this process can answer while it runs. */
 function run(scratch: Scratch, command: string, args: string[]): Promise<{ code: number; output: string }> {
   return new Promise((resolve) => {
-    const child = spawn(command, args, { env: scratch.env, stdio: ["ignore", "pipe", "pipe"] });
+    // Detached: a session of its own has no terminal to ask on, as when a script runs the installer.
+    const child = spawn(command, args, { env: scratch.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
     let output = "";
     child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
     child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));
@@ -143,7 +145,7 @@ async function calls(scratch: Scratch): Promise<string[]> {
     .split("\n")
     .filter(Boolean)
     .map((line) => JSON.parse(line) as { args: string[]; cwd: string })
-    .filter((call) => !["is-active", "is-enabled", "show"].includes(call.args[1] ?? "") && call.args[1] !== "version")
+    .filter((call) => !["is-active", "is-enabled", "show"].includes(call.args[1] ?? "") && call.args[1] !== "version" && !["ps", "inspect"].includes(call.args[0]!))
     .map((call) => `${call.args.join(" ")}${call.args[0] === "compose" ? ` @${path.basename(call.cwd)}` : ""}`);
 }
 
@@ -215,7 +217,11 @@ describe.skipIf(!runnable)("installing srtl-stack-helper", () => {
     // SRTL: its own compose file untouched, a separate one for the helper, three lines in .env.
     expect(await fs.readFile(path.join(scratch.srtl, "docker-compose.yml"), "utf8")).toBe("services:\n  api: {}\n  worker: {}\n");
     const stacksCompose = await fs.readFile(path.join(scratch.srtl, "docker-compose.stacks.yml"), "utf8");
-    for (const service of ["api", "worker"]) expect(stacksCompose).toContain(`  ${service}:\n    volumes:\n      - ${scratch.root}/run/srtl-stack-helper:/run/srtl-stack-helper:ro\n      - ${secretFile}:/run/secrets/srtl-stack-helper:ro\n`);
+    const statusSecretFile = path.join(scratch.root, "etc/srtl-stack-helper/status-secret");
+    for (const [service, file] of [["api", secretFile], ["worker", statusSecretFile]]) expect(stacksCompose).toContain(`  ${service}:\n    volumes:\n      - ${scratch.root}/run/srtl-stack-helper:/run/srtl-stack-helper:ro\n      - ${file}:/run/secrets/srtl-stack-helper:ro\n`);
+    expect((await fs.stat(statusSecretFile)).mode & 0o777).toBe(0o640);
+    expect((await fs.readFile(statusSecretFile, "utf8")).trim().length).toBeGreaterThanOrEqual(32);
+    expect(await fs.readFile(statusSecretFile, "utf8")).not.toBe(await fs.readFile(secretFile, "utf8"));
     const env = await fs.readFile(path.join(scratch.srtl, ".env"), "utf8");
     expect(env.startsWith(originalEnv)).toBe(true);
     expect(env).toMatch(/^COMPOSE_FILE=docker-compose\.yml:docker-compose\.stacks\.yml$/m);
@@ -363,7 +369,7 @@ describe.skipIf(!runnable)("installing srtl-stack-helper", () => {
     const sbin = path.join(scratch.root, "usr/local/sbin/srtl-stack-helper");
     const original = await fs.readFile(sbin);
 
-    await publish(scratch, "0.1.8", await helperWithVersion("2.0.1"), `${"1".repeat(64)}  srtl-stack-helper\n`);
+    await publish(scratch, "0.1.8", await helperWithVersion("2.1.1"), `${"1".repeat(64)}  srtl-stack-helper\n`);
     const tampered = await installed(scratch, "self-update", "0.1.8");
     expect(tampered.code).toBe(1);
     expect(tampered.output).toContain("does not match the sha256");
@@ -378,17 +384,17 @@ describe.skipIf(!runnable)("installing srtl-stack-helper", () => {
     expect((await installed(scratch, "self-update", "../../etc")).code).toBe(1);
     expect((await installed(scratch, "self-update", "0.2.0")).output).toContain("is not published");
 
-    const newer = await helperWithVersion("2.0.1");
+    const newer = await helperWithVersion("2.1.1");
     await publish(scratch, release, newer);
     await fs.rm(scratch.callsPath, { force: true });
     const updated = await installed(scratch, "self-update", release);
     expect(updated.code, updated.output).toBe(0);
-    expect(updated.output).toContain("updated: 2.0.0 -> 2.0.1");
+    expect(updated.output).toContain("updated: 2.1.0 -> 2.1.1");
     expect(await fs.readFile(sbin)).toEqual(newer);
-    expect(await fs.readdir(path.join(scratch.root, "var/lib/srtl-stack-helper/backups"))).toContain("srtl-stack-helper-2.0.0");
+    expect(await fs.readdir(path.join(scratch.root, "var/lib/srtl-stack-helper/backups"))).toContain("srtl-stack-helper-2.1.0");
     // The fake reports the service as running after setup, so it is restarted onto the new file.
     expect(await calls(scratch)).toEqual(["systemctl restart srtl-stack-helper.service"]);
-    expect((await installed(scratch, "version")).output).toContain("srtl-stack-helper 2.0.1");
+    expect((await installed(scratch, "version")).output).toContain("srtl-stack-helper 2.1.1");
   });
 
   it("updates itself when SRTL asks over the socket, taking nothing from the request but a release version", async () => {
@@ -406,7 +412,7 @@ describe.skipIf(!runnable)("installing srtl-stack-helper", () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     const client = new SocketStackHelper({ socketPath: path.join(scratch.root, "run/srtl-stack-helper/helper.sock"), secretFile: path.join(scratch.root, "etc/srtl-stack-helper/secret") }, 30_000);
-    expect(await client.status()).toMatchObject({ helperVersion: "2.0.0", protocol: 2 });
+    expect(await client.status()).toMatchObject({ helperVersion: "2.1.0", protocol: 2 });
 
     // Only a release version, only on protocol 2, and nothing besides it.
     const secret = (await fs.readFile(path.join(scratch.root, "etc/srtl-stack-helper/secret"), "utf8")).trim();
@@ -426,11 +432,11 @@ describe.skipIf(!runnable)("installing srtl-stack-helper", () => {
     // Not published: nothing changes.
     await expect(client.updateHelper("0.2.0")).rejects.toMatchObject({ code: "not_published" });
     expect(await fs.readFile(sbin)).toEqual(await fs.readFile(helperPath));
-    const newer = await helperWithVersion("2.0.1");
+    const newer = await helperWithVersion("2.1.1");
     await publish(scratch, release, newer);
     await fs.rm(scratch.callsPath, { force: true });
     const result = await client.updateHelper(release);
-    expect(result).toEqual({ from: "2.0.0", to: "2.0.1", protocol: 2, updated: true, restarting: true });
+    expect(result).toEqual({ from: "2.1.0", to: "2.1.1", protocol: 2, updated: true, restarting: true });
     expect(await fs.readFile(sbin)).toEqual(newer);
     // systemd restarts it onto the new file, a moment after the answer.
     const restartBy = Date.now() + 5_000;
@@ -439,4 +445,140 @@ describe.skipIf(!runnable)("installing srtl-stack-helper", () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }, 30_000);
+
+  it("moves an install from helper 2.0 to a status-only secret for the worker, with one command and no lost settings", async () => {
+    const scratch = await makeScratch();
+    const etc = path.join(scratch.root, "etc/srtl-stack-helper");
+    const stacksCompose = path.join(scratch.srtl, "docker-compose.stacks.yml");
+    expect((await run(scratch, "sh", [installerPath, "--helper-file", helperPath, "--srtl-dir", scratch.srtl])).code).toBe(0);
+    // As 2.0.0 left it: one secret, mounted into both services, and no folders chosen.
+    await fs.rm(path.join(etc, "status-secret"));
+    await fs.writeFile(stacksCompose, (await fs.readFile(stacksCompose, "utf8")).replaceAll("/status-secret:", "/secret:"));
+    const config = (await fs.readFile(path.join(etc, "config.toml"), "utf8")).replace(/^allowed_roots = .*$/m, "allowed_roots = []");
+    await fs.writeFile(path.join(etc, "config.toml"), config);
+    const secretBefore = await fs.readFile(path.join(etc, "secret"), "utf8");
+    const envBefore = await fs.readFile(path.join(scratch.srtl, ".env"), "utf8");
+    await fs.rm(scratch.callsPath);
+
+    // SRTL's folder comes from the record of the first setup.
+    const moved = await installed(scratch, "setup");
+    expect(moved.code, moved.output).toBe(0);
+    const compose = await fs.readFile(stacksCompose, "utf8");
+    expect(compose).toMatch(new RegExp(`  api:\\n(?:.*\\n){2}      - ${etc}/secret:`));
+    expect(compose).toMatch(new RegExp(`  worker:\\n(?:.*\\n){2}      - ${etc}/status-secret:`));
+    expect(await fs.readFile(path.join(etc, "secret"), "utf8")).toBe(secretBefore);
+    expect(await fs.readFile(path.join(scratch.srtl, ".env"), "utf8")).toBe(envBefore);
+    expect(await calls(scratch)).toContain("compose up -d @srtl");
+    // The folders stay as they were, and the output says how to limit them.
+    expect(await fs.readFile(path.join(etc, "config.toml"), "utf8")).toBe(config);
+    expect(moved.output).toContain(`setup --allowed-roots ${scratch.base}`);
+  });
+
+  it("applies SRTL's compose file again while the worker still runs with the full secret", async () => {
+    const scratch = await makeScratch();
+    expect((await run(scratch, "sh", [installerPath, "--helper-file", helperPath, "--srtl-dir", scratch.srtl, "--no-restart"])).code).toBe(0);
+    const state = JSON.parse(await fs.readFile(scratch.statePath, "utf8")) as { stacks: Record<string, { containers: unknown[] }> };
+    state.stacks[scratch.srtl]!.containers = ["api", "worker"].map((service) => ({ id: service, service, name: `srtl-${service}-1`, status: "running", sources: [path.join(scratch.root, "etc/srtl-stack-helper/secret")] }));
+    await fs.writeFile(scratch.statePath, JSON.stringify(state));
+    await fs.rm(scratch.callsPath, { force: true });
+    const again = await installed(scratch, "setup");
+    expect(again.code, again.output).toBe(0);
+    expect(await calls(scratch)).toContain("compose up -d @srtl");
+  });
+
+  it.each(["sh", "dash"].filter((shell) => spawnSync(shell, ["-c", "true"]).status === 0))("installs from SRTL's folder with nothing passed and no terminal, under %s", async (shell) => {
+    const scratch = await makeScratch();
+    const result = await run(scratch, "sh", ["-c", `cd "${scratch.srtl}" && ${shell} "${installerPath}" --helper-file "${helperPath}" --no-restart`]);
+    expect(result.code, result.output).toBe(0);
+    expect(await exists(path.join(scratch.srtl, "docker-compose.stacks.yml"))).toBe(true);
+  });
+
+  it("limits Compose projects to folders: a default without a terminal, a flag, or an answer", async () => {
+    const roots = async (scratch: Scratch) => /^allowed_roots = (.*)$/m.exec(await fs.readFile(path.join(scratch.root, "etc/srtl-stack-helper/config.toml"), "utf8"))?.[1];
+    // No terminal: the folder SRTL's own folder is in.
+    const plain = await makeScratch();
+    expect((await run(plain, "sh", [installerPath, "--helper-file", helperPath, "--srtl-dir", plain.srtl, "--no-restart"])).code).toBe(0);
+    expect(await roots(plain)).toBe(JSON.stringify([plain.base]));
+
+    // A flag: SRTL's folder is added when it is elsewhere. On an installed helper it changes that one line.
+    const apps = path.join(plain.base, "apps");
+    await fs.mkdir(apps);
+    const configPath = path.join(plain.root, "etc/srtl-stack-helper/config.toml");
+    await fs.appendFile(configPath, "poll = 7\n");
+    const before = await fs.readFile(configPath, "utf8");
+    await fs.rm(plain.callsPath, { force: true });
+    const flagged = await run(plain, "sh", [installerPath, "--helper-file", helperPath, "--srtl-dir", plain.srtl, "--no-restart", "--allowed-roots", apps]);
+    expect(flagged.code, flagged.output).toBe(0);
+    expect(await fs.readFile(configPath, "utf8")).toBe(before.replace(/^allowed_roots = .*$/m, `allowed_roots = ["${apps}", "${plain.srtl}"]`));
+    expect(await calls(plain)).toContain("systemctl restart srtl-stack-helper.service");
+    for (const bad of ["relative", path.join(plain.base, "nope"), ","]) {
+      const refused = await installed(plain, "setup", "--no-restart", "--allowed-roots", bad);
+      expect(refused.code, bad).toBe(1);
+    }
+
+    // A terminal: it asks, and takes the answer.
+    const asked = await makeScratch();
+    const answerDir = path.join(asked.base, "compose");
+    await fs.mkdir(answerDir);
+    const terminal = `import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[2], sys.argv[2:])
+seen = b""
+sent = False
+while True:
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    seen += data
+    if not sent and b"SRTL may manage" in seen:
+        os.write(fd, sys.argv[1].encode() + b"\\n")
+        sent = True
+sys.stdout.buffer.write(seen)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))`;
+    const answered = await run(asked, "python3", ["-c", terminal, answerDir, "sh", installerPath, "--helper-file", helperPath, "--srtl-dir", asked.srtl, "--no-restart"]);
+    expect(answered.code, answered.output).toBe(0);
+    expect(answered.output).toContain(`separated by commas [${asked.base}]`);
+    expect(await roots(asked)).toBe(`["${answerDir}", "${asked.srtl}"]`);
+  });
+
+  it("never leaves a copy of .env that others can read, not even for a moment", async () => {
+    const scratch = await makeScratch();
+    // The group may read .env itself; the backups are root's alone.
+    await fs.chmod(path.join(scratch.srtl, ".env"), 0o640);
+    // Looks at every other file made from .env each time Python opens, renames or changes the mode of anything.
+    const watch = `import os, runpy, sys
+folder, script = sys.argv[1], sys.argv[2]
+sys.argv = sys.argv[2:]
+busy = False
+def hook(event, _args):
+    global busy
+    if busy or event not in ("open", "os.chmod", "os.chown", "os.rename", "os.utime", "os.setxattr", "shutil.copymode", "shutil.copystat"):
+        return
+    busy = True
+    try:
+        for name in os.listdir(folder):
+            if ".env" in name and name != ".env":
+                mode = os.stat(os.path.join(folder, name)).st_mode & 0o777
+                if mode & 0o077 and not (name.endswith(".tmp") and mode == 0o640):
+                    sys.__stdout__.write(f"READABLE {name} {mode:o}\\n")
+    finally:
+        busy = False
+sys.addaudithook(hook)
+os.umask(0o022)
+runpy.run_path(script, run_name="__main__")`;
+    const watched = (...args: string[]) => run(scratch, "python3", ["-c", watch, scratch.srtl, helperPath, ...args]);
+    const installedNow = await watched("setup", "--srtl-dir", scratch.srtl, "--no-restart");
+    expect(installedNow.code, installedNow.output).toBe(0);
+    const removed = await watched("uninstall", "--yes", "--no-restart");
+    expect(removed.code, removed.output).toBe(0);
+    expect(installedNow.output + removed.output).not.toContain("READABLE");
+    const copies = (await fs.readdir(scratch.srtl)).filter((name) => name.startsWith(".env."));
+    expect(copies).toHaveLength(2);
+    for (const copy of copies) expect((await fs.stat(path.join(scratch.srtl, copy))).mode & 0o777).toBe(0o600);
+    expect((await fs.stat(path.join(scratch.srtl, ".env"))).mode & 0o777).toBe(0o640);
+  });
 });

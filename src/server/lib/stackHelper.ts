@@ -17,11 +17,19 @@ export class StackHelperError extends Error {
   constructor(
     readonly problem: StackHelperProblem,
     message: string,
-    /** The helper's own error code when it refused the request. */
+    /**
+     * The helper's own error code when it refused the request, or what keeps SRTL from asking a helper that is
+     * there. Null with "not_configured" means no helper is set up.
+     */
     readonly code: string | null = null
   ) {
     super(message);
     this.name = "StackHelperError";
+  }
+
+  /** No helper is set up for this SRTL, as opposed to one SRTL cannot talk to. */
+  get absent(): boolean {
+    return this.problem === "not_configured" && this.code === null;
   }
 }
 
@@ -139,19 +147,20 @@ export class SocketStackHelper implements StackHelper {
     try {
       secret = (await fs.readFile(this.settings.secretFile, "utf8")).trim();
     } catch {
-      throw new StackHelperError("not_configured", "The stack helper's secret file cannot be read.");
+      throw new StackHelperError("not_configured", "The stack helper's secret file cannot be read.", "secret_unreadable");
     }
-    if (secret.length < minimumSecretLength) throw new StackHelperError("not_configured", "The stack helper's secret file is too short.");
+    if (secret.length < minimumSecretLength) throw new StackHelperError("not_configured", "The stack helper's secret file is too short.", "secret_unreadable");
     return secret;
   }
 
   private async call<T>(request: HelperRequest, timeoutMs = this.timeoutMs): Promise<T> {
-    const secret = await this.secret();
+    // The socket first: without one there is no helper, whatever the secret file says.
     try {
       await fs.stat(this.settings.socketPath);
     } catch {
       throw new StackHelperError("not_configured", "The stack helper's socket is not there. Install the helper on the host and mount its folder into this container.");
     }
+    const secret = await this.secret();
     const line = await exchange(this.settings.socketPath, `${JSON.stringify({ v: protocol2Actions.has(request.action) ? 2 : 1, secret, ...request })}\n`, timeoutMs);
     let body: unknown;
     try {
@@ -206,7 +215,8 @@ function exchange(socketPath: string, payload: string, timeoutMs: number): Promi
       finish(
         new StackHelperError(
           denied ? "not_configured" : "unreachable",
-          denied ? "SRTL may not open the stack helper's socket. Check the socket group matches SRTL_GID." : refused ? "The stack helper is not running." : "The stack helper could not be reached."
+          denied ? "SRTL may not open the stack helper's socket. Check the socket group matches SRTL_GID." : refused ? "The stack helper is not running." : "The stack helper could not be reached.",
+          denied ? "socket_denied" : null
         )
       );
     });
