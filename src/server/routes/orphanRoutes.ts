@@ -5,6 +5,7 @@ import { getJsonSetting, type Db } from "../db/database";
 import { recordActionAudit } from "../lib/actionAudit";
 import type { JobRunner } from "../jobs/jobRunner";
 import { listHeldOrphans, listOrphanReview } from "../jobs/orphanPurge";
+import { bodyIdSchema } from "../requestIds";
 
 const rootTypeSchema = z.enum(["local", "remote"]);
 
@@ -19,8 +20,8 @@ export function registerOrphanRoutes(app: FastifyInstance, db: Db, jobs: JobRunn
     const body = z
       .object({
         rootType: rootTypeSchema,
-        storageFileIds: z.array(z.number().int().positive()).max(50_000).default([]),
-        folderIds: z.array(z.number().int().positive()).max(50_000).default([]),
+        storageFileIds: z.array(bodyIdSchema).max(50_000).default([]),
+        folderIds: z.array(bodyIdSchema).max(50_000).default([]),
         mode: z.enum(["hold", "delete"]),
         // Opts in to orphans whose only protection is a change in the last 24 hours.
         includeRecent: z.boolean().default(false)
@@ -40,7 +41,7 @@ export function registerOrphanRoutes(app: FastifyInstance, db: Db, jobs: JobRunn
   app.get("/api/orphans/held", async () => listHeldOrphans(db));
 
   app.post("/api/orphans/held/restore", async (request) => {
-    const body = z.object({ operationIds: z.array(z.number().int().positive()).min(1).max(5_000) }).parse(request.body);
+    const body = z.object({ operationIds: z.array(bodyIdSchema).min(1).max(5_000) }).parse(request.body);
     const operationIds = [...new Set(body.operationIds)];
     // The API cannot write to storage; the worker restores the files as a job.
     const jobId = await jobs.startHeldRestore(operationIds);

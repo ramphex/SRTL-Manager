@@ -16,8 +16,9 @@ import {
 } from "../lib/brokenLinks";
 import type { JobRunner } from "../jobs/jobRunner";
 import { arrDiskCheckState, requestRescansForArrMismatches } from "../lib/arrDiskCheck";
+import { bodyIdSchema, idParamsSchema } from "../requestIds";
 
-const idList = z.array(z.number().int().positive()).min(1).max(50_000);
+const idList = z.array(bodyIdSchema).min(1).max(50_000);
 
 export function registerBrokenLinkRoutes(app: FastifyInstance, db: Db, jobs: JobRunner): void {
   app.get("/api/broken-links", async () => listBrokenLinkReview(db));
@@ -25,7 +26,7 @@ export function registerBrokenLinkRoutes(app: FastifyInstance, db: Db, jobs: Job
   app.get("/api/broken-links/removed", async () => listRemovedBrokenLinks(db));
 
   app.get("/api/broken-links/jobs/:id", async (request) => {
-    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const params = idParamsSchema.parse(request.params);
     return brokenLinkCleanupResults(db, params.id);
   });
 

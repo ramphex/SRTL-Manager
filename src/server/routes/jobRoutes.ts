@@ -7,6 +7,7 @@ import { detailHiddenJobTypes, emptyEventPage, isRestrictedRequest, jobDetailsHi
 import { requestHasPermission, requirePermission } from "../routeAccess";
 import { requireCopyPermissions } from "./libraryRoutes";
 import { listPurgeJobItems } from "../jobs/orphanPurge";
+import { bodyIdSchema, idCursorSchema, idParamsSchema, idSchema } from "../requestIds";
 import { jobStoppableWithoutDeleting } from "../../shared/permissions";
 import { jobPageSize, maxJobPageSize, maxJobSearchLength } from "../../shared/jobLabels";
 import type { CopyRetryStarted, JobEventRecord, JobPage } from "../../shared/types";
@@ -19,7 +20,7 @@ export function registerJobRoutes(app: FastifyInstance, jobs: JobRunner, db: Db)
     return job !== null && jobDetailsHidden(job.type);
   };
   const terminateJob = async (request: FastifyRequest, reply: FastifyReply) => {
-    const params = z.object({ id: z.coerce.number() }).parse(request.params);
+    const params = idParamsSchema.parse(request.params);
     if (!requestHasPermission(request, "library.delete")) {
       const job = await jobs.getJob(params.id);
       if (job && !jobStoppableWithoutDeleting(job)) requirePermission(request, "library.delete", "You can only stop scans, audits and copies to local.");
@@ -63,14 +64,14 @@ export function registerJobRoutes(app: FastifyInstance, jobs: JobRunner, db: Db)
   });
 
   app.get("/api/jobs/:id", async (request, reply) => {
-    const params = z.object({ id: z.coerce.number() }).parse(request.params);
+    const params = idParamsSchema.parse(request.params);
     const row = await jobs.getJob(params.id);
     if (!row) return reply.code(404).send({ error: "Job not found" });
     return isRestrictedRequest(request) ? restrictedJob(row) : row;
   });
 
   app.get("/api/jobs/:id/copy-failures", async (request, reply) => {
-    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const params = idParamsSchema.parse(request.params);
     const job = await jobs.getJob(params.id);
     if (!job) return reply.code(404).send({ error: "Copy job not found" });
     if (job.type !== "copy") return reply.code(400).send({ error: "Failed symlinks can only be reviewed for copy jobs" });
@@ -78,7 +79,7 @@ export function registerJobRoutes(app: FastifyInstance, jobs: JobRunner, db: Db)
   });
 
   app.get("/api/jobs/:id/purge-items", async (request, reply) => {
-    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const params = idParamsSchema.parse(request.params);
     const query = z
       .object({
         outcome: z.enum(["failed", "held", "came_back", "keeps_coming_back", "resurfaced"]).default("failed"),
@@ -93,8 +94,8 @@ export function registerJobRoutes(app: FastifyInstance, jobs: JobRunner, db: Db)
   });
 
   app.post("/api/jobs/:id/copy-failures/remove-symlinks", async (request, reply) => {
-    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
-    const body = z.object({ mediaLinkIds: z.array(z.number().int().positive()).min(1).max(10_000), rescan: z.boolean().default(false) }).parse(request.body);
+    const params = idParamsSchema.parse(request.params);
+    const body = z.object({ mediaLinkIds: z.array(bodyIdSchema).min(1).max(10_000), rescan: z.boolean().default(false) }).parse(request.body);
     const job = await jobs.getJob(params.id);
     if (!job) return reply.code(404).send({ error: "Copy job not found" });
     if (job.type !== "copy") return reply.code(400).send({ error: "Failed symlinks can only be removed for copy jobs" });
@@ -102,7 +103,7 @@ export function registerJobRoutes(app: FastifyInstance, jobs: JobRunner, db: Db)
   });
 
   app.get("/api/jobs/:id/copy-retry", async (request, reply) => {
-    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const params = idParamsSchema.parse(request.params);
     const job = await jobs.getJob(params.id);
     if (!job) return reply.code(404).send({ error: "Copy job not found" });
     const plan = await jobs.copyRetryPlan(params.id);
@@ -111,7 +112,7 @@ export function registerJobRoutes(app: FastifyInstance, jobs: JobRunner, db: Db)
   });
 
   app.post("/api/jobs/:id/copy-retry", async (request, reply) => {
-    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const params = idParamsSchema.parse(request.params);
     const body = z.object({ replaceExisting: z.boolean().optional(), deleteRemoteSources: z.boolean().optional() }).parse(request.body ?? {});
     const job = await jobs.getJob(params.id);
     if (!job) return reply.code(404).send({ error: "Copy job not found" });
@@ -153,12 +154,12 @@ export function registerJobRoutes(app: FastifyInstance, jobs: JobRunner, db: Db)
   app.post("/api/job-reconciliation/recheck", async () => jobs.recheckCopyReconciliation());
 
   app.get("/api/job-reconciliation/:id/discard-partial-copy", async (request) => {
-    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const params = idParamsSchema.parse(request.params);
     return jobs.previewPartialCopyDiscard(params.id);
   });
 
   app.post("/api/job-reconciliation/:id/discard-partial-copy", async (request) => {
-    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const params = idParamsSchema.parse(request.params);
     const body = z.object({ tempPath: z.string().min(1), tempSizeBytes: z.number().int().min(0) }).parse(request.body);
     // The API cannot write to storage; the worker discards the file as a job.
     const queued = await jobs.startPartialCopyDiscard(params.id, body);
@@ -177,17 +178,17 @@ export function registerJobRoutes(app: FastifyInstance, jobs: JobRunner, db: Db)
   app.post("/api/jobs/:id/cancel", terminateJob);
 
   app.get("/api/jobs/:id/events", async (request) => {
-    const params = z.object({ id: z.coerce.number() }).parse(request.params);
-    const query = z.object({ afterId: z.coerce.number().int().min(0).default(0), limit: z.coerce.number().int().min(1).max(500).default(100) }).parse(request.query);
+    const params = idParamsSchema.parse(request.params);
+    const query = z.object({ afterId: idCursorSchema.default(0), limit: z.coerce.number().int().min(1).max(500).default(100) }).parse(request.query);
     if (await hiddenFrom(request, params.id)) return [] as JobEventRecord[];
     return jobs.listEvents(params.id, query.afterId, query.limit);
   });
 
   app.get("/api/jobs/:id/events/page", async (request) => {
-    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const params = idParamsSchema.parse(request.params);
     const query = z
       .object({
-        beforeId: z.coerce.number().int().positive().optional(),
+        beforeId: idSchema.optional(),
         limit: z.coerce.number().int().min(1).max(500).default(100)
       })
       .parse(request.query);
