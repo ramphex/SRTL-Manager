@@ -99,6 +99,8 @@ export interface JoinedUser {
   removedBy: string | null;
   removalReason: "manual" | "expired" | null;
   watchSyncPairId: number | null;
+  /** The join did not finish and SRTL is still undoing it on at least one server. */
+  joinFailed: boolean;
   accounts: JoinedAccount[];
 }
 

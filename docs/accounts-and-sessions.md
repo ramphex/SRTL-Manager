@@ -65,7 +65,7 @@ The server enforces this on every request. Controls a role cannot use are also h
 
 - **Adding an account** sets a temporary password, typed or generated, which you share with the person privately. The usual password rule applies. The temporary password opens nothing except the screen that replaces it, at first sign-in.
 - **Who you can manage.** The owner manages admins and moderators. Admins manage moderators. Nobody can change their own role or manage an account at or above their own level, apart from the owner managing admins.
-- **Disable** blocks sign-in and ends the person's sessions, and **Enable** lets them back in. **Delete** removes the account for good; what it did stays in the logs.
+- **Disable** blocks sign-in, ends the person's sessions and revokes the [invite links](invitations.md) they made. **Enable** lets them back in, but does not bring the links back. **Delete** does the same and removes the account for good; what it did stays in the logs.
 - **Reset password** sets a new temporary password and ends the person's sessions.
 - **Changing a role** applies to the person's next request, with no need to sign in again. A Now Playing stream they have open closes and reconnects with the new role.
 - **Your own password** is under **Settings > User settings**, on every role. Display preferences there are your own too.
@@ -84,6 +84,7 @@ The owner cannot be disabled, deleted or demoted any other way. The database enf
 - After 5 failed attempts for one username, from any address, that username is locked for 30 seconds. Each further failure doubles the lock, up to 15 minutes. After 20 failed attempts from one address, that address is locked for 1 minute, doubling up to 1 hour. A successful sign-in clears both. Locked attempts get "Too many sign-in attempts. Try again later." Restarting the API also clears lockouts.
 - On top of that, each address may try to sign in 5 times a minute and change account settings 5 times a minute.
 - Two passwords are checked at a time, one per address. When both checks are busy, a sign-in waits up to 5 seconds before it gets "busy, try again".
+- Actions that ask for your password again (changing your username or password, transferring ownership, managing stacks) share one count. After 5 wrong passwords the prompt is locked for 30 seconds, doubling up to 15 minutes, and it opens again by itself. You stay signed in and everything else keeps working. The lock is for that browser's sign-in only.
 - New and changed passwords need at least 12 characters. A shorter password set before this rule keeps working until you change it.
 - Passwords are stored as scrypt hashes with their cost parameters recorded. A password stored with older, weaker parameters is upgraded the next time you sign in with it.
 
@@ -103,7 +104,7 @@ Each browser you sign in with has its own session.
 
 - successful and failed sign-ins and lockouts,
 - setup, including rejected setup attempts,
-- password and username changes, and wrong current passwords when changing them,
+- password and username changes, wrong passwords when SRTL asks for yours again, and that prompt being locked,
 - sign-outs and sessions ended from the Sessions list,
 - account changes: accounts created, disabled, enabled or deleted, role changes, password resets and ownership transfers, each with who did it and to which account,
 - removed media servers and stopped Now Playing streams.

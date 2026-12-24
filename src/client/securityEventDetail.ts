@@ -8,6 +8,7 @@ export function eventDetail(event: SecurityEventRecord): string | null {
   const details = event.details;
   switch (event.event) {
     case "login_locked":
+    case "reauthentication_locked":
       return typeof details.retryAfterSeconds === "number" ? `Locked for ${plural(details.retryAfterSeconds, "second")}` : null;
     case "login_succeeded":
       return details.passwordRehashed ? "Password hash upgraded" : null;

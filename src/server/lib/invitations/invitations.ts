@@ -27,16 +27,25 @@ import * as schema from "../../db/schema";
 import { AppError, publicErrorMessage } from "../../errors";
 import { loadMediaServers, mediaServerClientIdentifier, mediaServerIdSchema, type MediaServerRecord } from "../mediaServers";
 import { PlexTvClient } from "../plexClient";
+import { withPublishedFields } from "../restrictedView";
 import { openSecret, sealSecret, secretPurposes } from "../secretBox";
 import { hashMatches, isCodeShaped, newInviteCode, newTicket, secretHash } from "./codes";
+import { finishFailedJoins, GrantStep, isJoining, isUndoing, joiningRef, retryUndo, undoFailedJoin, type JoinLog } from "./failedJoins";
 import { inviteProviders, JoinRefused, type GrantedAccount, type JoinIdentity } from "./providers";
 
 const settingKey = "invitations";
 const dayMs = 24 * 60 * 60_000;
 /** A server that refused to remove access is asked again after this long. */
 export const removalRetryMs = 60 * 60_000;
-/** Plex sign-ins one invite may have waiting at a time. */
-const pendingSignInsPerInvite = 20;
+/**
+ * Plex sign-ins one invite keeps at a time. Past this, the oldest nobody approved makes room for the next, so
+ * abandoned ones never stop anyone joining. One client address cannot reach it within the time a sign-in is kept.
+ */
+export const pendingSignInsPerInvite = 500;
+/** How long an approved sign-in waits for the person to press Join. */
+const approvedSignInMs = 15 * 60_000;
+/** One join at a time takes its place in the records, so two cannot claim one username or Plex account. */
+const joinLockKey = 7_302_119;
 
 export const defaultGetStarted = "";
 
@@ -97,7 +106,7 @@ export async function listInviteLibraries(db: Db, serverId: string): Promise<Inv
   return inviteProviders[server.kind].libraries({ server, clientIdentifier: await mediaServerClientIdentifier(db) });
 }
 
-export async function createInvite(db: Db, input: InviteCreateInput, actor: string | null): Promise<InviteRecord> {
+export async function createInvite(db: Db, input: InviteCreateInput, actorId: number): Promise<InviteRecord> {
   const draft = inviteCreateSchema.parse(input);
   const servers = await inviteServerRecords(db);
   const grants: StoredGrant[] = [];
@@ -116,18 +125,25 @@ export async function createInvite(db: Db, input: InviteCreateInput, actor: stri
   }
   const code = newInviteCode();
   const createdAt = nowIso();
-  const [row] = await db.insert(schema.invites).values({
-    codeHash: secretHash(code),
-    code: sealSecret(code, secretPurposes.inviteCode),
-    label: draft.label || null,
-    grants: JSON.stringify(grants),
-    maxUses: draft.maxUses,
-    expiresAt: draft.validDays === null ? null : new Date(Date.now() + draft.validDays * dayMs).toISOString(),
-    accountDays: draft.accountDays,
-    createdAt,
-    createdBy: actor
-  }).returning();
-  return toInviteRecord(row!, servers);
+  const row = await db.transaction(async (transaction) => {
+    // Read again, and held until the invite is stored: disabling the account waits for this, then stops the invite too.
+    const [actor] = await transaction.select({ username: schema.adminUsers.username }).from(schema.adminUsers)
+      .where(and(eq(schema.adminUsers.id, actorId), isNull(schema.adminUsers.disabledAt))).for("share").limit(1);
+    if (!actor) throw new AppError("You do not have permission to do that.", 403);
+    const [inserted] = await transaction.insert(schema.invites).values({
+      codeHash: secretHash(code),
+      code: sealSecret(code, secretPurposes.inviteCode),
+      label: draft.label || null,
+      grants: JSON.stringify(grants),
+      maxUses: draft.maxUses,
+      expiresAt: draft.validDays === null ? null : new Date(Date.now() + draft.validDays * dayMs).toISOString(),
+      accountDays: draft.accountDays,
+      createdAt,
+      createdBy: actor.username
+    }).returning();
+    return inserted!;
+  });
+  return toInviteRecord(row, servers);
 }
 
 export async function revokeInvite(db: Db, inviteId: number, actor: string | null): Promise<InviteRecord> {
@@ -162,6 +178,7 @@ function toInviteRecord(row: InviteRow, servers: MediaServerRecord[]): InviteRec
 
 function toJoinedUser(user: UserRow, accounts: AccountRow[], servers: MediaServerRecord[], invites: InviteRow[]): JoinedUser {
   return {
+    joinFailed: isUndoing(accounts.filter((account) => account.userId === user.id)),
     id: user.id, name: user.name, inviteId: user.inviteId, inviteLabel: invites.find((invite) => invite.id === user.inviteId)?.label ?? null,
     joinedAt: user.joinedAt, expiresAt: user.expiresAt, removedAt: user.removedAt, removedBy: user.removedBy,
     removalReason: user.removalReason === "manual" || user.removalReason === "expired" ? user.removalReason : null,
@@ -193,13 +210,15 @@ export async function getInvitationsState(db: Db, options: { joinOrigin: string 
   const users = await db.select().from(schema.inviteUsers).orderBy(desc(schema.inviteUsers.id));
   const accounts = users.length ? await db.select().from(schema.inviteUserAccounts).where(inArray(schema.inviteUserAccounts.userId, users.map((user) => user.id))).orderBy(asc(schema.inviteUserAccounts.kind)) : [];
   const publicServers: InviteServer[] = servers.map((server) => ({ id: server.id, name: server.name, kind: server.kind, ready: isReady(server) }));
-  return {
+  // The join page gives both to anyone with a link.
+  return withPublishedFields({
     invites: invites.map((row) => toInviteRecord(row, servers)),
-    users: users.map((user) => toJoinedUser(user, accounts, servers, invites)),
+    // Someone in the middle of joining is listed once they have.
+    users: users.filter((user) => !isJoining(accounts.filter((account) => account.userId === user.id))).map((user) => toJoinedUser(user, accounts, servers, invites)),
     servers: publicServers,
     getStarted: await getGetStarted(db),
     joinOrigin: options.joinOrigin
-  };
+  }, ["getStarted", "joinOrigin"]);
 }
 
 // --- Public join side ---
@@ -235,9 +254,10 @@ export async function startJoinPlexSignIn(db: Db, code: unknown): Promise<JoinPl
   if (!invite.grants.some((grant) => grant.server.kind === "plex")) throw new InviteInvalid();
   const now = nowIso();
   await db.delete(schema.invitePlexSignIns).where(lte(schema.invitePlexSignIns.expiresAt, now));
-  const waiting = await db.select({ ticketHash: schema.invitePlexSignIns.ticketHash }).from(schema.invitePlexSignIns)
-    .where(eq(schema.invitePlexSignIns.inviteId, invite.row.id)).limit(pendingSignInsPerInvite);
-  if (waiting.length >= pendingSignInsPerInvite) throw new JoinRefused("Too many sign-ins are waiting for this invite. Try again in a few minutes.", 429);
+  const abandoned = await db.select({ ticketHash: schema.invitePlexSignIns.ticketHash }).from(schema.invitePlexSignIns)
+    .where(and(eq(schema.invitePlexSignIns.inviteId, invite.row.id), isNull(schema.invitePlexSignIns.accountToken)))
+    .orderBy(desc(schema.invitePlexSignIns.createdAt)).offset(pendingSignInsPerInvite - 1);
+  if (abandoned.length) await db.delete(schema.invitePlexSignIns).where(inArray(schema.invitePlexSignIns.ticketHash, abandoned.map((row) => row.ticketHash)));
   const plexTv = new PlexTvClient(await mediaServerClientIdentifier(db));
   const pin = await plexTv.createPin();
   const ticket = newTicket();
@@ -276,7 +296,8 @@ export async function checkJoinPlexSignIn(db: Db, code: unknown, ticket: unknown
   }
   const account = await plexTv.account(pin.authToken);
   await db.update(schema.invitePlexSignIns).set({
-    accountToken: sealSecret(pin.authToken, secretPurposes.invitePlexToken), accountId: account.id, accountName: account.username, accountEmail: account.email
+    accountToken: sealSecret(pin.authToken, secretPurposes.invitePlexToken), accountId: account.id, accountName: account.username, accountEmail: account.email,
+    expiresAt: new Date(Date.now() + approvedSignInMs).toISOString()
   }).where(eq(schema.invitePlexSignIns.ticketHash, row.ticketHash));
   return { status: "authorized", username: account.username };
 }
@@ -289,11 +310,73 @@ export const joinRequestSchema = z.object({
   }).optional()
 });
 
-export interface JoinLog {
-  error(detail: Record<string, unknown>, message: string): void;
+const joinFailed = "Your account could not be set up right now. Try again later.";
+
+type SignInRow = typeof schema.invitePlexSignIns.$inferSelect;
+
+/**
+ * Refuses someone whose access through this link was removed or has run out: the same Plex account, or the same
+ * Jellyfin username. Also refuses an account another join is setting up, or one that is still being undone.
+ */
+async function refuseKnownAccounts(db: Db, invite: UsableInvite, identity: JoinIdentity): Promise<void> {
+  const now = nowIso();
+  for (const { server } of invite.grants) {
+    const mine = server.kind === "plex"
+      ? identity.plex && eq(schema.inviteUserAccounts.externalId, identity.plex.accountId)
+      : identity.jellyfin && sql`lower(${schema.inviteUserAccounts.username}) = lower(${identity.jellyfin.username})`;
+    if (!mine) continue;
+    const known = await db.select({ user: schema.inviteUsers, pendingRef: schema.inviteUserAccounts.pendingRef }).from(schema.inviteUserAccounts)
+      .innerJoin(schema.inviteUsers, eq(schema.inviteUsers.id, schema.inviteUserAccounts.userId))
+      .where(and(eq(schema.inviteUserAccounts.serverId, server.id), mine));
+    if (known.some((entry) => isUndoing([entry]))) throw new JoinRefused("Your last try is still being cleaned up. Try again in a few minutes.", 409);
+    if (known.some((entry) => isJoining([entry]))) throw new JoinRefused(server.kind === "plex" ? "This Plex account is joining already." : "That username is taken. Choose another.", 409);
+    if (known.some(({ user }) => user.inviteId === invite.row.id && (user.removalReason !== null || (user.expiresAt !== null && user.expiresAt <= now)))) {
+      throw new JoinRefused("Your access through this link has ended. Ask for a new invite.", 409);
+    }
+  }
 }
 
-const joinFailed = "Your account could not be set up right now. Try again later.";
+/** Takes one use of the link and the Plex sign-in, and writes down who is joining what, all or nothing. */
+async function reserveJoin(db: Db, invite: UsableInvite, identity: JoinIdentity, signIn: SignInRow | null, name: string): Promise<number> {
+  return db.transaction(async (transaction) => {
+    await transaction.execute(sql`select pg_advisory_xact_lock(${joinLockKey})`);
+    await refuseKnownAccounts(transaction, invite, identity);
+    const now = nowIso();
+    const reserved = await transaction.update(schema.invites).set({ uses: sql`${schema.invites.uses} + 1` }).where(and(
+      eq(schema.invites.id, invite.row.id), isNull(schema.invites.revokedAt),
+      or(isNull(schema.invites.maxUses), sql`${schema.invites.uses} < ${schema.invites.maxUses}`),
+      or(isNull(schema.invites.expiresAt), gt(schema.invites.expiresAt, now))
+    )).returning({ id: schema.invites.id });
+    if (!reserved.length) throw new InviteInvalid();
+    // The Plex sign-in can complete one join only.
+    if (signIn) {
+      const claimed = await transaction.delete(schema.invitePlexSignIns).where(eq(schema.invitePlexSignIns.ticketHash, signIn.ticketHash)).returning({ ticketHash: schema.invitePlexSignIns.ticketHash });
+      if (!claimed.length) throw new JoinRefused(signInExpired);
+    }
+    const [user] = await transaction.insert(schema.inviteUsers).values({ inviteId: invite.row.id, name, joinedAt: now }).returning({ id: schema.inviteUsers.id });
+    await transaction.insert(schema.inviteUserAccounts).values(invite.grants.map(({ server, libraryIds }) => ({
+      userId: user!.id, serverId: server.id, kind: server.kind, libraryIds: JSON.stringify(libraryIds), state: "pending", pendingRef: joiningRef,
+      externalId: server.kind === "plex" ? identity.plex?.accountId ?? null : null,
+      username: (server.kind === "plex" ? identity.plex?.username : identity.jellyfin?.username) ?? null
+    })));
+    return user!.id;
+  });
+}
+
+interface Granted { server: UsableInvite["grants"][number]["server"]; account: GrantedAccount }
+
+/** Turns the record of a running join into the person's accounts. Fails when the join was given up on meanwhile. */
+async function completeJoin(db: Db, userId: number, granted: Granted[], accountDays: number | null): Promise<void> {
+  await db.transaction(async (transaction) => {
+    for (const { server, account } of granted) {
+      const updated = await transaction.update(schema.inviteUserAccounts).set({
+        externalId: account.externalId, username: account.username, pendingRef: account.pendingRef ?? null, state: account.externalId ? "active" : "pending", lastError: null
+      }).where(and(eq(schema.inviteUserAccounts.userId, userId), eq(schema.inviteUserAccounts.serverId, server.id), eq(schema.inviteUserAccounts.pendingRef, joiningRef))).returning({ userId: schema.inviteUserAccounts.userId });
+      if (!updated.length) throw new Error("The join is no longer running");
+    }
+    await transaction.update(schema.inviteUsers).set({ joinedAt: nowIso(), expiresAt: accountDays ? new Date(Date.now() + accountDays * dayMs).toISOString() : null }).where(eq(schema.inviteUsers.id, userId));
+  });
+}
 
 /** Joins every server the invite grants, or none of them. */
 export async function joinWithInvite(db: Db, code: unknown, request: JoinRequest, log: JoinLog): Promise<JoinResult> {
@@ -306,7 +389,7 @@ export async function joinWithInvite(db: Db, code: unknown, request: JoinRequest
     if (!input.jellyfin) throw new JoinRefused("Choose a username and password.");
     identity.jellyfin = input.jellyfin;
   }
-  let signIn: Awaited<ReturnType<typeof signInFor>> = null;
+  let signIn: SignInRow | null = null;
   if (grants.some((grant) => grant.server.kind === "plex")) {
     signIn = await signInFor(db, invite.row.id, input.plexTicket);
     if (!signIn?.accountToken || !signIn.accountId || !signIn.accountName) throw new JoinRefused(signInExpired);
@@ -321,65 +404,35 @@ export async function joinWithInvite(db: Db, code: unknown, request: JoinRequest
     throw new AppError(joinFailed, 502, { code: "join_failed" });
   };
 
+  await refuseKnownAccounts(db, invite, identity);
   for (const grant of grants) {
     try { await inviteProviders[grant.server.kind].check({ server: grant.server, clientIdentifier }, identity); } catch (error) { fail(error, `${grant.server.kind} check`); }
   }
 
-  // Take a use first, so two people cannot both join with the last one.
-  const now = nowIso();
-  const reserved = await db.update(schema.invites).set({ uses: sql`${schema.invites.uses} + 1` }).where(and(
-    eq(schema.invites.id, invite.row.id), isNull(schema.invites.revokedAt),
-    or(isNull(schema.invites.maxUses), sql`${schema.invites.uses} < ${schema.invites.maxUses}`),
-    or(isNull(schema.invites.expiresAt), gt(schema.invites.expiresAt, now))
-  )).returning({ id: schema.invites.id });
-  if (!reserved.length) throw new InviteInvalid();
-  // The Plex sign-in can complete one join only.
-  if (signIn) {
-    const claimed = await db.delete(schema.invitePlexSignIns).where(eq(schema.invitePlexSignIns.ticketHash, signIn.ticketHash)).returning({ ticketHash: schema.invitePlexSignIns.ticketHash });
-    if (!claimed.length) {
-      await releaseUse(db, invite.row.id);
-      throw new JoinRefused(signInExpired);
-    }
-  }
-
-  const granted: Array<{ grant: (typeof grants)[number]; account: GrantedAccount }> = [];
+  const userId = await reserveJoin(db, invite, identity, signIn, identity.jellyfin?.username ?? identity.plex?.username ?? "Unknown");
+  const steps: GrantStep[] = [];
+  const granted: Granted[] = [];
   try {
-    for (const grant of grants) {
-      const account = await inviteProviders[grant.server.kind].grant({ server: grant.server, clientIdentifier }, grant.libraryIds, identity);
-      granted.push({ grant, account });
+    for (const { server, libraryIds } of grants) {
+      const step = new GrantStep(db, userId, server, server.kind === "plex" ? identity.plex?.accountId ?? null : null);
+      steps.push(step);
+      granted.push({ server, account: await inviteProviders[server.kind].grant({ server, clientIdentifier }, libraryIds, identity, step) });
     }
+    await completeJoin(db, userId, granted, invite.row.accountDays);
   } catch (error) {
-    for (const done of granted.reverse()) {
-      await inviteProviders[done.grant.server.kind].rollback({ server: done.grant.server, clientIdentifier }, done.account).catch((rollbackError: unknown) => {
-        log.error({ err: rollbackError, inviteId: invite.row.id, serverId: done.grant.server.id }, "Could not undo part of a failed join");
-      });
-    }
-    await releaseUse(db, invite.row.id);
-    if (signIn) await db.insert(schema.invitePlexSignIns).values(signIn).onConflictDoNothing();
+    await undoFailedJoin(db, userId, identity.jellyfin?.username ?? null, steps, error, log);
+    // The person can try again without signing in to Plex again.
+    if (signIn) await db.insert(schema.invitePlexSignIns).values(signIn).onConflictDoNothing().catch((failure: unknown) => log.error({ err: failure, inviteId: invite.row.id }, "Could not keep a Plex sign-in for another try"));
     fail(error, "grant");
   }
 
-  const joinedAt = nowIso();
-  const expiresAt = invite.row.accountDays ? new Date(Date.now() + invite.row.accountDays * dayMs).toISOString() : null;
-  const name = identity.jellyfin?.username ?? identity.plex?.username ?? "Unknown";
-  const userId = await db.transaction(async (transaction) => {
-    const [user] = await transaction.insert(schema.inviteUsers).values({ inviteId: invite.row.id, name, joinedAt, expiresAt }).returning({ id: schema.inviteUsers.id });
-    for (const { grant, account } of granted) {
-      await transaction.insert(schema.inviteUserAccounts).values({
-        userId: user!.id, serverId: grant.server.id, kind: grant.server.kind, externalId: account.externalId, username: account.username,
-        pendingRef: account.pendingRef ?? null, libraryIds: JSON.stringify(grant.libraryIds), state: account.externalId ? "active" : "pending"
-      });
-    }
-    return user!.id;
-  });
-
-  const plex = granted.find((entry) => entry.grant.server.kind === "plex");
-  const jellyfin = granted.find((entry) => entry.grant.server.kind === "jellyfin");
+  const plex = granted.find((entry) => entry.server.kind === "plex");
+  const jellyfin = granted.find((entry) => entry.server.kind === "jellyfin");
   if (plex?.account.externalId && plex.account.username && jellyfin?.account.externalId && jellyfin.account.username) {
     try {
       const pairId = await pairJoinedAccounts(db, {
-        plexServerId: plex.grant.server.id, plexAccountId: plex.account.externalId, plexUsername: plex.account.username, plexAccessToken: plex.account.serverAccessToken ?? null,
-        jellyfinServerId: jellyfin.grant.server.id, jellyfinUserId: jellyfin.account.externalId, jellyfinUsername: jellyfin.account.username
+        plexServerId: plex.server.id, plexAccountId: plex.account.externalId, plexUsername: plex.account.username, plexAccessToken: plex.account.serverAccessToken ?? null,
+        jellyfinServerId: jellyfin.server.id, jellyfinUserId: jellyfin.account.externalId, jellyfinUsername: jellyfin.account.username
       });
       await db.update(schema.inviteUsers).set({ watchSyncPairId: pairId }).where(eq(schema.inviteUsers.id, userId));
     } catch (error) {
@@ -388,13 +441,9 @@ export async function joinWithInvite(db: Db, code: unknown, request: JoinRequest
     }
   }
   return {
-    accounts: granted.map(({ grant, account }) => ({ kind: grant.server.kind, username: account.username, pending: account.pending, ...(account.joinUrl ? { url: account.joinUrl } : {}) })),
+    accounts: granted.map(({ server, account }) => ({ kind: server.kind, username: account.username, pending: account.pending, ...(account.joinUrl ? { url: account.joinUrl } : {}) })),
     getStarted: await getGetStarted(db)
   };
-}
-
-async function releaseUse(db: Db, inviteId: number): Promise<void> {
-  await db.update(schema.invites).set({ uses: sql`greatest(${schema.invites.uses} - 1, 0)` }).where(eq(schema.invites.id, inviteId));
 }
 
 export interface JoinedPair {
@@ -447,6 +496,22 @@ export interface RemovalOutcome {
   name: string;
   removed: number;
   failed: Array<{ serverName: string; error: string }>;
+  /** The link the person joined with, when removing them stopped it. */
+  revokedInviteId?: number;
+}
+
+/**
+ * Stops a link that could let someone back in after their access ended. A link that shares Plex knows them by their
+ * Plex account and stays; one for Jellyfin alone cannot tell them from anyone else who picks a new username.
+ */
+async function revokeLinkWithoutIdentity(db: Db, inviteId: number, actor: string | null): Promise<number | undefined> {
+  const [invite] = await db.select().from(schema.invites).where(eq(schema.invites.id, inviteId)).limit(1);
+  if (!invite || inviteStatus(invite) !== "active") return undefined;
+  const servers = await inviteServerRecords(db);
+  if (parseGrants(invite.grants).some((grant) => servers.find((server) => server.id === grant.serverId)?.kind === "plex")) return undefined;
+  const [revoked] = await db.update(schema.invites).set({ revokedAt: nowIso(), revokedBy: actor })
+    .where(and(eq(schema.invites.id, inviteId), isNull(schema.invites.revokedAt))).returning({ id: schema.invites.id });
+  return revoked?.id;
 }
 
 /**
@@ -457,9 +522,16 @@ export async function removeJoinedAccess(db: Db, userId: number, reason: "manual
   const user = (await db.select().from(schema.inviteUsers).where(eq(schema.inviteUsers.id, userId)).limit(1))[0];
   if (!user) throw new InviteNotFound("This person is no longer listed. Reload the page.");
   const accounts = await db.select().from(schema.inviteUserAccounts).where(eq(schema.inviteUserAccounts.userId, userId));
+  if (isJoining(accounts)) throw new AppError("This person is still joining. Try again in a moment.", 409);
+  if (isUndoing(accounts)) {
+    const left = await retryUndo(db, user, log);
+    return { userId, name: user.name, removed: accounts.length - left.length, failed: left };
+  }
   const servers = await loadMediaServers(db);
   const clientIdentifier = await mediaServerClientIdentifier(db);
   const outcome: RemovalOutcome = { userId, name: user.name, removed: 0, failed: [] };
+  // First, so nobody comes back through the link while their access is being removed.
+  if (user.inviteId) outcome.revokedInviteId = await revokeLinkWithoutIdentity(db, user.inviteId, actor);
   const attemptedAt = nowIso();
   for (const account of accounts) {
     if (account.state === "removed") continue;
@@ -521,14 +593,30 @@ export async function runInviteExpiry(db: Db, ctx: ExpiryJobContext): Promise<{ 
       removed += 1;
       await ctx.event("info", `Access ended for ${user.name}`, { userId: user.id });
     }
+    if (outcome.revokedInviteId) await ctx.event("info", `Revoked invite #${outcome.revokedInviteId}, which ${user.name} could have joined with again`, { userId: user.id, inviteId: outcome.revokedInviteId });
   }
   const summary = due.length === 0 ? "No access was due to end" : `Ended access for ${removed} of ${due.length} ${due.length === 1 ? "person" : "people"}`;
   await ctx.setProgress({ stage: "completed", current: due.length, total: due.length, message: summary });
   return { removed, failed, summary };
 }
 
-/** Queues the expiry job when someone's access is due to end and none is queued or running. */
+/** Forgets Plex sign-ins nobody finished, with the token and email they hold. */
+async function deleteExpiredSignIns(db: Db, now: Date): Promise<void> {
+  await db.delete(schema.invitePlexSignIns).where(lte(schema.invitePlexSignIns.expiresAt, now.toISOString()));
+}
+
+/**
+ * The worker's look at invitations, every minute: ends access that is due to end, forgets abandoned Plex sign-ins and
+ * undoes what failed joins left behind. One part failing never stops the others.
+ */
 export async function startInviteExpiryIfDue(db: Db, jobs: { startInviteExpiry(): Promise<number> }, now = new Date()): Promise<number | null> {
+  const [expiry, ...rest] = await Promise.allSettled([queueInviteExpiry(db, jobs, now), deleteExpiredSignIns(db, now), finishFailedJoins(db, now)]);
+  for (const result of [expiry, ...rest]) if (result.status === "rejected") throw result.reason;
+  return expiry.status === "fulfilled" ? expiry.value : null;
+}
+
+/** Queues the expiry job when someone's access is due to end and none is queued or running. */
+async function queueInviteExpiry(db: Db, jobs: { startInviteExpiry(): Promise<number> }, now: Date): Promise<number | null> {
   if ((await joinedUsersDueForRemoval(db, now)).length === 0) return null;
   const active = await db.select({ id: schema.jobs.id }).from(schema.jobs)
     .where(and(eq(schema.jobs.type, "invite_expiry"), inArray(schema.jobs.status, ["queued", "running"]))).limit(1);

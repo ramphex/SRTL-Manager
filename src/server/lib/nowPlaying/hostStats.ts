@@ -108,8 +108,14 @@ export function parseNvidiaSmi(text: string): NowPlayingGpuSample[] {
 
 export type GpuRunner = (timeoutMs: number) => Promise<string>;
 
+/** What nvidia-smi needs to run: never SRTL's own environment, which holds the secret key and the database password. */
+function gpuToolEnvironment(): NodeJS.ProcessEnv {
+  const { PATH, LD_LIBRARY_PATH } = process.env;
+  return { LC_ALL: "C", ...(PATH ? { PATH } : {}), ...(LD_LIBRARY_PATH ? { LD_LIBRARY_PATH } : {}) };
+}
+
 export const runNvidiaSmi: GpuRunner = (timeoutMs) => new Promise((resolve, reject) => {
-  execFile("nvidia-smi", [`--query-gpu=${nvidiaQueryFields}`, "--format=csv,noheader,nounits"], { timeout: timeoutMs, maxBuffer: 64 * 1024, windowsHide: true }, (error, stdout) => {
+  execFile("nvidia-smi", [`--query-gpu=${nvidiaQueryFields}`, "--format=csv,noheader,nounits"], { timeout: timeoutMs, maxBuffer: 64 * 1024, windowsHide: true, env: gpuToolEnvironment() }, (error, stdout) => {
     if (error) reject(error);
     else resolve(stdout);
   });

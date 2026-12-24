@@ -27,6 +27,8 @@ import * as schema from "../db/schema";
 import { markOnboardingAccountCreated } from "../lib/onboarding";
 import { clientNetwork } from "../clientAddress";
 import { ConcurrencyGate, LoginThrottle } from "../loginThrottle";
+import { renameInviteCreator } from "../lib/invitations/ownInvites";
+import type { PasswordPrompt } from "../passwordPrompt";
 import { listSecurityEvents, recordSecurityEvent } from "../securityEvents";
 import { sessionClient, type SessionAccess } from "../sessionAccess";
 import { setupStatusVisibleTo, type SetupTokenGate } from "../setupToken";
@@ -87,6 +89,7 @@ export interface AuthRouteOptions {
   throttle: LoginThrottle;
   /** Caps concurrent password checks, see {@link ConcurrencyGate}. */
   verificationGate: ConcurrencyGate;
+  passwordPrompt: PasswordPrompt;
   securityEventRetentionDays: number;
   /** Stack management is turned on (SRTL_STACKS). */
   stacksEnabled?: boolean;
@@ -229,16 +232,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: Db, options: AuthRo
     const user = await first(db.select().from(schema.adminUsers).where(eq(schema.adminUsers.id, session.userId)).limit(1));
     if (!user) return reply.code(401).send({ error: "Authentication required" });
 
-    const release = await verificationGate.acquire(clientNetwork(request.ip));
-    if (!release) throw signInBusy(reply);
-    let passwordMatches: boolean;
-    try {
-      passwordMatches = await passwordHashing.verify(body.currentPassword, user.passwordHash);
-    } finally {
-      release();
-    }
-    if (!passwordMatches) {
-      await recordSecurityEvent(db, { event: "reauthentication_failed", request, userId: user.id, username: user.username, sessionId: session.id });
+    if (!(await options.passwordPrompt.verify(request, reply, session, body.currentPassword, user.passwordHash))) {
       return reply.code(401).send({ error: "Current password is incorrect" });
     }
 
@@ -264,6 +258,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: Db, options: AuthRo
       const current = await first(transaction.select().from(schema.adminUsers).where(eq(schema.adminUsers.id, user.id)).for("update").limit(1));
       if (!current || current.disabledAt || current.mustChangePassword !== user.mustChangePassword || (body.newPassword && current.passwordHash !== user.passwordHash)) return null;
       await transaction.update(schema.adminUsers).set(values).where(eq(schema.adminUsers.id, user.id));
+      await renameInviteCreator(transaction, user.username, username);
       if (body.newPassword) {
         // A new password signs out every session, including other devices.
         const revoked = await revokeAllUserSessions(transaction, user.id);

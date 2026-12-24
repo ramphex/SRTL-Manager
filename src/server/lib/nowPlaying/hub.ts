@@ -9,6 +9,7 @@ import type {
   NowPlayingStopResult,
   NowPlayingStream
 } from "../../../shared/nowPlaying";
+import { publicErrorMessage } from "../../errors";
 import type { MediaServerRecord } from "../mediaServers";
 import { WatchSyncError } from "../watchSyncHttp";
 import { summarizeStreams, type ParsedSession } from "./classify";
@@ -294,7 +295,7 @@ class ServerWatcher {
         this.failures += 1;
         if (this.failures >= this.timing.failureThreshold) {
           this.status = "unreachable";
-          this.message = `${this.record.name} is not answering (${this.failures} failed attempts). ${error instanceof Error ? error.message : ""}`.trim();
+          this.message = `${this.record.name} is not answering (${this.failures} failed attempts). ${publicErrorMessage(error, "")}`.trim();
           // Nothing current is known, so nothing is shown as playing.
           this.sessions.clear();
         }

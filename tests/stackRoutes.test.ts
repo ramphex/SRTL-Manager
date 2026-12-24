@@ -153,6 +153,38 @@ describe("stack routes", () => {
     expect(events).toHaveLength(3);
   });
 
+  it("share one count of wrong passwords with every other route that asks for it", async () => {
+    const h = await setup();
+    const wrong = "not-the-password";
+    const attempts = [
+      () => call(h, "POST", "/api/stacks/remote/stop", { password: wrong }),
+      () => call(h, "PUT", "/api/stacks/boot", { password: wrong, autostart: false }),
+      () => call(h, "POST", "/api/stacks/helper-update", { password: wrong }),
+      () => call(h, "PUT", "/api/auth/user", { username: "fixture", currentPassword: wrong }),
+      () => call(h, "POST", "/api/accounts/transfer-ownership", { targetId: 999, currentPassword: wrong })
+    ];
+    for (const attempt of attempts) expect((await attempt()).statusCode).toBe(401);
+    // Locked on every one of them now, even with the right password.
+    for (const attempt of attempts) {
+      const locked = await attempt();
+      expect(locked.statusCode).toBe(429);
+      expect(locked.json()).toMatchObject({ code: "password_prompt_locked" });
+      expect(Number(locked.headers["retry-after"])).toBeGreaterThan(0);
+    }
+    expect((await call(h, "POST", "/api/stacks/media/restart", { password })).statusCode).toBe(429);
+    expect(h.helper.changes()).toEqual([]);
+    const events = (await h.app.database.db.select().from(schema.securityEvents)).map((event) => event.event);
+    expect(events.filter((event) => event === "reauthentication_failed")).toHaveLength(5);
+    expect(events.filter((event) => event === "reauthentication_locked")).toHaveLength(1);
+
+    // Only the prompt is locked: the owner is still signed in here, and a new sign-in has a fresh one.
+    expect((await call(h, "GET", "/api/stacks")).statusCode).toBe(200);
+    const login = await h.app.app.inject({ method: "POST", url: "/api/auth/login", payload: { username: "fixture", password } });
+    expect(login.statusCode).toBe(200);
+    const fresh = { ...h, cookie: String(login.headers["set-cookie"]).split(";")[0]! };
+    expect((await call(fresh, "POST", "/api/stacks/media/restart", { password })).statusCode).toBeLessThan(300);
+  });
+
   it("refuse unknown stacks, actions and extra fields before asking the helper", async () => {
     const h = await setup();
     expect((await call(h, "POST", "/api/stacks/elsewhere/restart", { password })).statusCode).toBe(404);

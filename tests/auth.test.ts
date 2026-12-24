@@ -299,6 +299,25 @@ describe("authentication and sessions", () => {
       expect(verify.mock.calls[0]?.[1]).toBe(admin?.passwordHash);
     });
 
+    it("checks a password stored in an older or unreadable format for as long as any other", async () => {
+      const app = await startApp();
+      await setupAdmin(app);
+      const verify = vi.spyOn(passwordHashing, "verify");
+      const digest = (await hashPassword(password)).split("$").at(-1)!;
+      for (const [index, stored] of [`scrypt$c2FsdA==$${digest}`, "not-a-password-hash"].entries()) {
+        await app.database.db.update(schema.adminUsers).set({ passwordHash: stored });
+        verify.mockClear();
+        expect((await login(app, { password: "wrong-password", remoteAddress: `192.168.1.4${index}` })).statusCode).toBe(401);
+        // The stored hash, and beside it the same dummy hash an unknown name is checked against.
+        const checked = verify.mock.calls.map(([, hash]) => hash);
+        expect(checked).toHaveLength(2);
+        expect(checked).toContain(stored);
+        expect(checked.some((hash) => hash.startsWith(`scrypt$v2$${currentScryptParameters.N}$8$1$`))).toBe(true);
+        // Nobody's password is changed by it.
+        expect((await app.database.db.select().from(schema.adminUsers))[0]!.passwordHash).toBe(stored);
+      }
+    });
+
     it("locks a username for the client that failed, whether or not it exists, and lets the owner in from elsewhere", async () => {
       const app = await startApp();
       await setupAdmin(app);

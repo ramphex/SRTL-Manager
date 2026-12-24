@@ -5,6 +5,7 @@ import { accountsLockKey } from "./db/accountsMigration";
 import { first, nowIso, type Db } from "./db/database";
 import * as schema from "./db/schema";
 import { AppError, ConflictError } from "./errors";
+import { revokeInvitesBy } from "./lib/invitations/ownInvites";
 import { canManageRole, roleHasPermission, roleLabels, type AccountRecord, type AccountRole } from "../shared/permissions";
 
 /**
@@ -112,6 +113,8 @@ export async function createAccount(db: Db, actorId: number, input: NewAccount):
 export interface AccountChange {
   username: string;
   sessionsEnded: number;
+  /** Invite links the account had made that stopped with it. */
+  invitesRevoked?: number;
   from?: AccountRole;
   to?: AccountRole;
   changed: boolean;
@@ -141,7 +144,12 @@ export async function setAccountDisabled(db: Db, actorId: number, targetId: numb
         .set(disabled ? { disabledAt: nowIso(), disabledBy: actor.username } : { disabledAt: null, disabledBy: null })
         .where(eq(schema.adminUsers.id, targetId));
     }
-    return { username: target.username, sessionsEnded: disabled ? await deleteSessions(transaction, targetId) : 0, changed };
+    return {
+      username: target.username,
+      sessionsEnded: disabled ? await deleteSessions(transaction, targetId) : 0,
+      invitesRevoked: disabled ? await revokeInvitesBy(transaction, target.username, actor.username) : 0,
+      changed
+    };
   });
   notifyAccountChanged(targetId);
   return change;
@@ -154,7 +162,8 @@ export async function deleteAccount(db: Db, actorId: number, targetId: number): 
     const sessionsEnded = await deleteSessions(transaction, targetId);
     await transaction.delete(schema.appSettings).where(eq(schema.appSettings.key, userPreferencesKey(targetId)));
     await transaction.delete(schema.adminUsers).where(eq(schema.adminUsers.id, targetId));
-    return { username: target.username, sessionsEnded, from: accountRole(target), changed: true };
+    const invitesRevoked = await revokeInvitesBy(transaction, target.username, actor.username);
+    return { username: target.username, sessionsEnded, invitesRevoked, from: accountRole(target), changed: true };
   });
   notifyAccountChanged(targetId);
   return change;
@@ -188,12 +197,13 @@ export interface OwnershipTransfer {
  * Moves ownership after re-checking the owner's password, leaving them an
  * admin. The password check runs before the lock so its cost is not paid while
  * holding it. Inside the lock the caller must still be the owner, so of two
- * concurrent transfers the second is refused.
+ * concurrent transfers the second is refused. `verify` is the caller's password
+ * prompt, which counts wrong passwords.
  */
-export async function transferOwnership(db: Db, actorId: number, targetId: number, currentPassword: string): Promise<OwnershipTransfer> {
+export async function transferOwnership(db: Db, actorId: number, targetId: number, verify: (passwordHash: string) => Promise<boolean>): Promise<OwnershipTransfer> {
   const before = await first(db.select().from(schema.adminUsers).where(eq(schema.adminUsers.id, actorId)).limit(1));
   if (!before || !roleHasPermission(accountRole(before), "ownership.transfer")) throw new AccountForbiddenError();
-  if (!(await passwordHashing.verify(currentPassword, before.passwordHash))) throw new WrongPasswordError();
+  if (!(await verify(before.passwordHash))) throw new WrongPasswordError();
   const transfer = await withAccountsLock(db, async (transaction) => {
     const actor = await currentActor(transaction, actorId);
     if (!roleHasPermission(accountRole(actor), "ownership.transfer") || actor.passwordHash !== before.passwordHash) throw new AccountForbiddenError();

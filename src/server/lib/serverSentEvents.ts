@@ -23,7 +23,9 @@ const lineBreak = /\r\n|\r|\n/g;
 
 export class ServerSentEventParser {
   private readonly decoder = new TextDecoder("utf-8");
-  private buffer = "";
+  // The unfinished line, in the pieces it arrived in, so a long line is never searched or copied again per chunk.
+  private pending: string[] = [];
+  private pendingSize = 0;
   private started = false;
   // The previous chunk ended in CR, so an LF that starts this one belongs to the same line break.
   private endedInCr = false;
@@ -49,17 +51,20 @@ export class ServerSentEventParser {
     }
     if (this.endedInCr && text.startsWith("\n")) text = text.slice(1);
     this.endedInCr = false;
-    this.buffer += text;
     let start = 0;
-    lineBreak.lastIndex = 0;
-    for (let match = lineBreak.exec(this.buffer); match; match = lineBreak.exec(this.buffer)) {
-      const line = this.buffer.slice(start, match.index);
+    for (const match of text.matchAll(lineBreak)) {
+      const line = this.pending.join("") + text.slice(start, match.index);
+      this.pending = [];
+      this.pendingSize = 0;
       start = match.index + match[0].length;
-      if (match[0] === "\r" && start === this.buffer.length) this.endedInCr = true;
+      if (match[0] === "\r" && start === text.length) this.endedInCr = true;
       this.line(line);
     }
-    this.buffer = this.buffer.slice(start);
-    if (this.buffer.length + this.dataSize > this.maxEventSize) throw new ServerSentEventError("An event is larger than the supported size.");
+    if (start < text.length) {
+      this.pending.push(text.slice(start));
+      this.pendingSize += text.length - start;
+    }
+    if (this.pendingSize + this.dataSize > this.maxEventSize) throw new ServerSentEventError("An event is larger than the supported size.");
   }
 
   private line(line: string): void {

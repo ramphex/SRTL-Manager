@@ -25,22 +25,63 @@ export function plexHeaders(clientIdentifier: string, token?: string): Record<st
 function decodeXml(value: string): string {
   return value.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (_match, entity: string) => {
     const lower = entity.toLowerCase();
-    if (lower.startsWith("#x")) return String.fromCodePoint(Number.parseInt(lower.slice(2), 16));
-    if (lower.startsWith("#")) return String.fromCodePoint(Number.parseInt(lower.slice(1), 10));
+    if (lower.startsWith("#")) {
+      const code = lower.startsWith("#x") ? Number.parseInt(lower.slice(2), 16) : Number.parseInt(lower.slice(1), 10);
+      return code <= 0x10ffff ? String.fromCodePoint(code) : "\ufffd";
+    }
     return ({ amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'" } as Record<string, string>)[lower] ?? "";
   });
 }
 
 function xmlAttributes(source: string): Record<string, string> {
   const attributes: Record<string, string> = {};
-  for (const match of source.matchAll(/([A-Za-z_][\w:.-]*)="([^"]*)"/g)) attributes[match[1]!] = decodeXml(match[2]!);
+  for (const match of source.matchAll(/(?<![\w:.-])([A-Za-z_][\w:.-]*)="([^"]*)"/g)) attributes[match[1]!] = decodeXml(match[2]!);
   return attributes;
 }
 
-// plex.tv's account APIs answer in flat XML: elements with attributes, at most one level of children.
+function incompleteXml(): WatchSyncError {
+  return new WatchSyncError("plex.tv returned an incomplete response.");
+}
+
+/** The index of the `>` that ends the tag whose text starts at `from`, skipping any inside quoted values. */
+function tagEnd(xml: string, from: number): number {
+  for (let at = from; at < xml.length; at += 1) {
+    const character = xml[at];
+    if (character === ">") return at;
+    if (character === "\"") {
+      at = xml.indexOf("\"", at + 1);
+      if (at === -1) break;
+    }
+  }
+  throw incompleteXml();
+}
+
+// plex.tv's account APIs answer in flat XML: elements with attributes, at most one level of children. One pass over
+// the text, however malformed it is; an element that never ends is an error, not an empty or shortened list.
 export function xmlElements(xml: string, tag: string): Array<{ attributes: Record<string, string>; inner: string }> {
-  const pattern = new RegExp(`<${tag}\\b((?:[^>"]|"[^"]*")*?)(?:/>|>([\\s\\S]*?)</${tag}>)`, "g");
-  return [...xml.matchAll(pattern)].map((match) => ({ attributes: xmlAttributes(match[1] ?? ""), inner: match[2] ?? "" }));
+  const elements: Array<{ attributes: Record<string, string>; inner: string }> = [];
+  const opening = `<${tag}`;
+  const closing = `</${tag}>`;
+  for (let at = xml.indexOf(opening); at !== -1; at = xml.indexOf(opening, at)) {
+    at += opening.length;
+    if (!/^[\s/>]/.test(xml.slice(at, at + 1))) {
+      if (at >= xml.length) throw incompleteXml();
+      continue;
+    }
+    const end = tagEnd(xml, at);
+    const empty = xml[end - 1] === "/";
+    const attributes = xmlAttributes(xml.slice(at, empty ? end - 1 : end));
+    at = end + 1;
+    if (empty) {
+      elements.push({ attributes, inner: "" });
+      continue;
+    }
+    const close = xml.indexOf(closing, at);
+    if (close === -1) throw incompleteXml();
+    elements.push({ attributes, inner: xml.slice(at, close) });
+    at = close + closing.length;
+  }
+  return elements;
 }
 
 export interface PlexPin { id: number; code: string; expiresAt: string; authToken: string | null }
@@ -69,7 +110,10 @@ export class PlexTvClient {
   }
 
   private async xml(path: string, token: string, signal?: AbortSignal): Promise<string> {
-    return (await watchSyncRequest({ url: `${plexEndpoints.plexTv}${path}`, service: "plex.tv", trusted: true, headers: { ...plexHeaders(this.clientIdentifier, token), Accept: "application/xml" }, signal })).body;
+    const { body } = await watchSyncRequest({ url: `${plexEndpoints.plexTv}${path}`, service: "plex.tv", trusted: true, headers: { ...plexHeaders(this.clientIdentifier, token), Accept: "application/xml" }, signal });
+    // Anything else, such as a maintenance page, would read as an empty list: nobody shared with, nothing to remove.
+    if (!/<MediaContainer[\s/>]/.test(body)) throw new WatchSyncError("plex.tv returned an unsupported response.");
+    return body;
   }
 
   async createPin(): Promise<PlexPin> {

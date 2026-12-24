@@ -183,7 +183,14 @@ function CreateInviteDialog({ open, servers, joinOrigin, onClose }: { open: bool
   );
 }
 
-function ConfirmRemoval({ user, onClose }: { user: JoinedUser | null; onClose: () => void }) {
+/** Removing someone who joined with a link for Jellyfin alone stops the link: a new username would let them back in. */
+function linkStoppedByRemoval(user: JoinedUser, invites: InviteRecord[]): InviteRecord | null {
+  if (user.joinFailed) return null;
+  const invite = invites.find((entry) => entry.id === user.inviteId);
+  return invite?.status === "active" && !invite.grants.some((grant) => grant.kind === "plex") ? invite : null;
+}
+
+function ConfirmRemoval({ user, invites, onClose }: { user: JoinedUser | null; invites: InviteRecord[]; onClose: () => void }) {
   const queryClient = useQueryClient();
   const remove = useMutation({
     mutationFn: (id: number) => request<{ state: InvitationsState }>(`/api/invites/users/${id}/remove-access`, { method: "POST", body: "{}" }),
@@ -199,6 +206,7 @@ function ConfirmRemoval({ user, onClose }: { user: JoinedUser | null; onClose: (
   };
   const dialogRef = useModalLifecycle(Boolean(user), close);
   if (!user) return null;
+  const link = linkStoppedByRemoval(user, invites);
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && close()}>
       <section ref={dialogRef} className="audit-dialog terminate-dialog" role="dialog" aria-modal="true" aria-labelledby="invite-remove-title" tabIndex={-1}>
@@ -216,6 +224,7 @@ function ConfirmRemoval({ user, onClose }: { user: JoinedUser | null; onClose: (
               <span>{account.username ? inviteRemovalText[account.kind](account.username, account.serverName) : `Withdraw the sign-up invite on ${account.serverName}`}</span>
             </li>
           ))}
+          {link ? <li><Ban size={15} aria-hidden /><span>{`Revoke ${link.label ?? `invite #${link.id}`}`}</span></li> : null}
         </ul>
         {remove.error ? <p className="panel-message action-error" role="alert">{remove.error.message}</p> : null}
         <div className="terminate-dialog-actions">
@@ -236,6 +245,7 @@ function usesText(invite: InviteRecord): string {
 
 function userStatus(user: JoinedUser): { label: string; tone: string } {
   if (user.removedAt) return { label: user.removalReason === "expired" ? "Expired" : "Removed", tone: "pill-info" };
+  if (user.joinFailed) return { label: "Join failed", tone: "pill-failed" };
   if (user.accounts.some((account) => account.state === "remove_failed")) return { label: "Removal failed", tone: "pill-failed" };
   return { label: "Active", tone: "pill-completed" };
 }
@@ -402,7 +412,7 @@ export function InvitesPage() {
       ) : null}
 
       <CreateInviteDialog open={creating && Boolean(state)} servers={state?.servers ?? []} joinOrigin={state?.joinOrigin ?? null} onClose={() => setCreating(false)} />
-      <ConfirmRemoval user={removing} onClose={() => setRemoving(null)} />
+      <ConfirmRemoval user={removing} invites={state?.invites ?? []} onClose={() => setRemoving(null)} />
     </div>
   );
 }

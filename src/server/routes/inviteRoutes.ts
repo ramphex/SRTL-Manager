@@ -20,6 +20,7 @@ import {
   saveGetStarted,
   startJoinPlexSignIn
 } from "../lib/invitations/invitations";
+import { markInterruptedJoins } from "../lib/invitations/failedJoins";
 import { FailureThrottle, type ThrottlePolicy } from "../loginThrottle";
 import { idParamsSchema } from "../requestIds";
 import type { InviteCreateInput, JoinRequest } from "../../shared/invitations";
@@ -47,6 +48,15 @@ const ticketBody = codeBody.extend({ ticket: z.string().max(64) });
 export function registerJoinRoutes(app: FastifyInstance, db: Db, options: JoinRouteOptions): void {
   const throttle = options.codeThrottle ?? new FailureThrottle(joinCodeThrottlePolicy);
   const joinPage = path.join(options.webRoot, "join.html");
+
+  // Joins cut off by a restart are undone by the worker at its next look, not once they count as stale.
+  app.addHook("onReady", async () => {
+    try {
+      await markInterruptedJoins(db);
+    } catch (error) {
+      app.log.error({ err: error }, "Interrupted joins could not be checked; the worker will find them");
+    }
+  });
 
   const guarded = <T>(handler: (request: FastifyRequest) => Promise<T>) => async (request: FastifyRequest, reply: FastifyReply) => {
     reply.header("Cache-Control", "no-store");
@@ -105,7 +115,8 @@ export function registerInviteAdminRoutes(app: FastifyInstance, db: Db, options:
   });
 
   app.post("/api/invites", async (request) => {
-    const invite = await createInvite(db, request.body as InviteCreateInput, actor(request));
+    if (!request.adminUser) throw new AppError("Authentication required", 401);
+    const invite = await createInvite(db, request.body as InviteCreateInput, request.adminUser.userId);
     await recordActionAudit(db, request, {
       action: "invite.create",
       summary: `Created invite${invite.label ? ` "${invite.label}"` : ` #${invite.id}`}`,
@@ -125,7 +136,7 @@ export function registerInviteAdminRoutes(app: FastifyInstance, db: Db, options:
     await recordActionAudit(db, request, {
       action: "invite.remove_access",
       summary: `Removed access for ${outcome.name}${outcome.failed.length ? " (some servers refused)" : ""}`,
-      targets: { joinedUserId: outcome.userId, name: outcome.name, failed: outcome.failed.map((entry) => entry.serverName) }
+      targets: { joinedUserId: outcome.userId, name: outcome.name, failed: outcome.failed.map((entry) => entry.serverName), ...(outcome.revokedInviteId ? { revokedInviteId: outcome.revokedInviteId } : {}) }
     });
     return { outcome, state: await state() };
   });

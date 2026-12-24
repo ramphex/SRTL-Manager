@@ -1,8 +1,8 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { countedInterfaces, detectNetworkSource, HostMonitor, isVirtualInterface, parseNetDev, parseNvidiaSmi } from "../src/server/lib/nowPlaying/hostStats";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { countedInterfaces, detectNetworkSource, HostMonitor, isVirtualInterface, parseNetDev, parseNvidiaSmi, runNvidiaSmi } from "../src/server/lib/nowPlaying/hostStats";
 import type { NowPlayingHostEvent } from "../src/shared/nowPlaying";
 
 const netDev = (rows: Array<[string, number, number]>) => [
@@ -28,6 +28,25 @@ describe("/proc/net/dev", () => {
     const counted = countedInterfaces(parseNetDev(netDev([["lo", 1, 1], ["ens18", 10, 20], ["ens18.20", 5, 5], ["docker0", 7, 7], ["veth9", 3, 3], ["eth1.30", 4, 4]])));
     // ens18.20 rides on ens18, which already counts it; eth1.30's parent is not listed, so it counts.
     expect(counted.map((entry) => entry.name)).toEqual(["ens18", "eth1.30"]);
+  });
+});
+
+describe("nvidia-smi", () => {
+  it("runs without SRTL's own environment", async () => {
+    const folder = await fs.mkdtemp(path.join(os.tmpdir(), "srtl-gpu-"));
+    try {
+      await fs.writeFile(path.join(folder, "nvidia-smi"), "#!/bin/sh\nenv\n", { mode: 0o755 });
+      vi.stubEnv("PATH", `${folder}:${process.env.PATH}`);
+      vi.stubEnv("SRTL_SECRET_KEY", "fixture-secret");
+      vi.stubEnv("DATABASE_URL", "postgres://fixture");
+      const names = (await runNvidiaSmi(5000)).split("\n").map((line) => line.split("=")[0]);
+      expect(names).toContain("PATH");
+      expect(names).not.toContain("SRTL_SECRET_KEY");
+      expect(names).not.toContain("DATABASE_URL");
+    } finally {
+      vi.unstubAllEnvs();
+      await fs.rm(folder, { recursive: true, force: true });
+    }
   });
 });
 
