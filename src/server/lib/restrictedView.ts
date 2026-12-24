@@ -189,6 +189,18 @@ export function scrubText(text: string, roots: readonly SensitiveRoot[]): string
     .replace(absolutePathPattern, (_match, before: string, found: string) => `${before}…/${baseName(found)}`);
 }
 
+const publishedFields = new WeakMap<object, ReadonlySet<string>>();
+
+/**
+ * Marks fields of a response that SRTL shows to anyone, signed in or not, such as the address of an invite link. A
+ * restricted account gets them as they are: altered, the link it copies would not work. The mark is on this one
+ * object, so a field of the same name anywhere else is still scrubbed.
+ */
+export function withPublishedFields<T extends object>(value: T, fields: ReadonlyArray<keyof T & string>): T {
+  publishedFields.set(value, new Set(fields));
+  return value;
+}
+
 export function scrubValue(value: unknown, roots: readonly SensitiveRoot[], key = ""): unknown {
   if (typeof value === "string") {
     // A field that exists to hold an address, whatever its value looks like.
@@ -200,7 +212,12 @@ export function scrubValue(value: unknown, roots: readonly SensitiveRoot[], key 
   if (Array.isArray(value)) return value.map((entry) => scrubValue(entry, roots, key));
   if (value && typeof value === "object") {
     const output: Record<string, unknown> = {};
+    const published = publishedFields.get(value);
     for (const [entryKey, entry] of Object.entries(value)) {
+      if (published?.has(entryKey)) {
+        output[entryKey] = entry;
+        continue;
+      }
       // A flag such as `mustChangePassword` or `geoLookup` says nothing secret.
       if (typeof entry === "boolean" || !(sensitiveKey.test(entryKey) || locationWord.test(entryKey) || locationPart.test(entryKey))) output[scrubText(entryKey, roots)] = scrubValue(entry, roots, entryKey);
     }

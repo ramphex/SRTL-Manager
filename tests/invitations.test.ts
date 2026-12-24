@@ -754,6 +754,21 @@ describe("accounts that made invites", () => {
     expect((await pub(harness, "/api/join/invite", { code: helpers.code })).statusCode).toBe(404);
   });
 
+  it("gives moderators the join address and Get started text as they are, and still scrubs the rest", async () => {
+    const harness = await setup();
+    const helper = await moderator(harness);
+    const text = "# Welcome\nOpen [the app](https://media.example.com:8443/web) at 192.0.2.10.";
+    await admin(harness, "PUT", "/api/invites/get-started", { text });
+    const created = await invite(harness, { label: "for 192.0.2.44" });
+    const state = await adminState(helper.harness);
+    expect(state).toMatchObject({ joinOrigin, getStarted: text });
+    expect(state.invites.find((entry) => entry.id === created.id)).toMatchObject({ code: created.code, label: "for <address>" });
+    const made = await admin(helper.harness, "POST", "/api/invites", { validDays: 7, maxUses: 1, accountDays: null, grants: [{ serverId: harness.jellyfinId, libraryIds: ["lib-movies"] }] });
+    expect(made.json()).toMatchObject({ state: { joinOrigin, getStarted: text } });
+    // Saving the text as a moderator sees it changes nothing.
+    await admin(helper.harness, "PUT", "/api/invites/get-started", { text: state.getStarted });
+    expect((await adminState(harness)).getStarted).toBe(text);
+  });
 });
 
 describe("Plex sign-ins nobody finishes", () => {

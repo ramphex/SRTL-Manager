@@ -27,6 +27,7 @@ import * as schema from "../../db/schema";
 import { AppError, publicErrorMessage } from "../../errors";
 import { loadMediaServers, mediaServerClientIdentifier, mediaServerIdSchema, type MediaServerRecord } from "../mediaServers";
 import { PlexTvClient } from "../plexClient";
+import { withPublishedFields } from "../restrictedView";
 import { openSecret, sealSecret, secretPurposes } from "../secretBox";
 import { hashMatches, isCodeShaped, newInviteCode, newTicket, secretHash } from "./codes";
 import { finishFailedJoins, GrantStep, isJoining, isUndoing, joiningRef, retryUndo, undoFailedJoin, type JoinLog } from "./failedJoins";
@@ -209,14 +210,15 @@ export async function getInvitationsState(db: Db, options: { joinOrigin: string 
   const users = await db.select().from(schema.inviteUsers).orderBy(desc(schema.inviteUsers.id));
   const accounts = users.length ? await db.select().from(schema.inviteUserAccounts).where(inArray(schema.inviteUserAccounts.userId, users.map((user) => user.id))).orderBy(asc(schema.inviteUserAccounts.kind)) : [];
   const publicServers: InviteServer[] = servers.map((server) => ({ id: server.id, name: server.name, kind: server.kind, ready: isReady(server) }));
-  return {
+  // The join page gives both to anyone with a link.
+  return withPublishedFields({
     invites: invites.map((row) => toInviteRecord(row, servers)),
     // Someone in the middle of joining is listed once they have.
     users: users.filter((user) => !isJoining(accounts.filter((account) => account.userId === user.id))).map((user) => toJoinedUser(user, accounts, servers, invites)),
     servers: publicServers,
     getStarted: await getGetStarted(db),
     joinOrigin: options.joinOrigin
-  };
+  }, ["getStarted", "joinOrigin"]);
 }
 
 // --- Public join side ---
