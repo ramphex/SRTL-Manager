@@ -156,7 +156,7 @@ Error responses from the API never include stack traces, file paths, database te
 
 ### Stack management
 
-`SRTL_STACKS=true` turns on the Stacks page and its `/api/stacks` routes. It is off by default. It needs `srtl-stack-helper` installed on the host, with its socket folder and secret mounted into the `api` and `worker` services. Set `SRTL_STACK_HELPER_SECRET_FILE` to the secret's path inside the containers. `SRTL_STACK_HELPER_SOCKET` defaults to `/run/srtl-stack-helper/helper.sock`. SRTL never gets the Docker socket. See [stack management](docs/stack-management.md) for installation, the boot order, and how the pause works.
+`SRTL_STACKS=true` turns on the Stacks page and its `/api/stacks` routes. It is off by default. It needs `srtl-stack-helper` installed on the host, with its socket folder mounted into the `api` and `worker` services. `api` gets the helper's full secret and `worker` its status-only secret, both at the path in `SRTL_STACK_HELPER_SECRET_FILE`. `SRTL_STACK_HELPER_SOCKET` defaults to `/run/srtl-stack-helper/helper.sock`. SRTL never gets the Docker socket. See [stack management](docs/stack-management.md) for installation, the boot order, and how the pause works.
 
 ### Invitations
 
