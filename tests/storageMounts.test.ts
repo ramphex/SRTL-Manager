@@ -2,13 +2,14 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp, type AppContext } from "../src/server/app";
 import { setSetting } from "../src/server/db/database";
 import * as schema from "../src/server/db/schema";
 import { JobWorker } from "../src/server/jobs/jobRunner";
 import type { CopyCommandRunner } from "../src/server/lib/copier";
 import { markOnboardingCompleteForExistingInstall } from "../src/server/lib/onboarding";
+import { setAsidePath } from "../src/server/lib/setAsideDelete";
 import { storageRootProblem } from "../src/server/lib/storageMounts";
 import type { PathsSettings, StoragePolicyKind } from "../src/shared/types";
 import { recordSymlinkScan } from "./scanFixtures";
@@ -176,6 +177,8 @@ describe("copying with the destination storage unmounted", () => {
 });
 
 describe("deleting the remote source after a copy", () => {
+  afterEach(() => vi.restoreAllMocks());
+
   /** A link SRTL has scanned, so it is tied to the inventory row of its source like every real one. */
   async function scannedLink(name: string) {
     const sourcePath = await put(path.join(paths.remoteDir, name, `${name}.mkv`));
@@ -256,5 +259,84 @@ describe("deleting the remote source after a copy", () => {
     const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
     expect((await runJob(jobId)).messages.join("\n")).toMatch(/Kept remote source/);
     await expect(exists(link.targetPath)).resolves.toBe(true);
+  });
+
+  it.each([["directly", (source: string) => source], ["through its folder", (source: string) => path.dirname(source)]])("keeps the source when a link made since the last scan uses it %s", async (_how, target) => {
+    const { link, messages } = await copyThen(async ({ targetPath }) => {
+      await fs.mkdir(path.join(paths.symlinkDir, "movies/New"), { recursive: true });
+      await fs.symlink(target(targetPath), path.join(paths.symlinkDir, "movies/New/New"));
+    });
+    expect(messages).toMatch(/Kept remote source .*New still points to it/);
+    await expect(exists(link.targetPath)).resolves.toBe(true);
+  });
+
+  it("keeps the source when the library cannot be read, or is not there", async () => {
+    await scannedLink("B");
+    await scannedLink("C");
+    const { link, messages } = await copyThen(() => unmount(path.join(paths.symlinkDir, "movies")));
+    expect(messages).toContain("Kept remote source");
+    await expect(exists(link.targetPath)).resolves.toBe(true);
+  });
+
+  it("reads the library once for a job, however many sources it deletes", async () => {
+    const links = [await scannedLink("A"), await scannedLink("B"), await scannedLink("C")];
+    const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: links.map((link) => link.id) });
+    const read = vi.spyOn(fs, "readdir");
+    expect((await runJob(jobId)).messages.filter((message) => message === "Deleted remote source after verified copy")).toHaveLength(3);
+    expect(read.mock.calls.filter(([folder]) => folder === path.join(paths.symlinkDir, "movies"))).toHaveLength(1);
+  });
+
+  it("keeps the only copy when the remote storage also contains the local one", async () => {
+    const link = await scannedLink("A");
+    const copy = path.join(paths.localDir, "movies/A/A.mkv");
+    // Storage that combines others shows the same file twice, with nothing in common but what happens to it.
+    const twin = (file: unknown) => (path.dirname(String(file)) === path.dirname(link.targetPath) ? path.join(path.dirname(copy), path.basename(String(file))) : null);
+    const [rename, unlink] = [fs.rename.bind(fs), fs.unlink.bind(fs)];
+    vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      await rename(from, to);
+      if (twin(from)) await rename(twin(from)!, twin(to)!);
+    });
+    vi.spyOn(fs, "unlink").mockImplementation(async (file) => {
+      await unlink(file);
+      if (twin(file)) await unlink(twin(file)!);
+    });
+    const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
+    expect((await runJob(jobId)).messages.join("\n")).toMatch(/Kept remote source .*the copy and the source are the same file/);
+    await expect(fs.readFile(copy, "utf8")).resolves.toBe("sample content");
+    await expect(fs.readFile(link.targetPath, "utf8")).resolves.toBe("sample content");
+    await expect(fs.readdir(path.dirname(link.targetPath))).resolves.toEqual(["A.mkv"]);
+  });
+
+  it("keeps the source on storage that cannot rename", async () => {
+    const link = await scannedLink("A");
+    const rename = fs.rename.bind(fs);
+    vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      if (String(from) === link.targetPath) throw Object.assign(new Error("not supported"), { code: "ENOTSUP" });
+      await rename(from, to);
+    });
+    const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
+    expect(await runJob(jobId)).toMatchObject({ status: "completed", messages: expect.arrayContaining([expect.stringMatching(/Kept remote source .*could not rename it/)]) });
+    await expect(exists(link.targetPath)).resolves.toBe(true);
+  });
+
+  it("picks up a delete that a crash interrupted, and says so", async () => {
+    const link = await scannedLink("A");
+    const rename = fs.rename.bind(fs);
+    const block = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      if (String(from) === link.targetPath) throw Object.assign(new Error("not supported"), { code: "ENOTSUP" });
+      await rename(from, to);
+    });
+    const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
+    await runJob(jobId);
+    block.mockRestore();
+    const [operation] = await ctx.database.db.select().from(schema.copyOperations).where(eq(schema.copyOperations.jobId, jobId));
+    await fs.rename(link.targetPath, setAsidePath(link.targetPath, operation!.id));
+    await ctx.database.db.update(schema.jobs).set({ status: "queued", finishedAt: null }).where(eq(schema.jobs.id, jobId));
+
+    const { messages } = await runJob(jobId);
+    expect(messages).toContain("Put back a remote source that was being deleted when the worker stopped");
+    expect(messages).toContain("Deleted remote source after verified copy");
+    await expect(fs.readdir(path.dirname(link.targetPath))).resolves.toEqual([]);
+    await expect(fs.readFile(link.linkPath, "utf8")).resolves.toBe("sample content");
   });
 });

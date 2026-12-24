@@ -457,6 +457,13 @@ export const workerHeartbeats = pgTable(
   (table) => [index("worker_heartbeats_status_heartbeat_idx").on(table.status, table.heartbeatAt)]
 );
 
+/** Where link targets written inside a storage location really lead, from symlink scans. See lib/linkTargets.ts. */
+export const linkTargetStates = pgTable("link_target_states", {
+  targetPath: text("target_path").primaryKey(),
+  state: text("state").notNull(),
+  realPath: text("real_path")
+});
+
 export const copyOperations = pgTable(
   "copy_operations",
   {

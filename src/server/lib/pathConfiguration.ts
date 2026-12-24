@@ -1578,6 +1578,8 @@ export async function runPathMigration(db: Db, migrationId: number, ctx: PathMig
       await rebaseMissingMediaLinks(leaseDb, "link_path", sourcePaths.symlinkDir, targetPaths.symlinkDir);
       await rebaseMissingMediaLinks(leaseDb, "target_path", sourcePaths.localDir, targetPaths.localDir);
       await rebaseMissingMediaLinks(leaseDb, "target_path", sourcePaths.remoteDir, targetPaths.remoteDir);
+      // Named after the old locations; the next look at each link records them again.
+      await leaseDb.delete(schema.linkTargetStates);
       const copySources = await leaseDb.select().from(schema.copySources);
       for (const row of copySources) {
         const rebased = rebaseCopySourceRow(row, sourcePaths, targetPaths);

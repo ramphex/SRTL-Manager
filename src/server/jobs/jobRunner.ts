@@ -25,7 +25,7 @@ import type { MediaExpectation } from "../lib/mediaIntegrity";
 import { deletedTitleLinksForJob, executeOrphanPurgeOperation, extraSymlinksForPurge, findCameBack, KeepsComingBackError, linkToFolderAbove, markCameBack, maxDeleteRounds, noteListedOnly, operationsForJob, recheckCandidates, restoreHeldOrphan, purgeableDamagedFiles, purgeableLeftoverFolders, purgeableOrphans, queueReRequestsForJob, rootPathFor, symlinkInventoryStaleness, titleRelativePath } from "./orphanPurge";
 import { queueRescansForJob, queueSearchesForRemovedLinks, rescanSummaryText, titlesWithReRequest, type DeletedTitleLinks } from "../lib/reRequests";
 import type { ArrRescanSummary } from "../../shared/reRequests";
-import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, canonicalPathForClaim, sameEntry, withFilesystemTimeout } from "../lib/filesystemSafety";
+import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, canonicalPathForClaim, openRegularFile, sameEntry, withFilesystemTimeout } from "../lib/filesystemSafety";
 import { isMediaFile, isPathInside } from "../lib/media";
 import { isPathConfigurationBlocked, runPathMigration } from "../lib/pathConfiguration";
 import { completeOnboardingScan } from "../lib/onboarding";
@@ -49,6 +49,9 @@ import { brokenLinkMountChecks, brokenLinkRows, brokenLinkSafety, brokenLinkTarg
 import { extraLinkCovering, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
 import { admissionErrorFrom, jobErrorMessage as errorMessage } from "./jobErrors";
 import { currentLinkCounts, EmptiedSectionsError, recordLinkDrops } from "../lib/linkDrops";
+import { addLibraryLinksOnDisk } from "../lib/libraryLinksOnDisk";
+import { linkTargetState, storageRootsOf } from "../lib/linkTargets";
+import { deleteAfterSettingAside, putBackSetAside, setAsidePath } from "../lib/setAsideDelete";
 import { assertStorageMounted } from "../lib/storageMounts";
 import { runWatchSyncJob, type WatchSyncJobOptions } from "../lib/watchSyncEngine";
 import { runBackup, type BackupRuntime } from "../lib/backups";
@@ -1392,8 +1395,9 @@ async function sectionsLinkingFile(db: DbExecutor, filePath: string, exceptLinkI
     await db.execute<{ section: string }>(sql`
       select distinct ml.section from media_links ml
       left join storage_files sf on sf.id = ml.resolved_storage_file_id
+      left join link_target_states lts on lts.target_path = ml.target_path
       where ml.missing_since is null
-        and (ml.target_path = ${filePath} or sf.file_path = ${filePath})
+        and (ml.target_path = ${filePath} or sf.file_path = ${filePath} or lts.real_path = ${filePath})
         ${exceptLinkId === undefined ? sql`` : sql`and ml.id <> ${exceptLinkId}`}
       order by ml.section
     `)
@@ -1421,12 +1425,52 @@ async function assertCopyInstalled(db: DbExecutor, paths: PathsSettings, operati
 
 /** What protects remote sources from deletion after a copy, read once per job. */
 interface SourceDeleteGuard {
-  staleWarning: string | null;
-  extra: ExtraSymlinks;
+  /** Why no source may be deleted, or null. */
+  problem: string | null;
+  /** Everything a link uses: library links as they are on disk now, and links in extra folders. */
+  inUse: ExtraSymlinks;
 }
 
-async function sourceDeleteGuard(db: DbExecutor, paths: PathsSettings): Promise<SourceDeleteGuard> {
-  return { staleWarning: (await symlinkInventoryStaleness(db)).warning, extra: await extraSymlinksForPurge(db, paths) };
+async function sourceDeleteGuard(db: DbExecutor, paths: PathsSettings, signal: AbortSignal): Promise<SourceDeleteGuard> {
+  const inUse: ExtraSymlinks = { folders: [], targets: new Map(), linkCount: 0, unmatchedCount: 0, problems: [] };
+  try {
+    // As for any remote file: without a recent scan, nothing says which links the library should have.
+    const { warning } = await symlinkInventoryStaleness(db);
+    if (warning) return { problem: warning, inUse };
+    const extra = await extraSymlinksForPurge(db, paths);
+    await addLibraryLinksOnDisk(db, extra, paths, await getSectionSettings(db), signal);
+    return { problem: null, inUse: extra };
+  } catch (error: unknown) {
+    return { problem: errorMessage(error), inUse };
+  }
+}
+
+/** Opens a file and reads its start, so an answer from a cache is not taken for the file. */
+async function assertFileOpens(filePath: string, sizeBytes: number): Promise<void> {
+  const handle = await withFilesystemTimeout(openRegularFile(filePath), `Opening ${filePath}`);
+  try {
+    if ((await handle.stat()).size !== sizeBytes) throw new Error("the copy does not have the size that was verified");
+    if (sizeBytes > 0 && (await withFilesystemTimeout(handle.read(Buffer.alloc(1), 0, 1, 0), `Reading ${filePath}`)).bytesRead !== 1) throw new Error("the copy could not be read");
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/** Puts back remote sources a worker had set aside when it stopped, so the delete starts over or the copy can be undone. */
+async function restoreSetAsideSources(db: Db, jobId: number, ctx: JobContext): Promise<void> {
+  const operations = await db.select().from(schema.copyOperations).where(and(eq(schema.copyOperations.jobId, jobId), eq(schema.copyOperations.stage, "committed")));
+  for (const operation of operations) {
+    const sourcePath = path.resolve(operation.sourcePath);
+    const asidePath = setAsidePath(sourcePath, operation.id);
+    try {
+      if (await ctx.withLease(() => putBackSetAside(sourcePath, asidePath))) {
+        await ctx.event("warn", "Put back a remote source that was being deleted when the worker stopped", { sourcePath });
+      }
+    } catch (error: unknown) {
+      if (error instanceof LeaseLostError || (error instanceof Error && error.name === "LeaseLostError")) throw error;
+      await ctx.event("error", `Remote source ${sourcePath} was being deleted when the worker stopped: ${errorMessage(error)}`, { sourcePath, asidePath });
+    }
+  }
 }
 
 // Deletes a copy's remote source only when the copy is provably in place, and the source is the file that was verified and nothing else uses it.
@@ -1437,36 +1481,55 @@ async function deleteVerifiedRemoteSource(db: DbExecutor, paths: PathsSettings, 
     if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
     throw error;
   });
-  if (!stat) return false;
+  const asidePath = setAsidePath(sourcePath, operation.id);
+  if (!stat) {
+    if (await fs.lstat(asidePath).then(() => true, () => false)) throw new Error(`it is still set aside at ${asidePath}`);
+    return false;
+  }
   if (!stat.isFile()) throw new Error("source is no longer a regular file");
   if (operation.sizeBytes !== null && stat.size !== Number(operation.sizeBytes)) throw new Error("source changed after the copy was verified");
-  if ((await sectionsLinkingFile(db, sourcePath)).length > 0) {
-    const others = await sectionsLinkingFile(db, sourcePath, operation.mediaLinkId);
-    throw new Error(`another symlink still points to it${others.length > 0 ? ` (in ${others.join(", ")})` : ""}`);
-  }
-  const activeCopy = (
-    await db.execute<{ id: number }>(sql`
-      select id from copy_operations
-      where id <> ${operation.id} and stage not in ('committed', 'failed', 'rolled_back')
-        and ${sourcePath} in (source_path, destination_path, coalesce(temp_path, ''), coalesce(displaced_path, ''))
-      limit 1
-    `)
-  ).rows[0];
-  if (activeCopy) throw new Error("another copy is using it");
-  const folderLink = await linkToFolderAbove(db, path.dirname(sourcePath));
-  if (folderLink) throw new Error(`symlink ${folderLink} points to a folder holding it`);
-  const extraLink = extraLinkCovering(guard.extra, sourcePath);
-  if (extraLink) throw new Error(`symlink ${extraLink} still points to it`);
-  // As for any remote file: a link no recent scan has seen would be broken by the delete.
-  if (guard.staleWarning) throw new Error(guard.staleWarning);
-  const realSource = await assertExistingPathInside(paths.remoteDir, sourcePath, "Remote source");
   await assertCopyInstalled(db, paths, operation);
+  if (guard.problem) throw new Error(guard.problem);
+  // The source may itself be reached through a symlink in storage; links to the file under its own path count as well.
+  const target = await linkTargetState(sourcePath, await storageRootsOf(paths));
+  if (target.state === "unfollowed") throw new Error("the path to it could not be followed");
+  for (const usedPath of target.realPath ? [sourcePath, target.realPath] : [sourcePath]) {
+    if ((await sectionsLinkingFile(db, usedPath)).length > 0) {
+      const others = await sectionsLinkingFile(db, usedPath, operation.mediaLinkId);
+      throw new Error(`another symlink still points to it${others.length > 0 ? ` (in ${others.join(", ")})` : ""}`);
+    }
+    const activeCopy = (
+      await db.execute<{ id: number }>(sql`
+        select id from copy_operations
+        where id <> ${operation.id} and stage not in ('committed', 'failed', 'rolled_back')
+          and ${usedPath} in (source_path, destination_path, coalesce(temp_path, ''), coalesce(displaced_path, ''))
+        limit 1
+      `)
+    ).rows[0];
+    if (activeCopy) throw new Error("another copy is using it");
+    const folderLink = await linkToFolderAbove(db, path.dirname(usedPath));
+    if (folderLink) throw new Error(`symlink ${folderLink} points to a folder holding it`);
+    const link = extraLinkCovering(guard.inUse, usedPath);
+    if (link) throw new Error(`symlink ${link} still points to it`);
+  }
+  const realSource = await assertExistingPathInside(paths.remoteDir, sourcePath, "Remote source");
   const [source, copy] = await Promise.all([readCopyFileIdentity(sourcePath), readCopyFileIdentity(operation.destinationPath)]);
   if (!source || !copy || (source.dev === copy.dev && source.ino === copy.ino) || realSource === (await fs.realpath(operation.destinationPath))) {
     throw new Error("the copy and the source are the same file");
   }
   if (!sameEntry(stat, await fs.lstat(sourcePath))) throw new Error("source was replaced while it was being checked");
-  await withFilesystemTimeout(fs.unlink(sourcePath), `Deleting remote source ${sourcePath}`);
+  await deleteAfterSettingAside({
+    filePath: sourcePath,
+    asidePath,
+    expected: stat,
+    confirm: async () => {
+      // On a remote location that also contains the local one, the copy may have been renamed along with the source.
+      const shadow = path.join(path.dirname(path.resolve(operation.destinationPath)), path.basename(asidePath));
+      if (await fs.lstat(shadow).then(() => true, (error: unknown) => !(error instanceof Error && "code" in error && error.code === "ENOENT"))) throw new Error("the copy and the source are the same file");
+      await assertCopyInstalled(db, paths, operation);
+      await assertFileOpens(path.resolve(operation.destinationPath), Number(operation.sizeBytes ?? stat.size));
+    }
+  });
   const timestamp = nowIso();
   await db.update(schema.storageFiles).set({ missingSince: timestamp, updatedAt: timestamp }).where(eq(schema.storageFiles.filePath, sourcePath));
   // Copy history would otherwise offer this source for a later copy back to remote.
@@ -5781,6 +5844,7 @@ export class JobWorker {
     // Path-blocked copy jobs are admitted only to reconcile and roll back their
     // durable journal. Mark the context cancelled before replaying that journal.
     await ctx.isCancelled();
+    if (normalizedOptions.deleteRemoteSource) await restoreSetAsideSources(this.db, ctx.jobId, ctx);
     await reconcileCopyOperationsForJob(this.db, ctx.jobId, paths, ctx);
 
     const allLinks = await listMediaLinks(this.db, undefined, "current");
@@ -6214,6 +6278,14 @@ export class JobWorker {
       }
       await ctx.event("warn", "Copy job terminated; completed copy changes rolled back", { rolledBack, warnings });
     };
+    // Reading every library link takes a while on a large library, so it happens once, before the final transaction.
+    let sourceGuard: SourceDeleteGuard | null = null;
+    const readLinksBeforeDeletes = async () => {
+      // Where the links lead decides which previous local files are still in use as well.
+      if (replacementCandidateEntries.size > 0) await extraSymlinksForPurge(this.db, paths).catch(() => undefined);
+      if (!normalizedOptions.deleteRemoteSource || normalizedOptions.direction !== "to_local" || !copyBehavior.byteCompare) return;
+      sourceGuard = await sourceDeleteGuard(this.db, paths, ctx.signal);
+    };
     // Copies that finished stay installed when a job fails on other items, so their replaced local
     // files and displaced backups are finalized either way. Only a terminated job rolls everything back.
     const finalizeCompletedCopies = async (leaseDb: DbExecutor) => {
@@ -6278,12 +6350,11 @@ export class JobWorker {
         if (!copyBehavior.byteCompare) {
           finalizationWarnings.push("Remote sources were kept because this copy ran without byte comparison");
         } else {
-          let guard: SourceDeleteGuard | null = null;
           for (const operation of committedOperations) {
             if (operation.resultStatus !== "copied" && operation.resultStatus !== "repointed") continue;
             try {
-              guard ??= await sourceDeleteGuard(leaseDb, paths);
-              const removed = await deleteVerifiedRemoteSource(leaseDb, paths, operation, guard);
+              if (!sourceGuard) throw new Error("the library's symlinks were not read");
+              const removed = await deleteVerifiedRemoteSource(leaseDb, paths, operation, sourceGuard);
               if (removed) {
                 await leaseDb.insert(schema.jobEvents).values({
                   jobId: ctx.jobId,
@@ -6321,6 +6392,7 @@ export class JobWorker {
       });
       if (copied + repointed > 0) {
         await setCopyProgress("symlinking", "Finalizing replacements for completed copies");
+        await readLinksBeforeDeletes();
         await ctx.withLeaseDb(finalizeCompletedCopies);
       }
       await setCopyProgress(partialFailure ? "partially_failed" : "failed", failureMessage);
@@ -6333,6 +6405,7 @@ export class JobWorker {
       }
       await setCopyProgress("completed", links.length === 0 && alreadyCompleted === 0 ? "No matching media found" : "Copy job finished");
       await ctx.event("info", "Copy job finished processing media", { total, copied, repointed, skipped, conflicts, failed, unavailable });
+      if (copied + repointed > 0) await readLinksBeforeDeletes();
       const finalized = await ctx.finishCompletedIsolated(finalizeCompletedCopies);
       if (finalized) return;
       await rollbackCancelledCopy();

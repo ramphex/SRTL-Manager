@@ -6,6 +6,7 @@ import * as schema from "./schema";
 import type { DefaultStoragePolicy, SectionContentType, SectionSettings } from "../../shared/types";
 import { inferSectionContentType, normalizeSectionContentType } from "../../shared/sections";
 import { applyMediaServerKeyMigration, applyMediaServerKindMigration, applyMediaServerMigration } from "./mediaServerMigration";
+import { applyLinkTargetMigration } from "./linkTargetMigration";
 import { applyInvitationMigration } from "./invitationMigration";
 import { applyWatchSyncMigration } from "./watchSyncMigration";
 import { applyBackupMigration } from "./backupMigration";
@@ -37,7 +38,7 @@ export interface DatabaseOpenOptions {
   discardUnreadableCredentials?: boolean;
 }
 
-export const currentSchemaVersion = 41;
+export const currentSchemaVersion = 42;
 
 const ddl = [
   `CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`,
@@ -1119,6 +1120,18 @@ async function initializeDatabase(pool: Pool): Promise<void> {
         // Invite links for Plex and Jellyfin, and the people who joined through them.
         await applyInvitationMigration(client);
         await client.query(`INSERT INTO schema_migrations (version, name, applied_at) VALUES (41, 'invitations', $1)`, [nowIso()]);
+        await client.query("COMMIT");
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      }
+    }
+    if (!applied.has(42)) {
+      await client.query("BEGIN");
+      try {
+        // Where library links into storage really lead, so a link through a symlinked folder protects its file.
+        await applyLinkTargetMigration(client);
+        await client.query(`INSERT INTO schema_migrations (version, name, applied_at) VALUES (42, 'link_target_states', $1)`, [nowIso()]);
         await client.query("COMMIT");
       } catch (error) {
         await client.query("ROLLBACK");

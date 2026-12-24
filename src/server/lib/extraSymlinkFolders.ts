@@ -2,7 +2,9 @@ import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { PathsSettings } from "../../shared/types";
+import type { DbExecutor } from "../db/database";
 import { withFilesystemTimeout } from "./filesystemSafety";
+import { followLinkTargets, isInStorage, linkTargetState, storagePathOf, storageRootsOf, type LinkTargetState, type LinkToFollow, type StorageRoot } from "./linkTargets";
 import { isPathInside } from "./media";
 
 let configured: string[] = [];
@@ -35,6 +37,8 @@ export function extraSymlinkFolderProblems(folders: string[], paths: PathsSettin
   return problems;
 }
 
+type FollowedLink = { linkPath: string; targetPath: string };
+
 export interface ExtraSymlinks {
   folders: string[];
   // Each file or folder a link resolves to inside a storage root, with one link that points there.
@@ -44,8 +48,8 @@ export interface ExtraSymlinks {
   unmatchedCount: number;
   // Library links that reach storage by another spelling of its path, and are in `targets` as well.
   libraryLinks?: Set<string>;
-  // Library links that lead outside both storage roots and cannot be followed right now, by the last part of their target.
-  unfollowed?: Map<string, { linkPath: string; targetPath: string }>;
+  // Library links that cannot be followed right now, by the last part of their target. Many can share one, such as "Season 01".
+  unfollowed?: Map<string, FollowedLink[]>;
   // Anything here means the targets are incomplete, so nothing may be purged on the strength of them.
   problems: string[];
 }
@@ -62,36 +66,46 @@ function reasonOf(error: unknown): string {
   return errorCode(error) ?? (error instanceof Error ? error.message : String(error));
 }
 
-type StorageRoot = { root: string; real: string };
-
-async function storageRootsOf(paths: PathsSettings): Promise<StorageRoot[]> {
-  return Promise.all(
-    [paths.localDir, paths.remoteDir].filter(Boolean).map(async (configuredRoot) => {
-      const root = path.resolve(configuredRoot);
-      return { root, real: await withFilesystemTimeout(fs.realpath(root), `Resolving ${root}`).catch(() => root) };
-    })
-  );
-}
-
-function storagePathOf(real: string, storageRoots: StorageRoot[]): string | null {
-  const storage = storageRoots.find((candidate) => isPathInside(candidate.real, real));
-  return storage ? path.join(storage.root, path.relative(storage.real, real)) : null;
-}
-
 const resolveConcurrency = 16;
 
 /**
- * Adds library links whose targets are written outside both storage roots but still end up at a stored file, for
- * example through a second mount or a symlinked folder. Without this they would not protect the file they use.
- * One that cannot be followed right now may lead there too, so files with its name count as in use.
+ * Adds links whose written target is not the file they use: one outside both storage locations, such as a second mount,
+ * or one that passes through a symlink inside storage. Without this they would not protect that file. One that cannot
+ * be followed right now may lead to any file with its name, so those count as in use.
  */
-export async function addIndirectLibraryLinks(extra: ExtraSymlinks, paths: PathsSettings, links: Array<{ linkPath: string; targetPath: string }>): Promise<void> {
-  const roots = [paths.localDir, paths.remoteDir].filter(Boolean);
-  const outside = links.filter((link) => !roots.some((root) => isPathInside(root, link.targetPath)));
-  if (outside.length === 0) return;
+export async function addIndirectLinks(db: DbExecutor, extra: ExtraSymlinks, paths: PathsSettings, links: LinkToFollow[], options: { limit?: number } = {}): Promise<void> {
+  if (links.length === 0) return;
   const storageRoots = await storageRootsOf(paths);
-  const libraryLinks = new Set<string>();
-  const unfollowed = new Map<string, { linkPath: string; targetPath: string }>();
+  const libraryLinks = (extra.libraryLinks ??= new Set<string>());
+  const unfollowed = (extra.unfollowed ??= new Map<string, FollowedLink[]>());
+  const use = (link: FollowedLink, target: string) => {
+    if (extra.targets.has(target)) return;
+    extra.targets.set(target, link.linkPath);
+    libraryLinks.add(link.linkPath);
+  };
+  const cannotFollow = ({ linkPath, targetPath }: FollowedLink) => {
+    const name = path.basename(targetPath);
+    const sameName = unfollowed.get(name);
+    if (!sameName) unfollowed.set(name, [{ linkPath, targetPath }]);
+    else if (!sameName.some((other) => other.linkPath === linkPath)) sameName.push({ linkPath, targetPath });
+  };
+
+  const outside: LinkToFollow[] = [];
+  const unknown: LinkToFollow[] = [];
+  for (const link of links) {
+    if (!isInStorage(link.targetPath, storageRoots)) outside.push(link);
+    else if (link.state === "indirect" && link.realPath) use(link, link.realPath);
+    // One that led nowhere at the last scan may lead somewhere now.
+    else if (link.state !== "direct") unknown.push(link);
+  }
+  if (options.limit === undefined || unknown.length <= options.limit) {
+    const states = await followLinkTargets(db, unknown.map((link) => link.targetPath), storageRoots);
+    for (const link of unknown) {
+      const found = states.get(link.targetPath);
+      if (found?.state === "indirect" && found.realPath) use(link, found.realPath);
+      else if (found?.state === "unfollowed") cannotFollow(link);
+    }
+  }
   let next = 0;
   await Promise.all(
     Array.from({ length: Math.min(resolveConcurrency, outside.length) }, async () => {
@@ -99,36 +113,50 @@ export async function addIndirectLibraryLinks(extra: ExtraSymlinks, paths: Paths
         const link = outside[next++]!;
         const real = await withFilesystemTimeout(fs.realpath(link.targetPath), `Resolving symlink ${link.linkPath}`).catch(() => null);
         if (real === null) {
-          unfollowed.set(path.basename(link.targetPath), link);
+          cannotFollow(link);
           continue;
         }
         const target = storagePathOf(real, storageRoots);
-        if (!target || extra.targets.has(target)) continue;
-        extra.targets.set(target, link.linkPath);
-        libraryLinks.add(link.linkPath);
+        if (target) use(link, target);
       }
     })
   );
-  extra.libraryLinks = libraryLinks;
-  extra.unfollowed = unfollowed;
+}
+
+function unfollowedLinks(extra: ExtraSymlinks): FollowedLink[] {
+  return [...(extra.unfollowed?.values() ?? [])].flat();
 }
 
 /** Whether a link that cannot be followed may lead to this path: the same file name, or the same folder in the same parent. */
 function unfollowedLinkTo(extra: ExtraSymlinks, targetPath: string): string | null {
   if (!extra.unfollowed?.size) return null;
   const file = extra.unfollowed.get(path.basename(targetPath));
-  if (file) return file.linkPath;
+  if (file?.[0]) return file[0].linkPath;
   for (let current = path.dirname(targetPath); path.dirname(current) !== current; current = path.dirname(current)) {
-    const folder = extra.unfollowed.get(path.basename(current));
-    if (folder && path.basename(path.dirname(folder.targetPath)) === path.basename(path.dirname(current))) return folder.linkPath;
+    const parentName = path.basename(path.dirname(current));
+    const folder = extra.unfollowed.get(path.basename(current))?.find((link) => path.basename(path.dirname(link.targetPath)) === parentName);
+    if (folder) return folder.linkPath;
   }
   return null;
+}
+
+const rememberedStates = new Map<string, { at: number; state: LinkTargetState }>();
+const rememberStatesMs = 10 * 60_000;
+
+// The folders are read again for every purged file, so where their targets lead is only looked up now and then.
+async function rememberedTargetState(target: string, storageRoots: StorageRoot[]): Promise<LinkTargetState> {
+  const remembered = rememberedStates.get(target);
+  if (remembered && Date.now() - remembered.at < rememberStatesMs) return remembered.state;
+  if (rememberedStates.size > 200_000) rememberedStates.clear();
+  const state = await linkTargetState(target, storageRoots);
+  if (state.state !== "unfollowed") rememberedStates.set(target, { at: Date.now(), state });
+  return state;
 }
 
 async function resolveTarget(linkPath: string, storageRoots: StorageRoot[]): Promise<string | null> {
   const raw = await withFilesystemTimeout(fs.readlink(linkPath), `Reading symlink ${linkPath}`);
   const target = path.resolve(path.dirname(linkPath), raw);
-  if (storageRoots.some(({ root }) => isPathInside(root, target))) return target;
+  if (isInStorage(target, storageRoots)) return (await rememberedTargetState(target, storageRoots)).realPath ?? target;
   // A link to another link, such as one in the library, still ends up at a stored file.
   const real = await withFilesystemTimeout(fs.realpath(target), `Resolving symlink ${linkPath}`).catch(() => null);
   if (!real) return null;
@@ -177,7 +205,7 @@ export async function readExtraSymlinks(paths: PathsSettings, sections: string[]
 }
 
 export function isLibraryLink(extra: ExtraSymlinks, linkPath: string): boolean {
-  return Boolean(extra.libraryLinks?.has(linkPath)) || [...(extra.unfollowed?.values() ?? [])].some((link) => link.linkPath === linkPath);
+  return Boolean(extra.libraryLinks?.has(linkPath)) || unfollowedLinks(extra).some((link) => link.linkPath === linkPath);
 }
 
 /** The link that points at this path or at a folder above it. Links are often made to a whole release folder. */
@@ -200,7 +228,7 @@ export function extraLinkTouchingFolder(extra: ExtraSymlinks, directory: string)
   const covering = extraLinkCovering(extra, directory);
   if (covering) return covering;
   for (const [target, link] of extra.targets) if (isPathInside(directory, target)) return link;
-  for (const link of extra.unfollowed?.values() ?? []) if (path.basename(path.dirname(link.targetPath)) === path.basename(directory)) return link.linkPath;
+  for (const link of unfollowedLinks(extra)) if (path.basename(path.dirname(link.targetPath)) === path.basename(directory)) return link.linkPath;
   return null;
 }
 

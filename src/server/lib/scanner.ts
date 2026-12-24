@@ -2,7 +2,8 @@ import fs from "node:fs/promises";
 import type { Dir, Dirent } from "node:fs";
 import path from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
-import { emptiedSection, EmptiedSectionsError } from "./linkDrops";
+import { assertTitlesNotLostWithSection, countOf, emptiedSection, EmptiedSectionsError, sectionLinksOf, type SectionLinks } from "./linkDrops";
+import { isInStorage, linkTargetState, pruneLinkTargetStates, recordLinkTargetStates, storageRootsOf, type LinkTargetState, type StorageRoot } from "./linkTargets";
 import { and, count, desc, eq, getTableColumns, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
@@ -62,6 +63,8 @@ export interface ClassifiedLink {
   targetMtimeMs: number | null;
   targetAllocatedBytes?: number | null;
   targetReadError: string | null;
+  /** Where a target inside a storage location really leads; unset for one outside both. */
+  targetState?: LinkTargetState;
 }
 
 export interface ClassifiedStorageFile {
@@ -144,7 +147,8 @@ export async function classifySymlink(
   paths: PathsSettings,
   section: string,
   storagePolicies: StoragePolicyLookup,
-  verifyTargetReadability = false
+  verifyTargetReadability = false,
+  storageRoots?: StorageRoot[]
 ): Promise<ClassifiedLink> {
   const rawTargetPath = await withFilesystemTimeout(fs.readlink(linkPath), `Symlink target read for ${linkPath}`);
   const targetPath = path.isAbsolute(rawTargetPath) ? rawTargetPath : path.resolve(path.dirname(linkPath), rawTargetPath);
@@ -182,6 +186,9 @@ export async function classifySymlink(
     }
   }
 
+  // Asked right after the target itself was read, so the answer mostly comes from the system's cache.
+  const targetState = storageRoots && isInStorage(targetPath, storageRoots) ? await linkTargetState(targetPath, storageRoots) : undefined;
+
   let kind: LinkKind;
   if (!media) {
     kind = "non_media";
@@ -209,7 +216,8 @@ export async function classifySymlink(
     sizeBytes,
     targetMtimeMs,
     targetAllocatedBytes,
-    targetReadError
+    targetReadError,
+    ...(targetState ? { targetState } : {})
   };
 }
 
@@ -279,7 +287,8 @@ async function readDirectoryEntries(dir: string, label: string, enough?: (entrie
   }
 }
 
-async function walkSymlinks(
+/** Every symlink under a folder. Fails when any part of it cannot be read. */
+export async function walkSymlinks(
   root: string,
   isCancelled?: ScanCancellationCheck,
   onSymlinkDiscovered?: (linkPath: string) => Promise<void> | undefined
@@ -634,7 +643,7 @@ export async function scanLibrary(
   isCancelled?: ScanCancellationCheck,
   onProgress?: ScanActivityReporter,
   requiredStorageRoots: RequiredStorageRoot[] = [],
-  linksBefore: ReadonlyMap<string, number> = new Map()
+  linksBefore: ReadonlyMap<string, SectionLinks> = new Map()
 ): Promise<ScanResult> {
   const assertRequiredStorageRootsMounted = async () => {
     for (const required of requiredStorageRoots) await assertStorageRootMounted(paths, required);
@@ -681,6 +690,7 @@ export async function scanLibrary(
 
   if (options.scanSymlinks) {
     const emptied: LinkDrop[] = [];
+    const storageRoots = await storageRootsOf(paths);
     for (const section of symlinkSections) {
       await throwIfScanCancelled(isCancelled);
       const linksFoundBefore = links.length;
@@ -726,7 +736,7 @@ export async function scanLibrary(
               const linkPath = pending[index]!;
               try {
                 await throwIfScanCancelled(isCancelled);
-                classified[index] = await classifySymlink(linkPath, sectionRoot, paths, section, storagePolicies, Boolean(titleScopesBySection));
+                classified[index] = await classifySymlink(linkPath, sectionRoot, paths, section, storagePolicies, Boolean(titleScopesBySection), storageRoots);
               } catch (error) {
                 const fatal = await symlinkChangedSinceDiscovery(linkPath, error).then(
                   (changed) => (changed ? null : { error }),
@@ -764,9 +774,15 @@ export async function scanLibrary(
         const completedUpdate = reportSymlinkActivity("checking_symlinks", section, `Finished checking ${scanLabel}`, true);
         if (completedUpdate) await completedUpdate;
       }
-      if (links.length > linksFoundBefore) continue;
+      const known = countOf(linksBefore, section);
+      const found = sectionLinksOf(links.slice(linksFoundBefore).map((link) => link.itemName));
+      if (scopedTitles?.some((title) => (found.titles.get(title) ?? 0) < (known.titles.get(title) ?? 0))) {
+        const folders = new Set(await withFilesystemTimeout(fs.readdir(sectionRoot), `Reading symlink directory ${sectionRoot}`));
+        if (folders.size > 0) assertTitlesNotLostWithSection(settings.sectionTitles?.[section]?.trim() || section, known, scopedTitles, found, folders);
+      }
+      if (found.links > 0) continue;
       // An unmounted library folder lists nothing. Taking that as "no links" would turn every file it linked into an orphan.
-      const empty = emptiedSection(options, settings, section, linksBefore.get(section) ?? 0);
+      const empty = emptiedSection(options, settings, section, known.links);
       if (empty && (!scopedTitles?.length || (await withFilesystemTimeout(fs.readdir(sectionRoot), `Reading symlink directory ${sectionRoot}`)).length === 0)) emptied.push(empty);
     }
     if (emptied.length > 0) throw new EmptiedSectionsError(emptied, !titleScopesBySection);
@@ -1278,6 +1294,8 @@ export async function persistScanResult(db: Db, result: ScanResult, jobId: numbe
       await db.update(schema.mediaLinks).set({ missingSince: timestamp, updatedAt: timestamp }).where(idInList(schema.mediaLinks.id, batch));
     }
     missingLinks = missingLinkIds.length;
+    await recordLinkTargetStates(db, new Map(result.links.flatMap((link) => (link.targetState ? [[link.targetPath, link.targetState] as const] : []))));
+    if (!result.options.titleScopes?.length) await pruneLinkTargetStates(db);
 
     for (const summary of result.summaries) {
       await throwIfPersistenceCancelled(isCancelled);

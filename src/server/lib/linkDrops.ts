@@ -9,11 +9,53 @@ import { AppError } from "../errors";
  * library that shrank, and every file they pointed to would then look like an orphan. An emptied section fails its
  * scan; a big drop is kept here until the links are back or someone confirms it, and blocks orphan purges meanwhile.
  */
-export const linkDropLimits = { minimum: 50, share: 0.25 } as const;
+export const linkDropLimits = {
+  /** A quarter of the links, from this many on. */
+  minimum: 50,
+  share: 0.25,
+  /** More than half of a small section, from this many on. */
+  smallMinimum: 10,
+  /** Always, however large the section is. */
+  always: 1_000,
+  /** Fewer links than that are fine when they all belonged to this many titles, and another title kept its links. */
+  deletedTitles: 2
+} as const;
 
-export function isLinkDrop(current: number, previous: number): boolean {
+/** The current links of a library section, in all and by title. */
+export interface SectionLinks {
+  links: number;
+  titles: ReadonlyMap<string, number>;
+}
+
+const noLinks: SectionLinks = { links: 0, titles: new Map() };
+
+/** Whether so many links are gone that it matters which: too many for the size of the section, or simply many. */
+export function isLargeLinkLoss(current: number, previous: number): boolean {
   const lost = previous - current;
-  return lost >= linkDropLimits.minimum && lost >= previous * linkDropLimits.share;
+  return (
+    lost >= linkDropLimits.always ||
+    (lost >= linkDropLimits.minimum && lost >= previous * linkDropLimits.share) ||
+    (lost >= linkDropLimits.smallMinimum && lost > previous / 2)
+  );
+}
+
+/** Whether links disappeared the way they do when a folder is not mounted, and not because a title or two was deleted. */
+export function isLinkDrop(current: SectionLinks, previous: SectionLinks): boolean {
+  if (!isLargeLinkLoss(current.links, previous.links)) return false;
+  if (previous.links - current.links >= linkDropLimits.always) return true;
+  let reduced = 0;
+  for (const [title, links] of previous.titles) if ((current.titles.get(title) ?? 0) < links) reduced += 1;
+  return reduced > linkDropLimits.deletedTitles || reduced === previous.titles.size;
+}
+
+export function sectionLinksOf(titles: Iterable<string>): SectionLinks {
+  const counts = new Map<string, number>();
+  let links = 0;
+  for (const title of titles) {
+    counts.set(title, (counts.get(title) ?? 0) + 1);
+    links += 1;
+  }
+  return { links, titles: counts };
 }
 
 interface StoredLinkDrop {
@@ -24,13 +66,24 @@ interface StoredLinkDrop {
 
 const settingPrefix = "linkDrop:";
 
-export async function currentLinkCounts(db: DbExecutor): Promise<Map<string, number>> {
+export async function currentLinkCounts(db: DbExecutor): Promise<Map<string, SectionLinks>> {
   const rows = await db
-    .select({ section: schema.mediaLinks.section, links: sql<number>`count(*)::int` })
+    .select({ section: schema.mediaLinks.section, itemName: schema.mediaLinks.itemName, links: sql<number>`count(*)::int` })
     .from(schema.mediaLinks)
     .where(isNull(schema.mediaLinks.missingSince))
-    .groupBy(schema.mediaLinks.section);
-  return new Map(rows.map((row) => [row.section, Number(row.links)]));
+    .groupBy(schema.mediaLinks.section, schema.mediaLinks.itemName);
+  const sections = new Map<string, { links: number; titles: Map<string, number> }>();
+  for (const row of rows) {
+    const section = sections.get(row.section) ?? { links: 0, titles: new Map<string, number>() };
+    section.links += Number(row.links);
+    section.titles.set(row.itemName, Number(row.links));
+    sections.set(row.section, section);
+  }
+  return sections;
+}
+
+export function countOf(counts: ReadonlyMap<string, SectionLinks>, section: string): SectionLinks {
+  return counts.get(section) ?? noLinks;
 }
 
 async function storedDrops(db: DbExecutor, sections: string[]): Promise<Map<string, StoredLinkDrop>> {
@@ -51,19 +104,21 @@ async function storedDrops(db: DbExecutor, sections: string[]): Promise<Map<stri
 /** Whether a scan's confirmation covers what it found: the count may not have dropped much further since it was given. */
 function confirmed(options: ScanOptions, section: string, current: number): boolean {
   const seen = options.confirmFewerLinks?.[section];
-  return seen !== undefined && !isLinkDrop(current, seen);
+  return seen !== undefined && !isLargeLinkLoss(current, seen);
 }
 
-/** Compares the links of each fully scanned section before and after the scan was written, in the same transaction. */
-export async function recordLinkDrops(db: DbExecutor, options: ScanOptions, sections: string[], before: Map<string, number>): Promise<void> {
-  if (!options.scanSymlinks || options.titleScopes?.length || sections.length === 0) return;
+/** Compares the links of each scanned section before and after the scan was written, in the same transaction. */
+export async function recordLinkDrops(db: DbExecutor, options: ScanOptions, sections: string[], before: ReadonlyMap<string, SectionLinks>): Promise<void> {
+  if (!options.scanSymlinks || sections.length === 0) return;
   const [after, stored] = [await currentLinkCounts(db), await storedDrops(db, sections)];
   for (const section of sections) {
-    const current = after.get(section) ?? 0;
+    const current = countOf(after, section).links;
+    const open = stored.get(section);
     // The count from before the first drop stays the one to compare with, so scanning again does not clear it.
-    const previous = stored.get(section)?.previous ?? before.get(section) ?? 0;
+    const previous = open?.previous ?? countOf(before, section).links;
     const key = settingPrefix + section;
-    if (!isLinkDrop(current, previous) || confirmed(options, section, current)) {
+    const dropped = open ? isLargeLinkLoss(current, open.previous) : isLinkDrop(countOf(after, section), countOf(before, section));
+    if (!dropped || confirmed(options, section, current)) {
       if (stored.has(section)) await db.delete(schema.appSettings).where(and(inArray(schema.appSettings.key, [key])));
       continue;
     }
@@ -98,6 +153,33 @@ export class EmptiedSectionsError extends AppError {
       { code: "section_emptied" }
     );
   }
+}
+
+/** A title rescan found its titles gone along with much of their section. Nothing was written. */
+export class SectionMostlyGoneError extends AppError {
+  constructor(title: string, current: number, previous: number) {
+    super(
+      `Only ${current.toLocaleString()} of ${previous.toLocaleString()} symlinks in ${title} are still there. It may not be mounted, so nothing was changed. If they really are gone, run a full symlink scan.`,
+      409,
+      { code: "section_mostly_gone" }
+    );
+  }
+}
+
+/**
+ * Throws when rescanned titles lost links and the folders of the section's other titles are gone as well: the titles
+ * were not deleted then, the library folder is not there. `folders` is what the section folder lists now.
+ */
+export function assertTitlesNotLostWithSection(sectionTitle: string, known: SectionLinks, rescanned: string[], found: SectionLinks, folders: ReadonlySet<string>): void {
+  const titles = new Map<string, number>();
+  let links = 0;
+  for (const [title, count] of known.titles) {
+    const left = rescanned.includes(title) ? Math.min(count, found.titles.get(title) ?? 0) : folders.has(title) ? count : 0;
+    titles.set(title, left);
+    links += left;
+  }
+  const allGone = links === 0 && known.titles.size > linkDropLimits.deletedTitles;
+  if (allGone || isLinkDrop({ links, titles }, known)) throw new SectionMostlyGoneError(sectionTitle, links, known.links);
 }
 
 /** Why a section without a single link cannot be accepted, or null. `expected` is what the inventory has for it. */

@@ -7,7 +7,7 @@ import { getJsonSetting, getSectionSettings, nowIso, type Db, type DbExecutor } 
 import * as schema from "../db/schema";
 import { ConflictError, publicErrorMessage } from "../errors";
 import { parseEpisodeNumbers } from "../lib/episodeNumbers";
-import { addIndirectLibraryLinks, extraLinkCovering, extraLinkTouchingFolder, extraSymlinkFolders, extraSymlinkRefusal, isLibraryLink, readExtraSymlinks, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
+import { addIndirectLinks, extraLinkCovering, extraLinkTouchingFolder, extraSymlinkFolders, extraSymlinkRefusal, isLibraryLink, readExtraSymlinks, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
 import { assertExistingPathInside, assertPathParentInside, withFilesystemTimeout } from "../lib/filesystemSafety";
 import { openAndClose, openErrorCode, type OpenCheck } from "../lib/openCheck";
 import { assertStillInside, deleteHoldingEntry, ensureFolderInside, inspectHoldingEntry, moveIntoHoldingArea, moveOutOfHoldingArea, removeEmptyHoldingFolders } from "../lib/holdingArea";
@@ -17,6 +17,7 @@ import { effectiveIntegrity } from "../lib/mediaIntegrity";
 import { buildTitleIndex, matchReleaseTitles, releaseKeyOf, releaseNameOf, type IndexedTitle, type TitleIndex } from "../lib/releaseTitles";
 import { jobErrorMessage } from "./jobErrors";
 import { linkDropWarning, openLinkDrops } from "../lib/linkDrops";
+import { linksToFollow, linkTargetState, maxLinksFollowedAtOnce, storageRootsOf, unfollowedLinkCount } from "../lib/linkTargets";
 import { assertStorageMounted, StorageNotMountedError } from "../lib/storageMounts";
 import { completeSymlinkScanTimes, getInventoryScanTimestamps } from "../lib/scanner";
 import { unresolvedCopyReconciliation } from "./copyReconciliation";
@@ -282,7 +283,9 @@ export async function symlinkInventoryStaleness(db: DbExecutor, now = Date.now()
   if (never.length > 0) return { at, warning: `No complete symlink scan has finished for ${never.join(", ")}. ${rescan}` };
   const linkDrops = await openLinkDrops(db, settings);
   if (stale.length > 0) return { at, linkDrops, warning: `The last complete symlink scan of ${stale.join(", ")} started more than 24 hours ago. ${rescan}` };
-  return { at, linkDrops, warning: linkDrops.length > 0 ? linkDropWarning(linkDrops) : null };
+  if (linkDrops.length > 0) return { at, linkDrops, warning: linkDropWarning(linkDrops) };
+  const unfollowed = await unfollowedLinkCount(db, paths);
+  return { at, linkDrops, warning: unfollowed > maxLinksFollowedAtOnce ? `Where ${unfollowed.toLocaleString()} symlinks lead is not recorded yet. Run a full symlink scan before purging.` : null };
 }
 
 function ancestorDirectories(paths: Iterable<string>): Set<string> {
@@ -396,7 +399,7 @@ async function purgedFiles(db: DbExecutor, rootType: StorageRootType): Promise<M
 export async function listOrphanReview(db: Db, rootType: StorageRootType, holdDays: number, now = Date.now()): Promise<OrphanReview> {
   const [settings, paths] = await Promise.all([getSectionSettings(db), getJsonSetting<PathsSettings>(db, "paths", { symlinkDir: "", localDir: "", remoteDir: "" })]);
   const extra = await readExtraSymlinks(paths, settings.sections);
-  await addIndirectLibraryLinks(extra, paths, await linksWithoutFile(db));
+  await addIndirectLinks(db, extra, paths, await linksToFollow(db), { limit: maxLinksFollowedAtOnce });
   const [rows, library, staleness, storageInventory, folders, purged] = await Promise.all([
     orphanRows(db, rootType),
     libraryLinks(db, settings, now),
@@ -563,16 +566,8 @@ export async function extraSymlinksForPurge(db: DbExecutor, paths: PathsSettings
   const extra = await readExtraSymlinks(paths, extraSymlinkFolders().length > 0 ? (await getSectionSettings(db)).sections : []);
   const refusal = extraSymlinkRefusal(extra);
   if (refusal) throw new ConflictError(refusal);
-  await addIndirectLibraryLinks(extra, paths, await linksWithoutFile(db));
+  await addIndirectLinks(db, extra, paths, await linksToFollow(db));
   return extra;
-}
-
-// Links the inventory could not tie to a stored file by path alone.
-async function linksWithoutFile(db: DbExecutor): Promise<Array<{ linkPath: string; targetPath: string }>> {
-  return db
-    .select({ linkPath: schema.mediaLinks.linkPath, targetPath: schema.mediaLinks.targetPath })
-    .from(schema.mediaLinks)
-    .where(and(isNull(schema.mediaLinks.missingSince), isNull(schema.mediaLinks.resolvedStorageFileId)));
 }
 
 // Recomputed under the job's admission transaction, like purgeableOrphans. A damaged file may have library symlinks: they go with it.
@@ -1215,6 +1210,8 @@ async function assertNoLiveLink(db: DbExecutor, operation: PurgeOperation, stora
     const liveLink = await findLiveSymlinkTo(titleFolder, path.resolve(operation.filePath));
     if (liveLink) throw new Error(`Symlink ${liveLink} points to this file; it is no longer an orphan`);
   }
+  // Reached through a symlink in storage, this would delete a file listed, and maybe linked, under its own path.
+  if ((await linkTargetState(operation.filePath, await storageRootsOf(paths))).state === "indirect") throw new Error("This path leads through a symlink to another file in storage; nothing was purged");
   const extraSymlinks = await extraSymlinksForPurge(db, paths);
   const extraLink = extraLinkCovering(extraSymlinks, operation.filePath);
   if (extraLink) throw new Error(`Symlink ${extraLink} points to this file; it is still in use`);

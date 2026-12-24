@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { listOrphanReview } from "../src/server/jobs/orphanPurge";
-import { isLinkDrop } from "../src/server/lib/linkDrops";
+import { isLinkDrop, type SectionLinks } from "../src/server/lib/linkDrops";
 import { createLibraryHarness, exists, remount, unmount, type LibraryHarness } from "./libraryHarness";
 
 let library: LibraryHarness;
@@ -76,11 +76,23 @@ describe("a library folder that lists no symlinks", () => {
 });
 
 describe("many symlinks gone at once", () => {
-  it("needs both a quarter of the links and at least 50", () => {
-    expect(isLinkDrop(150, 200)).toBe(true);
-    expect(isLinkDrop(151, 200)).toBe(false);
-    expect(isLinkDrop(5, 50)).toBe(false);
-    expect(isLinkDrop(9_900, 10_000)).toBe(false);
+  /** A section of titles with the given number of links each. */
+  const section = (...links: number[]): SectionLinks => ({ links: links.reduce((sum, count) => sum + count, 0), titles: new Map(links.map((count, index) => [`Title ${index}`, count] as const).filter(([, count]) => count > 0)) });
+  const ones = (count: number) => section(...Array.from({ length: count }, () => 1));
+
+  it.each([
+    ["a quarter of the links", ones(150), ones(200), true],
+    ["less than a quarter", ones(151), ones(200), false],
+    ["thousands from a very large folder", ones(17_000), ones(20_000), true],
+    ["a few from a very large folder", ones(9_900), ones(10_000), false],
+    ["nearly all of a small folder", ones(1), ones(40), true],
+    ["two of three films", ones(1), ones(3), false],
+    ["two of three shows", section(20, 0, 0), section(20, 20, 20), false],
+    ["two large shows", section(100, 0, 0), section(100, 100, 100), false],
+    ["the only show", section(0), section(30), true],
+    ["both shows, down to one new link", section(0, 0, 1), section(20, 20), true]
+  ])("%s", (_name, current, previous, expected) => {
+    expect(isLinkDrop(current, previous)).toBe(expected);
   });
 
   it("blocks orphan purges until the links are back or the drop is confirmed", async () => {
@@ -112,5 +124,48 @@ describe("many symlinks gone at once", () => {
     await library.scan({ scanLocal: false, scanRemote: false, symlinkSections: ["movies"], confirmFewerLinks: { movies: 1 } });
     expect(await review()).toMatchObject({ staleWarning: null, linkDrops: [] });
     await expect(library.app.jobs.startOrphanPurge("local", [row.id], "delete")).resolves.toBeGreaterThan(0);
+  });
+
+  it("holds when a small folder is unmounted and gets one new link", async () => {
+    const files = await linkTitles("movies", 40);
+    await library.scan();
+    await unmount(path.join(library.paths.symlinkDir, "movies"));
+    await library.link("movies", "New (2020)/New.mkv", await library.put(path.join(library.paths.localDir, "movies/New (2020)/New.mkv")));
+    expect((await library.scan()).status).toBe("completed");
+    expect((await review()).linkDrops).toEqual([{ section: "movies", title: "movies", previous: 40, current: 1 }]);
+    await expect(library.app.jobs.startOrphanPurge("local", [(await library.fileAt(files[0]!)).id], "delete")).rejects.toThrow("Many symlinks disappeared at once");
+  });
+});
+
+describe("a title rescan in a folder that is not mounted", () => {
+  const titleScopes = (from: number, to: number) => Array.from({ length: to - from }, (_unused, index) => ({ section: "movies", itemName: `movies ${from + index} (2000)` }));
+  const rescan = (from: number, to: number) => library.scan({ scanLocal: false, scanRemote: false, titleScopes: titleScopes(from, to) });
+  const missing = async () => (await library.links()).filter((link) => link.missingSince !== null).length;
+
+  it("changes nothing, whether it covers one title or all of them", async () => {
+    await linkTitles("movies", 60);
+    await library.scan();
+    const movies = path.join(library.paths.symlinkDir, "movies");
+    await unmount(movies);
+    await fs.writeFile(path.join(movies, "leftover.txt"), "");
+    for (const failed of [await rescan(0, 60), await rescan(3, 4)]) {
+      expect(failed.status).toBe("failed");
+      expect(failed.message).toContain("Only 0 of 60 symlinks in movies are still there.");
+    }
+    expect(await missing()).toBe(0);
+
+    // The full scan still compares with all 60.
+    await library.link("movies", "New (2020)/New.mkv", "/nowhere/New.mkv");
+    await library.scan();
+    expect((await review()).linkDrops).toEqual([{ section: "movies", title: "movies", previous: 60, current: 1 }]);
+  });
+
+  it("still notices titles that really were deleted", async () => {
+    await linkTitles("movies", 4);
+    await library.scan();
+    for (const index of [0, 1]) await fs.rm(path.join(library.paths.symlinkDir, `movies/movies ${index} (2000)`), { recursive: true });
+    expect((await rescan(0, 2)).status).toBe("completed");
+    expect(await missing()).toBe(2);
+    expect((await review()).linkDrops).toEqual([]);
   });
 });
