@@ -50,6 +50,17 @@ describe("server-sent event parser", () => {
     expect(events).toEqual([{ type: "message", data: "y", id: "3" }]);
   });
 
+  it("reads a long line that arrives in tiny pieces without searching it again for every piece", () => {
+    const { parser, events } = reader();
+    const started = process.cpuUsage();
+    parser.push("data: ");
+    for (let index = 0; index < 200_000; index += 1) parser.push("abcd");
+    parser.push("\n\n");
+    const spentMs = process.cpuUsage(started).user / 1000;
+    expect(events[0]!.data).toHaveLength(800_000);
+    expect(spentMs).toBeLessThan(2000);
+  });
+
   it("refuses an event or an unfinished line larger than the limit", () => {
     const big = reader(64);
     expect(() => big.parser.push(`data: ${"x".repeat(40)}\ndata: ${"x".repeat(40)}\n`)).toThrow(ServerSentEventError);

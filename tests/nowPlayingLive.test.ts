@@ -7,7 +7,7 @@ import type { MediaServerRecord } from "../src/server/lib/mediaServers";
 import type { ParsedSession } from "../src/server/lib/nowPlaying/classify";
 import { GeoLookup, isPrivateAddress } from "../src/server/lib/nowPlaying/geo";
 import { NowPlayingHub, type NowPlayingEvent, type NowPlayingTiming } from "../src/server/lib/nowPlaying/hub";
-import { plexBandwidthRate, type LiveAdapter, type SocketHandlers } from "../src/server/lib/nowPlaying/upstream";
+import { keepAliveIntervalMs, plexBandwidthRate, type LiveAdapter, type SocketHandlers } from "../src/server/lib/nowPlaying/upstream";
 import { plexEndpoints } from "../src/server/lib/plexClient";
 import type { NowPlayingGeo, NowPlayingHostEvent, NowPlayingSnapshot } from "../src/shared/nowPlaying";
 import { jellyfinDirectPlay, jellyfinIdleSession, jellyfinRemux, jellyfinVideoTranscodeWithBurnIn, plexDirectPlayMovie, plexHardwareTranscodeEpisode, plexampTrack } from "./nowPlayingFixtures";
@@ -24,6 +24,9 @@ class MockLiveServers {
   terminateStatus = 200;
   ignoreStops = false;
   jellyfinOffline = false;
+  // What a refused or failed socket request answers instead of 401 or 404.
+  socketFailure = "";
+  socketUrls: string[] = [];
   requests: string[] = [];
   geoLookups: string[] = [];
   // Websockets: off by default, so the servers fall back to polling.
@@ -37,6 +40,11 @@ class MockLiveServers {
   // A minimal RFC 6455 server: the handshake, unmasked text frames out, and small masked text frames in.
   private upgrade(request: IncomingMessage, socket: Duplex): void {
     const url = new URL(request.url ?? "/", "http://mock");
+    this.socketUrls.push(request.url ?? "");
+    if (this.socketFailure) {
+      socket.end(`HTTP/1.1 ${this.socketFailure}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      return;
+    }
     const plex = url.pathname === "/pms/:/websockets/notifications";
     const jellyfin = url.pathname === "/jf/socket";
     const viaHeader = plex ? request.headers["x-plex-token"] === this.plexToken : String(request.headers.authorization ?? "").includes(`Token="${this.jellyfinKey}"`);
@@ -250,6 +258,29 @@ describe("Now Playing hub against mocked servers", () => {
     view.unsubscribe();
   });
 
+  it("keeps the key out of the socket URL when the server fails for any other reason", async () => {
+    mock.sockets = true;
+    mock.socketFailure = "503 Service Unavailable";
+    const view = watch(createHub());
+    await waitFor(() => mock.socketUrls.length >= 2 && view.latest()?.servers.every((server) => server.status === "polling"));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(mock.socketUrls.some((url) => url.startsWith("/pms/"))).toBe(true);
+    expect(mock.socketUrls.some((url) => url.startsWith("/jf/"))).toBe(true);
+    for (const url of mock.socketUrls) {
+      expect(url).not.toContain(mock.plexToken);
+      expect(url).not.toContain(mock.jellyfinKey);
+    }
+    view.unsubscribe();
+  });
+
+  it("bounds how often a server can make SRTL send keep-alives", () => {
+    expect(keepAliveIntervalMs(60)).toBe(30_000);
+    expect(keepAliveIntervalMs(0.001)).toBe(5000);
+    // Past 2^31 ms a timer would fire continuously instead of never.
+    for (const asked of [1e9, Number.MAX_VALUE, Number.POSITIVE_INFINITY]) expect(keepAliveIntervalMs(asked)).toBe(60_000);
+    for (const asked of [-1, 0, Number.NaN, "60", null]) expect(keepAliveIntervalMs(asked)).toBe(30_000);
+  });
+
   it("drops a stream as soon as the latest list no longer contains it", async () => {
     mock.plexSessions = [plexDirectPlayMovie(), plexHardwareTranscodeEpisode()];
     const view = watch(createHub());
@@ -350,6 +381,32 @@ describe("Now Playing hub against mocked servers", () => {
 });
 
 describe("live lifecycle", () => {
+  it("shows only messages written for people when a server fails", async () => {
+    const hub = new NowPlayingHub({
+      loadServers: async () => [record({ id: "plex1", kind: "plex", url: "http://192.168.1.10:32400", token: "t" })],
+      clientIdentifier: async () => "client-1",
+      loadSettings: async () => ({ geoLookup: false }),
+      resolveSource: async () => ({ status: "unknown", locationName: null, policy: null }),
+      createAdapter: () => ({
+        fetchSessions: async () => { throw new Error("connect ECONNREFUSED at /srv/app/internal.js"); },
+        openSocket: async () => { throw new Error("no socket"); },
+        stopStream: async () => undefined,
+        fetchPoster: async () => { throw new Error("not used"); }
+      }),
+      plexPass: async () => true,
+      hostMonitor: idleHost,
+      timing: fastTiming
+    });
+    try {
+      const view = watch(hub);
+      const server = await waitFor(() => view.latest()?.servers[0]?.status === "unreachable" && view.latest()!.servers[0]);
+      expect(server.message).toMatch(/^Home Plex is not answering \(\d+ failed attempts\)\.$/);
+      view.unsubscribe();
+    } finally {
+      hub.close();
+    }
+  });
+
   class CountingAdapter implements LiveAdapter {
     fetches = 0;
     sockets = 0;

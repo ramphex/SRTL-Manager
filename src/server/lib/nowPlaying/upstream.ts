@@ -1,4 +1,4 @@
-import { Agent, WebSocket } from "undici";
+import { Agent, WebSocket, type Dispatcher } from "undici";
 import { z } from "zod";
 import { dupelixPermission, type MediaServerKind } from "../../../shared/mediaServers";
 import type { NowPlayingServerState, NowPlayingState, NowPlayingStream } from "../../../shared/nowPlaying";
@@ -70,6 +70,12 @@ const sessionTimeoutMs = 8000;
 const socketOpenTimeoutMs = 10_000;
 const posterMaxBytes = 5 * 1024 * 1024;
 
+/** How often to send Jellyfin a keep-alive when it asks for one every so many seconds: half that, from 5 to 60 seconds. */
+export function keepAliveIntervalMs(requested: unknown): number {
+  const seconds = typeof requested === "number" && requested > 0 ? requested : 60;
+  return Math.min(60, Math.max(5, seconds / 2)) * 1000;
+}
+
 export function socketUrl(baseUrl: string, path: string, query: Record<string, string>): string {
   const url = new URL(baseUrl);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -80,8 +86,26 @@ export function socketUrl(baseUrl: string, path: string, query: Record<string, s
 
 export interface SocketAttempt { url: string; headers?: Record<string, string> }
 
-// Tries each way of authenticating in turn: headers first, then the token in the query string that some servers
-// expect. The socket host is checked against the same address rules as every other media server request, and the
+/** The server answered a socket request by refusing the credentials, rather than failing or being unreachable. */
+class SocketRefusedError extends NowPlayingError {}
+
+/** Reports the HTTP status of a socket request that was not upgraded; the WebSocket API itself hides it. */
+function withStatus(dispatcher: Agent, onStatus: (status: number) => void): Dispatcher {
+  return dispatcher.compose((dispatch) => (options, handler) => dispatch(options, {
+    onRequestStart: (...args) => handler.onRequestStart?.(...args),
+    onRequestUpgrade: (...args) => handler.onRequestUpgrade?.(...args),
+    onResponseStart: (controller, status, ...rest) => {
+      onStatus(status);
+      return handler.onResponseStart?.(controller, status, ...rest);
+    },
+    onResponseData: (...args) => handler.onResponseData?.(...args),
+    onResponseEnd: (...args) => handler.onResponseEnd?.(...args),
+    onResponseError: (...args) => handler.onResponseError?.(...args)
+  }));
+}
+
+// Authenticates with headers first. Only a server that refuses those gets the token in the query string, which some
+// servers expect: after any other failure it would put the key in access logs without helping. The socket host is checked against the same address rules as every other media server request, and the
 // socket connects to the checked address: the host is never looked up a second time.
 async function openWebSocket(attempts: SocketAttempt[], service: string, handlers: SocketHandlers, onOpen: (socket: WebSocket) => void, onMessage: (data: string, socket: WebSocket) => void): Promise<() => void> {
   let lastError: unknown = new NowPlayingError(`${service} socket could not be opened.`);
@@ -90,6 +114,7 @@ async function openWebSocket(attempts: SocketAttempt[], service: string, handler
       return await openWebSocketOnce(attempt, service, handlers, onOpen, onMessage);
     } catch (error) {
       lastError = error;
+      if (!(error instanceof SocketRefusedError)) break;
     }
   }
   throw lastError;
@@ -103,9 +128,11 @@ async function openWebSocketOnce(attempt: SocketAttempt, service: string, handle
   return new Promise((resolve, reject) => {
     let opened = false;
     let closed = false;
+    let status: number | null = null;
+    const failed = (message: string) => status === 401 || status === 403 ? new SocketRefusedError(`${service} refused the socket.`) : new NowPlayingError(message);
     let socket: WebSocket;
     try {
-      socket = new WebSocket(attempt.url, { dispatcher, ...(attempt.headers ? { headers: attempt.headers } : {}) });
+      socket = new WebSocket(attempt.url, { dispatcher: withStatus(dispatcher, (value) => { status = value; }), ...(attempt.headers ? { headers: attempt.headers } : {}) });
     } catch {
       release();
       reject(new NowPlayingError(`${service} socket could not be opened.`));
@@ -136,14 +163,14 @@ async function openWebSocketOnce(attempt: SocketAttempt, service: string, handle
       if (!opened) {
         closed = true;
         clearTimeout(timer);
-        reject(new NowPlayingError(`${service} socket could not be opened.`));
+        reject(failed(`${service} socket could not be opened.`));
       }
     });
     socket.addEventListener("close", () => {
       clearTimeout(timer);
       release();
       if (!opened) {
-        if (!closed) reject(new NowPlayingError(`${service} socket closed before it opened.`));
+        if (!closed) reject(failed(`${service} socket closed before it opened.`));
         closed = true;
         return;
       }
@@ -375,11 +402,10 @@ export class JellyfinLiveAdapter implements LiveAdapter {
       if (message.MessageType === "Sessions") {
         handlers.onEvent({ type: "refresh", minIntervalMs: 1000 });
       } else if (message.MessageType === "ForceKeepAlive") {
-        const seconds = typeof message.Data === "number" && message.Data > 0 ? message.Data : 60;
         if (keepAlive) clearInterval(keepAlive);
         keepAlive = setInterval(() => {
           try { socket.send(JSON.stringify({ MessageType: "KeepAlive" })); } catch { /* closing */ }
-        }, Math.max(5, seconds / 2) * 1000);
+        }, keepAliveIntervalMs(message.Data));
         keepAlive.unref?.();
       }
     });
