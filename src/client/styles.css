@@ -4867,6 +4867,7 @@ button.danger-button:hover:not(:disabled) {
 }
 
 .terminate-dialog {
+  align-content: start;
   max-width: 560px;
 }
 
