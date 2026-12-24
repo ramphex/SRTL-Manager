@@ -72,6 +72,7 @@ export function scanOptionsFromJob(job: JobRecord): Partial<ScanOptions> | null 
   const confirmed = recordFromUnknown(options.confirmFewerLinks);
   return {
     ...(confirmed ? { confirmFewerLinks: Object.fromEntries(Object.entries(confirmed).filter((entry): entry is [string, number] => typeof entry[1] === "number")) } : {}),
+    ...(Array.isArray(options.confirmEmptyStorage) ? { confirmEmptyStorage: options.confirmEmptyStorage.filter((root): root is StorageRootType => root === "local" || root === "remote") } : {}),
     scanSymlinks: options.scanSymlinks === true,
     scanLocal: options.scanLocal === true,
     scanRemote: options.scanRemote === true,

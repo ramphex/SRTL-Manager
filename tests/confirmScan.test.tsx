@@ -10,7 +10,7 @@ const access = vi.hoisted(() => ({ canDelete: true }));
 vi.mock("../src/client/api", () => ({ api }));
 vi.mock("../src/client/access", () => ({ useAccess: () => ({ can: () => access.canDelete }) }));
 
-const { EmptiedSectionsAction, LinkDropsAction } = await import("../src/client/confirmScan");
+const { EmptiedScanAction, LinkDropsAction } = await import("../src/client/confirmScan");
 
 let container: HTMLDivElement;
 let root: Root;
@@ -41,14 +41,22 @@ function scanJob(progress: Record<string, unknown>): JobRecord {
 }
 
 it("scans again with the emptied folders confirmed", async () => {
-  await render(<EmptiedSectionsAction job={scanJob({ emptiedSections: [{ section: "movies", title: "Movies", previous: 3, current: 0 }] })} />);
+  await render(<EmptiedScanAction job={scanJob({ emptiedSections: [{ section: "movies", title: "Movies", previous: 3, current: 0 }] })} />);
   await press();
   expect(api.startScan).toHaveBeenCalledWith({ scanSymlinks: true, scanLocal: true, scanRemote: false, symlinkSections: ["movies", "shows"], localSections: ["movies"], confirmFewerLinks: { movies: 0 } });
   expect(container.textContent).toBe("Scan job #41 queued.");
 });
 
+it("scans again with emptied storage confirmed, along with what was confirmed before", async () => {
+  const job = scanJob({ emptiedStorage: ["local"] });
+  job.options = { scanSymlinks: false, scanLocal: true, scanRemote: false, confirmFewerLinks: { shows: 0 } };
+  await render(<EmptiedScanAction job={job} />);
+  await press();
+  expect(api.startScan).toHaveBeenCalledWith(expect.objectContaining({ scanLocal: true, confirmFewerLinks: { shows: 0 }, confirmEmptyStorage: ["local"] }));
+});
+
 it("offers nothing for a scan that failed for another reason", async () => {
-  await render(<EmptiedSectionsAction job={scanJob({})} />);
+  await render(<EmptiedScanAction job={scanJob({})} />);
   expect(container.textContent).toBe("");
 });
 

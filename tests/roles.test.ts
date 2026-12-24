@@ -171,6 +171,8 @@ const approvedTable: Array<{ row: string; allowed: readonly AccountRole[]; reque
       ["POST", "/api/jobs/999999/copy-failures/remove-symlinks", { mediaLinkIds: [1] }],
       ["GET", "/api/job-reconciliation/999999/discard-partial-copy"],
       ["POST", "/api/job-reconciliation/999999/discard-partial-copy", { tempPath: "/tmp/x", tempSizeBytes: 0 }],
+      // A confirmation lifts a block on deleting files.
+      ["POST", "/api/scans", { scanLocal: true, confirmEmptyStorage: ["local"] }],
       // Replacing the file already at the destination removes it.
       ["POST", "/api/copies", { direction: "to_local", linkIds: [999_999], localConflictStrategy: "replace" }]
     ]

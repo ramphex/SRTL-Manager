@@ -48,6 +48,7 @@ import { arrDiskCheckConfigured, runArrDiskCheck } from "../lib/arrDiskCheck";
 import { brokenLinkMountChecks, brokenLinkRows, brokenLinkSafety, brokenLinkTargetRoot, brokenTargetState, linkFileName, mountWarning, outsideTargetProblem } from "../lib/brokenLinks";
 import { extraLinkCovering, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
 import { admissionErrorFrom, jobErrorMessage as errorMessage } from "./jobErrors";
+import { assertStillEmptied, confirmedEmptyStorage, EmptiedStorageError, settleHeldFiles } from "../lib/emptiedStorage";
 import { currentLinkCounts, EmptiedSectionsError, recordLinkDrops } from "../lib/linkDrops";
 import { addLibraryLinksOnDisk } from "../lib/libraryLinksOnDisk";
 import { linkTargetState, storageRootsOf } from "../lib/linkTargets";
@@ -415,6 +416,18 @@ async function normalizeScanOptions(db: Db, options: ScanOptions = defaultScanOp
     ? [...new Set(titleScopes.map((scope) => scope.section))]
     : normalizeSelectedSections(options.symlinkSections ?? legacySections, configuredSections.sections, "scan symlink folder");
   const localSections = normalizeSelectedSections(options.localSections ?? legacySections, configuredSections.sections, "scan local folder");
+  if (!titleScopes && options.confirmEmptyStorage?.length) {
+    // Everything recorded in that storage changes at once, so the scan covers it and every link into it.
+    return {
+      scanSymlinks: true,
+      scanLocal: options.scanLocal || options.confirmEmptyStorage.includes("local"),
+      scanRemote: options.scanRemote || options.confirmEmptyStorage.includes("remote"),
+      symlinkSections: configuredSections.sections,
+      localSections: configuredSections.sections,
+      ...(options.confirmFewerLinks ? { confirmFewerLinks: options.confirmFewerLinks } : {}),
+      confirmEmptyStorage: [...new Set(options.confirmEmptyStorage)]
+    };
+  }
   return {
     scanSymlinks: options.scanSymlinks,
     scanLocal: options.scanLocal,
@@ -3034,7 +3047,8 @@ export class JobRunner {
       normalizeAdvancedSettings(await getJsonSetting<unknown>(this.db, "advancedSettings", {})).scan.includeRemoteWithSymlinkScans &&
       !(await this.storageScanActive([{ resourceType: "inventory_scope", resourceKey: JSON.stringify(["remote", "*"]), access: "exclusive" }]));
     // The broken link count is only compared between scans of the whole library, so its confirmation needs one job.
-    const perFolder = scheduling === "per_folder" && requestedOptions.confirmBrokenLinks === undefined;
+    // Storage confirmed as emptied is settled together with the links into it.
+    const perFolder = scheduling === "per_folder" && requestedOptions.confirmBrokenLinks === undefined && !requestedOptions.confirmEmptyStorage;
     if (includeRemote && !perFolder) {
       // A separate remote job keeps a symlink scan from becoming one exclusive combined scan.
       const jobIds = [await this.startScan(requestedOptions)];
@@ -4612,6 +4626,8 @@ export class JobWorker {
       await ctx.setProgress(
         scanProgressPayload(normalizedOptions, "scanning", isTitleRescan ? "Reading selected title symlinks" : "Reading selected folders and collecting inventory data")
       );
+      const requiredRoots = await requiredStorageRootsForScan(this.db, normalizedOptions);
+      const emptiedStorage = await confirmedEmptyStorage(this.db, paths, normalizedOptions, requiredRoots);
       const result = await scanLibrary(
         paths,
         configuredSections,
@@ -4623,7 +4639,7 @@ export class JobWorker {
           liveTotals.totalLinks = activity.checkedLinks;
           await ctx.setProgress(scanProgressPayload(normalizedOptions, "scanning", activity.message, liveTotals, activity));
         },
-        await requiredStorageRootsForScan(this.db, normalizedOptions),
+        requiredRoots.filter((required) => !emptiedStorage.has(required.rootType)),
         normalizedOptions.scanSymlinks ? await currentLinkCounts(this.db) : undefined
       );
       await ctx.setProgress(scanProgressPayload(normalizedOptions, "indexing", "Writing scan results to the inventory database", result.inventory));
@@ -4695,10 +4711,13 @@ export class JobWorker {
       await ctx.confirmStorageUp?.();
       const finalized = await ctx.finishCompleted(async (leaseDb) => {
         if (ctx.signal.aborted) throw (ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error("Scan indexing was cancelled"));
+        await assertStillEmptied(leaseDb, paths, emptiedStorage);
         const linksBefore = await currentLinkCounts(leaseDb);
         const inventory = await persistScanResult(leaseDb, result, jobId, async () => ctx.signal.aborted, {
-          headerChecks: { enabled: headerChecksEnabled, results: headerRun?.results }
+          headerChecks: { enabled: headerChecksEnabled, results: headerRun?.results },
+          emptiedStorage
         });
+        await settleHeldFiles(leaseDb, paths, emptiedStorage);
         await recordLinkDrops(leaseDb, normalizedOptions, normalizedOptions.symlinkSections ?? configuredSections.sections, linksBefore);
         if (ctx.signal.aborted) throw (ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error("Scan indexing was cancelled"));
         await leaseDb.update(schema.scanRuns).set({ status: "completed", finishedAt: nowIso(), errorMessage: null, ...inventory }).where(eq(schema.scanRuns.id, scanRun.id));
@@ -4753,7 +4772,8 @@ export class JobWorker {
       });
       await ctx.setProgress({
         ...(scanProgressPayload(normalizedOptions, "failed", errorMessage(error)) as Record<string, unknown>),
-        ...(error instanceof EmptiedSectionsError && !normalizedOptions.titleScopes?.length ? { emptiedSections: error.sections } : {})
+        ...(error instanceof EmptiedSectionsError && !normalizedOptions.titleScopes?.length ? { emptiedSections: error.sections } : {}),
+        ...(error instanceof EmptiedStorageError && !normalizedOptions.titleScopes?.length ? { emptiedStorage: error.roots } : {})
       });
       throw error;
     }

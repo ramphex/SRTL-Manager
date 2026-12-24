@@ -41,7 +41,8 @@ const scanOptionsSchema = z
       .optional(),
     sections: z.array(z.string().trim().min(1).max(200)).optional(),
     confirmFewerLinks: z.record(z.string().max(200), z.number().int().min(0)).optional(),
-    confirmBrokenLinks: z.number().int().min(0).optional()
+    confirmBrokenLinks: z.number().int().min(0).optional(),
+    confirmEmptyStorage: z.array(z.enum(["local", "remote"])).min(1).max(2).optional()
   })
   .default({ scanSymlinks: true, scanLocal: false, scanRemote: false })
   .refine((value) => value.scanSymlinks || value.scanLocal || value.scanRemote, { message: "Select at least one scan scope" })
@@ -194,7 +195,7 @@ export function registerLibraryRoutes(app: FastifyInstance, db: Db, jobs: JobRun
   app.post("/api/scans", async (request) => {
     const options = scanOptionsSchema.parse(request.body ?? undefined);
     // A confirmation lifts a block on deleting files or links.
-    if (options.confirmFewerLinks || options.confirmBrokenLinks !== undefined) requirePermission(request, "library.delete");
+    if (options.confirmFewerLinks || options.confirmBrokenLinks !== undefined || options.confirmEmptyStorage) requirePermission(request, "library.delete");
     const advancedSettings = normalizeAdvancedSettings(await getJsonSetting<unknown>(db, "advancedSettings", {}));
     const jobIds = await jobs.startScanJobs(options, advancedSettings.scan.symlinkFolderScheduling);
     const jobId = jobIds[0];

@@ -203,6 +203,8 @@ export interface ScanOptions {
   confirmFewerLinks?: Record<string, number>;
   /** The number of broken links the person confirmed as real. */
   confirmBrokenLinks?: number;
+  /** Storage that really is empty now, though files are recorded in it. */
+  confirmEmptyStorage?: StorageRootType[];
 }
 
 /** A library folder that lost many symlinks at once. */

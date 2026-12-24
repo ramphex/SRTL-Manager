@@ -5,7 +5,7 @@ import { Link } from "@tanstack/react-router";
 import { keepPreviousData, useInfiniteQuery, type InfiniteData, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, Archive, CheckCircle2, ChevronDown, ChevronRight, Copy, File, FileText, Folder, Info, ListChecks, OctagonX, Play, RotateCcw, Search, Trash2, TriangleAlert, X } from "lucide-react";
 import { api } from "./api";
-import { EmptiedSectionsAction } from "./confirmScan";
+import { EmptiedScanAction } from "./confirmScan";
 import { defaultAdvancedSettings, normalizeAdvancedSettings } from "../shared/advancedSettings";
 import { eventDataChips, formatEventLevel, formatJobType, formatLogData, hasLogData, jobProgressChips } from "./logDisplay";
 import { auditOptionsFromJob, copyOptionsFromJob, scanOptionsFromJob } from "./jobScopeLocks";
@@ -539,7 +539,7 @@ export function ScanStatusDialog({
         {jobQuery.error ? <p className="panel-message action-error">{jobQuery.error.message}</p> : null}
 
         <ScanProgressPanel job={currentJob} pendingJobId={jobId} />
-        <EmptiedSectionsAction key={jobId} job={currentJob} />
+        <EmptiedScanAction key={jobId} job={currentJob} />
 
         <div className="audit-dialog-events">
           <JobEventsHeader label="Scan events" jobId={jobId} loaded={events.events.length} total={events.total} loading={events.isLoading} loadingOlder={events.isFetchingNextPage} />
@@ -2532,7 +2532,7 @@ export function JobsTable({
               </button>
             ) : null}
             <CopyRetryAction job={job} compact />
-            <EmptiedSectionsAction job={job} compact />
+            <EmptiedScanAction job={job} compact />
             {canTerminate ? (
               <button
                 type="button"

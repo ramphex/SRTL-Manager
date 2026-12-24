@@ -76,7 +76,7 @@ async function folderState(folder: string, ignoredName?: string): Promise<"missi
   }
 }
 
-async function readableFolderState(folder: string, ignoredName?: string): Promise<"missing" | "empty" | "used" | "unreadable"> {
+export async function readableFolderState(folder: string, ignoredName?: string): Promise<"missing" | "empty" | "used" | "unreadable"> {
   return folderState(folder, ignoredName).catch(() => "unreadable" as const);
 }
 

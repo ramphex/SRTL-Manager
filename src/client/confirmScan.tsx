@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check } from "lucide-react";
-import type { JobRecord, LinkDrop, ScanOptions } from "../shared/types";
+import type { JobRecord, LinkDrop, ScanOptions, StorageRootType } from "../shared/types";
 import { useAccess } from "./access";
 import { api } from "./api";
 import { recordFromUnknown, scanOptionsFromProgress } from "./appShared";
@@ -42,30 +42,36 @@ export function LinkDropsAction({ drops }: { drops: LinkDrop[] }) {
   return <ConfirmScanAction label="They are gone" options={options} />;
 }
 
-/** The library folders a failed scan found without a single symlink, though they had some. */
-function emptiedSectionsOf(job: JobRecord | null): string[] {
-  if (job?.type !== "scan" || job.status !== "failed") return [];
-  const listed = recordFromUnknown(job.progress)?.emptiedSections;
-  if (!Array.isArray(listed)) return [];
-  return listed.map((entry) => recordFromUnknown(entry)?.section).filter((section): section is string => typeof section === "string");
+/** The library folders without a single symlink, and the storage without a single file, that failed a scan though they had some. */
+function emptiedBy(job: JobRecord | null): { sections: string[]; storage: StorageRootType[] } {
+  const progress = job?.type === "scan" && job.status === "failed" ? recordFromUnknown(job.progress) : null;
+  const sections = Array.isArray(progress?.emptiedSections) ? progress.emptiedSections : [];
+  const storage = Array.isArray(progress?.emptiedStorage) ? progress.emptiedStorage : [];
+  return {
+    sections: sections.map((entry) => recordFromUnknown(entry)?.section).filter((section): section is string => typeof section === "string"),
+    storage: storage.filter((root): root is StorageRootType => root === "local" || root === "remote")
+  };
 }
 
-/** Shown on a scan that failed over an emptied library folder, for when it was emptied on purpose. */
-export function EmptiedSectionsAction({ job, compact }: { job: JobRecord | null; compact?: boolean }) {
-  const emptied = emptiedSectionsOf(job);
-  if (!job || emptied.length === 0) return null;
+/** Shown on a scan that failed over an emptied library folder or storage, for when it was emptied on purpose. */
+export function EmptiedScanAction({ job, compact }: { job: JobRecord | null; compact?: boolean }) {
+  const emptied = emptiedBy(job);
+  if (!job || (emptied.sections.length === 0 && emptied.storage.length === 0)) return null;
   const options = scanOptionsFromProgress(job);
+  const storage = [...new Set([...(options.confirmEmptyStorage ?? []), ...emptied.storage])];
+  const sections = { ...options.confirmFewerLinks, ...Object.fromEntries(emptied.sections.map((section) => [section, 0])) };
   return (
     <ConfirmScanAction
       compact={compact}
       label="Emptied on purpose"
       options={{
-        scanSymlinks: true,
+        scanSymlinks: options.scanSymlinks === true || emptied.sections.length > 0,
         scanLocal: options.scanLocal === true,
         scanRemote: options.scanRemote === true,
         ...(options.symlinkSections ? { symlinkSections: options.symlinkSections } : {}),
         ...(options.localSections ? { localSections: options.localSections } : {}),
-        confirmFewerLinks: { ...options.confirmFewerLinks, ...Object.fromEntries(emptied.map((section) => [section, 0])) }
+        ...(Object.keys(sections).length > 0 ? { confirmFewerLinks: sections } : {}),
+        ...(storage.length > 0 ? { confirmEmptyStorage: storage } : {})
       }}
     />
   );

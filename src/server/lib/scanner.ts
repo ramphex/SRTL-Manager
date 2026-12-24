@@ -603,7 +603,7 @@ async function walkLocalStorageFilesForSections(
   return result;
 }
 
-function storageRootUnavailableMessage(root: string, required: RequiredStorageRoot, error: unknown): string {
+export function storageRootUnavailableMessage(root: string, required: RequiredStorageRoot, error: unknown): string {
   const consequences = [
     ...(required.links > 0 ? [`${required.links.toLocaleString()} ${required.rootType} ${required.links === 1 ? "symlink isn't" : "symlinks aren't"} marked broken`] : []),
     ...(required.files > 0 ? [`${required.files.toLocaleString()} ${required.files === 1 ? "file isn't" : "files aren't"} marked missing`] : [])
@@ -1064,7 +1064,9 @@ function excludedColumns(table: PgTable, keep: string[] = []): Record<string, SQ
   );
 }
 
-export interface PersistScanOptions {
+interface PersistScanOptions {
+  /** Storage confirmed as emptied: every file recorded in it is gone, in configured folders or not. */
+  emptiedStorage?: ReadonlySet<StorageRootType>;
   zeroSampler?: ZeroSampler;
   integrityConcurrency?: number;
   // File header checks: whether new and changed files are queued for one, and the verdicts the end of the scan reached.
@@ -1193,7 +1195,7 @@ export async function persistScanResult(db: Db, result: ScanResult, jobId: numbe
   const missingStorageFileIds: number[] = [];
   for (const file of existingStorageFiles) {
     const fileSection = firstRelativePathPart(file.relativePath);
-    const scannedFileSection = file.rootType === "remote" || !scannedLocalSections || scannedLocalSections.has(fileSection);
+    const scannedFileSection = file.rootType === "remote" || persistOptions.emptiedStorage?.has("local") || !scannedLocalSections || scannedLocalSections.has(fileSection);
     if (
       !file.missingSince &&
       scannedStorageRootTypes.has(file.rootType as StorageRootType) &&
