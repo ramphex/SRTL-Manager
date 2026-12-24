@@ -5,7 +5,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ -n "${SRTL_REMOTE:-}" ]]; then
     REMOTE="$SRTL_REMOTE"
 elif [[ -n "${SRTL_REMOTE_HOST:-}" ]]; then
-    REMOTE="${SRTL_REMOTE_USER:-root}@$SRTL_REMOTE_HOST"
+    # Without SRTL_REMOTE_USER, SSH picks the account as it does for any other connection to this host.
+    REMOTE="${SRTL_REMOTE_USER:+$SRTL_REMOTE_USER@}$SRTL_REMOTE_HOST"
 else
     printf 'Set SRTL_REMOTE or SRTL_REMOTE_HOST before running the development sync.\n' >&2
     exit 2
@@ -63,13 +64,20 @@ if [ ! -f "$sentinel" ]; then
 fi
 REMOTE_SCRIPT
 
+# As -az, without the local owner and group: files belong to the remote account that receives them.
 rsync_args=(
-    -az
+    -rlptDz
     --delete
     --exclude .git
     --exclude node_modules
     --exclude dist
     --exclude data
+    --exclude /backups
+    --exclude /geoip
+    --exclude /geolite2
+    --exclude '*.dump'
+    --exclude '*.dump.sha256'
+    --exclude 'srtl-manager-backup*.sql'
     --exclude '.env*'
     --exclude coverage
     --exclude .cache

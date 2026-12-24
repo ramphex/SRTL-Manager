@@ -1,6 +1,12 @@
 node_modules/
 dist/
 data/
+# Database backups: the default SRTL_BACKUP_HOST_PATH, and dumps made by hand.
+/backups/
+*.dump
+*.dump.sha256
+srtl-manager-backup*.sql
+srtl-manager-backup-*.manifest.json
 .env*
 !.env.example
 .srtl_copy_sources.nul

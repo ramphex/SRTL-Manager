@@ -4,6 +4,10 @@
 .github
 .DS_Store
 data
+backups
+**/*.dump
+**/*.dump.sha256
+**/srtl-manager-backup*.sql
 dist
 node_modules
 playwright-report
@@ -13,3 +17,4 @@ verification_logs
 *.log
 tests
 geoip
+geolite2
