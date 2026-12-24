@@ -265,6 +265,75 @@ describe("a library link through a symlink inside storage", () => {
     });
   });
 
+  describe("when the storage folder holding that symlink is empty or gone", () => {
+    let used: string;
+    let link: string;
+    const target = () => remote("links/other name.mkv");
+    const recorded = async () => (await library.app.database.db.select().from(schema.linkTargetStates).where(eq(schema.linkTargetStates.targetPath, target())))[0];
+    const purgeUsed = async () => library.app.jobs.startOrphanPurge("remote", [(await library.fileAt(used)).id], "delete");
+
+    beforeEach(async () => {
+      used = await library.put(remote("real/A/A.mkv"));
+      await fs.mkdir(remote("links"));
+      await fs.symlink(used, target());
+      link = await library.link("shows", "A (2000)/A.mkv", target());
+      // A library folder that lost its only title would hold the scan.
+      await library.link("shows", "B (2001)/B.mkv", await library.put(remote("B/B.mkv")));
+      await library.scan();
+    });
+
+    it.each([["empty", true], ["gone", false]])("keeps the file through scans while the folder is %s, and the link works again after", async (_name, leaveEmpty) => {
+      await fs.rename(remote("links"), path.join(elsewhere, "links"));
+      if (leaveEmpty) await fs.mkdir(remote("links"));
+      for (let scan = 0; scan < 2; scan += 1) {
+        expect((await library.scan()).status).toBe("completed");
+        await expect(recorded()).resolves.toMatchObject({ state: "indirect", realPath: used });
+        expect((await listOrphanReview(library.app.database.db, "remote", 7)).items.map((item) => item.itemName)).toEqual(["K.2000"]);
+        await expect(purgeUsed()).rejects.toThrow("Still linked from");
+      }
+      if (leaveEmpty) await fs.rmdir(remote("links"));
+      await fs.rename(path.join(elsewhere, "links"), remote("links"));
+      await expect(fs.readFile(link, "utf8")).resolves.toHaveLength(3000);
+    });
+
+    it("keeps the file when the symlink led nowhere before the folder went away", async () => {
+      await fs.unlink(target());
+      await fs.symlink(remote("not there.mkv"), target());
+      await library.scan();
+      await fs.unlink(target());
+      // Looking at the page follows such links again, and must not forget the place either.
+      for (let look = 0; look < 2; look += 1) expect((await listOrphanReview(library.app.database.db, "remote", 7)).items.map((item) => item.itemName)).toEqual(["K.2000"]);
+      await expect(purgeUsed()).rejects.toThrow("Still linked from");
+    });
+
+    it.each([
+      ["is removed", async () => undefined],
+      ["points to another file", async () => void (await fs.symlink(remote("K.2000/K.mkv"), link))]
+    ])("lets the file go once the link %s", async (_name, replace) => {
+      await fs.rm(remote("links"), { recursive: true });
+      await library.scan();
+      await expect(purgeUsed()).rejects.toThrow("Still linked from");
+
+      await fs.unlink(link);
+      await replace();
+      expect(await library.scan()).toMatchObject({ status: "completed" });
+      await expect(recorded()).resolves.toBeUndefined();
+      const jobId = await purgeUsed();
+      await library.run();
+      expect((await library.job(jobId)).status).toBe("completed");
+      await expect(exists(used)).resolves.toBe(false);
+    });
+
+    it("lets the file go once the link's own path holds a file", async () => {
+      await fs.rm(remote("links"), { recursive: true });
+      await library.scan();
+      await library.put(target());
+      await library.scan();
+      await expect(recorded()).resolves.toMatchObject({ state: "direct", realPath: null });
+      await expect(purgeUsed()).resolves.toBeGreaterThan(0);
+    });
+  });
+
   it("follows the links of a whole library by reading each folder once", async () => {
     for (let file = 0; file < 30; file += 1) {
       await library.put(remote(`Show/S01E${file}.mkv`));

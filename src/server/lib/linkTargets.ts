@@ -21,9 +21,12 @@ export interface LinkTargetState {
   realPath: string | null;
   /** Why storage did not say where it leads. Nothing may be deleted on the strength of such an answer. Not recorded. */
   failure?: string;
+  /** Nothing is there now. That says nothing new: a folder on the way may not be mounted. Not recorded. */
+  gone?: true;
 }
 
 const direct: LinkTargetState = { state: "direct", realPath: null };
+const gone: LinkTargetState = { ...direct, gone: true };
 const unfollowed: LinkTargetState = { state: "unfollowed", realPath: null };
 const resolveConcurrency = 16;
 const writeBatchSize = 1_000;
@@ -41,9 +44,14 @@ function failed(error: unknown): LinkTargetState {
   return { ...unfollowed, failure: error instanceof Error ? error.message : String(error) };
 }
 
-/** Whether a new answer changes what is recorded. One without a place never replaces the last place known. */
+/**
+ * Whether a new answer changes what is recorded. One without a place never replaces the last place known. That is
+ * forgotten once the target is found elsewhere, or no link has it any more.
+ */
 function changesRecord(before: LinkTargetState | undefined, now: LinkTargetState): boolean {
-  return !before || before.state !== now.state || (before.realPath !== now.realPath && !(now.state === "unfollowed" && now.realPath === null));
+  if (!before) return true;
+  if (now.gone) return false;
+  return before.state !== now.state || (before.realPath !== now.realPath && !(now.state === "unfollowed" && now.realPath === null));
 }
 
 export async function storageRootsOf(paths: PathsSettings): Promise<StorageRoot[]> {
@@ -92,10 +100,10 @@ export async function linkTargetState(targetPath: string, storageRoots: StorageR
     try {
       if ((await withFilesystemTimeout(fs.lstat(current), `Checking ${current}`)).isSymbolicLink()) return unfollowed;
     } catch (error) {
-      return leadsNowhere(error) ? direct : failed(error);
+      return leadsNowhere(error) ? gone : failed(error);
     }
   }
-  return direct;
+  return gone;
 }
 
 const recordedRealPath = sql`case when excluded.state = 'unfollowed' then coalesce(excluded.real_path, link_target_states.real_path) else excluded.real_path end`;
@@ -105,15 +113,18 @@ export async function recordLinkTargetStates(db: DbExecutor, states: ReadonlyMap
   // Hardly any change between scans, so a large set is compared first instead of written again.
   const known = states.size > writeBatchSize ? await knownLinkTargetStates(db) : null;
   const changed = [...states].filter(([target, value]) => changesRecord(known?.get(target), value));
-  const rows = changed.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)).map(([targetPath, value]) => ({ targetPath, state: value.state, realPath: value.realPath }));
-  for (let offset = 0; offset < rows.length; offset += writeBatchSize) {
+  changed.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+  for (let offset = 0; offset < changed.length; offset += writeBatchSize) {
+    const batch = changed.slice(offset, offset + writeBatchSize);
+    const goneTargets = batch.filter(([, value]) => value.gone).map(([targetPath]) => targetPath);
     await db
       .insert(schema.linkTargetStates)
-      .values(rows.slice(offset, offset + writeBatchSize))
+      .values(batch.map(([targetPath, value]) => ({ targetPath, state: value.state, realPath: value.realPath })))
       .onConflictDoUpdate({
         target: schema.linkTargetStates.targetPath,
         set: { state: sql`excluded.state`, realPath: recordedRealPath },
-        setWhere: sql`(link_target_states.state, link_target_states.real_path) is distinct from (excluded.state, ${recordedRealPath})`
+        setWhere: sql`(link_target_states.state, link_target_states.real_path) is distinct from (excluded.state, ${recordedRealPath})
+          and not (${JSON.stringify(goneTargets)}::jsonb ? excluded.target_path)`
       });
   }
 }
@@ -143,7 +154,7 @@ type Place = { real: string } | "missing" | "unfollowed" | { failure: LinkTarget
  * folder cannot be listed, its entries are asked for one by one. With `mustFollow`, throws at the first target storage
  * gives no answer for.
  */
-async function followTargetsOnDisk(targets: Iterable<string>, storageRoots: StorageRoot[], { signal, mustFollow = false }: { signal?: AbortSignal; mustFollow?: boolean } = {}): Promise<Map<string, LinkTargetState | "missing">> {
+async function followTargetsOnDisk(targets: Iterable<string>, storageRoots: StorageRoot[], { signal, mustFollow = false }: { signal?: AbortSignal; mustFollow?: boolean } = {}): Promise<Map<string, LinkTargetState>> {
   const listings = new Map<string, Promise<Map<string, boolean> | "missing" | "unlisted">>();
   // Folders that answered neither a listing nor a direct question, so the rest of their entries need not wait as well.
   const silent = new Map<string, LinkTargetState>();
@@ -191,7 +202,7 @@ async function followTargetsOnDisk(targets: Iterable<string>, storageRoots: Stor
     return place;
   };
   const pending = [...new Set(targets)];
-  const states = new Map<string, LinkTargetState | "missing">();
+  const states = new Map<string, LinkTargetState>();
   let next = 0;
   let stopped = false;
   await Promise.all(
@@ -203,11 +214,7 @@ async function followTargetsOnDisk(targets: Iterable<string>, storageRoots: Stor
         const storage = storageRoots.find((candidate) => isPathInside(candidate.root, target));
         if (!storage) continue;
         const place = await placeOf(target, storage);
-        if (place === "missing") {
-          states.set(written, "missing");
-          continue;
-        }
-        const state = place === "unfollowed" ? unfollowed : "failure" in place ? place.failure : resolvedState(written, place.real, storageRoots);
+        const state = place === "missing" ? gone : place === "unfollowed" ? unfollowed : "failure" in place ? place.failure : resolvedState(written, place.real, storageRoots);
         states.set(written, state);
         if (mustFollow && state.failure !== undefined) {
           stopped = true;
@@ -230,8 +237,7 @@ async function isSymlinkOnDisk(entryPath: string): Promise<boolean> {
 
 /** Follows targets on disk, and records them so the next look is free. */
 export async function followLinkTargets(db: DbExecutor, targets: Iterable<string>, storageRoots: StorageRoot[], options: { mustFollow?: boolean } = {}): Promise<Map<string, LinkTargetState>> {
-  const found = await followTargetsOnDisk(targets, storageRoots, options);
-  const states = new Map([...found].map(([target, state]) => [target, state === "missing" ? direct : state] as const));
+  const states = await followTargetsOnDisk(targets, storageRoots, options);
   await recordLinkTargetStates(db, states);
   return states;
 }
@@ -246,14 +252,8 @@ export async function refreshLinkTargetStates(db: DbExecutor, paths: PathsSettin
   const known = await knownLinkTargetStates(db);
   const current = await db.execute<{ target_path: string }>(sql`select distinct ml.target_path from media_links ml where ml.missing_since is null and ${insideStorage(paths)}`);
   const found = await followTargetsOnDisk([...new Set([...known.keys(), ...current.rows.map((row) => row.target_path)])], await storageRootsOf(paths), { signal, mustFollow: true });
-  const changed = new Map<string, LinkTargetState>();
-  for (const [target, state] of found) {
-    const before = known.get(target);
-    // With nothing there now, the last place it was seen to lead to stays in use.
-    const now = state === "missing" ? (before ?? direct) : state;
-    if (changesRecord(before, now)) changed.set(target, now);
-  }
-  await recordLinkTargetStates(db, changed);
+  // With nothing there now, the last place a target was seen to lead to stays in use.
+  await recordLinkTargetStates(db, new Map([...found].filter(([target, state]) => changesRecord(known.get(target), state))));
 }
 
 const insideStorage = (paths: PathsSettings) => {
