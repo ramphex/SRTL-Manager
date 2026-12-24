@@ -347,7 +347,35 @@ export function isDirectLoopbackRequest(request: FastifyRequest): boolean {
 }
 
 // /join paths other than a join link get a plain 404 too, so a proxy that forwards /join never serves the admin app.
-const reservedPrefixes = ["/api", "/documentation", "/assets", "/join"];
+// A prefix ends at anything but a letter, digit, dash or underscore, so /api.json and /api?/x count and /api-guide does not.
+const reservedPath = /^\/(?:api|documentation|assets|join)(?![a-z0-9_-])/;
+
+/** Percent-decodes until nothing is left to decode. Null when that fails or never ends. */
+function fullyDecoded(value: string): string | null {
+  let current = value;
+  for (let round = 0; round < 5; round += 1) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(current);
+    } catch {
+      return null;
+    }
+    if (decoded === current) return current;
+    current = decoded;
+  }
+  return null;
+}
+
+/** The path of a raw request URL as segments: decoded, lower case, without path parameters. Dot segments stay. */
+function requestSegments(rawUrl: string): string[] | null {
+  const pathname = fullyDecoded(rawUrl.split(/[?#]/, 1)[0] ?? "");
+  if (pathname === null) return null;
+  return pathname
+    .replace(/\\/g, "/")
+    .toLowerCase()
+    .split("/")
+    .map((segment) => segment.split(";", 1)[0]?.trim() ?? "");
+}
 
 /**
  * Normalises a raw request path the way a lenient proxy or file server might:
@@ -356,28 +384,15 @@ const reservedPrefixes = ["/api", "/documentation", "/assets", "/join"];
  * the app shell; it never grants access.
  */
 export function normalizedRequestPath(rawUrl: string): string | null {
-  let pathname = rawUrl.split(/[?#]/, 1)[0] ?? "";
-  for (let round = 0; round < 4; round += 1) {
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(pathname);
-    } catch {
-      return null;
-    }
-    if (decoded === pathname) break;
-    pathname = decoded;
-  }
-  const segments = pathname
-    .replace(/\\/g, "/")
-    .toLowerCase()
-    .split("/")
-    .map((segment) => segment.split(";", 1)[0]?.trim() ?? "");
-  return path.posix.normalize(`/${segments.join("/")}`);
+  const segments = requestSegments(rawUrl);
+  return segments && path.posix.normalize(`/${segments.join("/")}`);
 }
 
 /** Unknown paths under the API, docs or asset prefixes get a plain 404, never the app shell. */
 export function isReservedPath(rawUrl: string): boolean {
-  const normalized = normalizedRequestPath(rawUrl);
-  if (normalized === null) return true;
-  return reservedPrefixes.some((prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`));
+  const segments = requestSegments(rawUrl);
+  if (segments === null) return true;
+  // As written as well as resolved: a proxy may match /api/../x by its prefix.
+  const asWritten = `/${segments.filter(Boolean).join("/")}`;
+  return reservedPath.test(asWritten) || reservedPath.test(path.posix.normalize(asWritten));
 }

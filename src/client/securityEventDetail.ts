@@ -21,6 +21,8 @@ export function eventDetail(event: SecurityEventRecord): string | null {
       return details.current ? "This browser" : null;
     case "setup_rejected":
       return details.reason === "token" ? "Wrong setup token" : details.reason === "completed" ? "Setup already completed" : null;
+    case "webhook_rejected":
+      return details.service === "radarr" ? "Radarr" : details.service === "sonarr" ? "Sonarr" : null;
     case "media_server_removed":
       return typeof details.name === "string" ? details.name : null;
     case "account_role_changed":

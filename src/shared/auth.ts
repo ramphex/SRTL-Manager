@@ -42,6 +42,7 @@ export type SecurityEventType =
   | "password_changed"
   | "username_changed"
   | "reauthentication_failed"
+  | "webhook_rejected"
   | "session_revoked"
   | "sessions_revoked"
   | "media_server_removed"
@@ -86,6 +87,7 @@ export const securityEventLabels: Record<SecurityEventType, string> = {
   password_changed: "Password changed",
   username_changed: "Username changed",
   reauthentication_failed: "Wrong current password",
+  webhook_rejected: "Webhook refused",
   session_revoked: "Session signed out",
   sessions_revoked: "Other sessions signed out",
   media_server_removed: "Media server removed",
