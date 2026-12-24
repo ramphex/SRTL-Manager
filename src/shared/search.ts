@@ -55,19 +55,22 @@ export function parseSearchQuery(query: string): SearchTerm[] {
   return [...new Set(words)].map((text) => ({ text, maxEdits: allowedSearchEdits(text) }));
 }
 
-/** Whether normalised text matches every term, and how: "exact" when every word appears as typed. */
-export function matchSearchTerms(terms: SearchTerm[], normalizedText: string): SearchMatch | null {
+/**
+ * Whether normalised text matches every term, and how: "exact" when every word appears as typed. `maxTypos` bounds how
+ * many words may need the typo allowance, which is the expensive part of the work.
+ */
+export function matchSearchTerms(terms: SearchTerm[], normalizedText: string, maxTypos = Number.POSITIVE_INFINITY): SearchMatch | null {
   if (terms.length === 0) return "exact";
   let words: string[] | null = null;
-  let match: SearchMatch = "exact";
+  let typos = 0;
   for (const term of terms) {
     if (normalizedText.includes(term.text)) continue;
-    if (term.maxEdits === 0) return null;
+    typos += 1;
+    if (term.maxEdits === 0 || typos > maxTypos) return null;
     words ??= normalizedText.split(" ");
     if (!words.some((word) => startsWithinEdits(term.text, word, term.maxEdits))) return null;
-    match = "fuzzy";
   }
-  return match;
+  return typos > 0 ? "fuzzy" : "exact";
 }
 
 type SearchField = string | number | null | undefined | false;

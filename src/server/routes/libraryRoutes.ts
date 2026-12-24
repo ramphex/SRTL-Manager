@@ -18,6 +18,8 @@ import {
   setStoragePolicy
 } from "../lib/storagePolicies";
 import { getInventoryScanTimestamps, getInventorySummary, listMediaLinks, listMediaLinksByIds, listMediaLinksPage, listMediaLinkTree, listSectionSummaries, listStorageFileTree, listStorageFiles } from "../lib/scanner";
+import { SearchGuard } from "../lib/searchGuard";
+import { idParamsSchema, idSchema } from "../requestIds";
 import { normalizeAdvancedSettings } from "../../shared/advancedSettings";
 import type { CopyOptions, InventorySummary, JobStatus, LinkKind, MediaLinkTreeKindFilter, ScanOptions, ScanRunRecord, StoragePolicyKind, StorageRootType } from "../../shared/types";
 
@@ -74,7 +76,7 @@ const storagePolicyBulkInputSchema = z
   .refine((value) => !value.titles?.length || value.allFolders === true, { message: allFoldersMessage });
 
 const mediaLinkLookupInputSchema = z.object({
-  ids: z.array(z.coerce.number().int().positive()).max(1000)
+  ids: z.array(idSchema).max(1000)
 });
 
 class StoragePolicyRequestError extends AppError {
@@ -94,7 +96,7 @@ function mediaLinkIdsFromMutationResources(resources: Array<{ resourceType: stri
 const copyInputSchema = z
   .object({
     direction: z.enum(["to_local", "to_remote"]),
-    linkIds: z.array(z.coerce.number().int().positive()).max(maxBulkSelectionItems).optional(),
+    linkIds: z.array(idSchema).max(maxBulkSelectionItems).optional(),
     section: z.string().trim().min(1).max(200).optional(),
     itemName: z.string().trim().min(1).max(500).optional(),
     relativePathPrefix: z.string().trim().min(1).max(2000).optional(),
@@ -199,7 +201,7 @@ export function registerLibraryRoutes(app: FastifyInstance, db: Db, jobs: JobRun
   app.get("/api/scans", async () => listScanHistory(db));
 
   app.get("/api/scans/:id", async (request, reply) => {
-    const params = z.object({ id: z.coerce.number() }).parse(request.params);
+    const params = idParamsSchema.parse(request.params);
     const row = await first(db.select().from(schema.scanRuns).where(eq(schema.scanRuns.id, params.id)).limit(1));
     if (!row) return reply.code(404).send({ error: "Scan run not found" });
     return row;
@@ -224,20 +226,21 @@ export function registerLibraryRoutes(app: FastifyInstance, db: Db, jobs: JobRun
     return listMediaLinksByIds(db, body.ids);
   });
 
-  app.get("/api/media-links/page", async (request) => {
+  const searchGuard = new SearchGuard(app, db);
+  app.get("/api/media-links/page", async (request, reply) => {
     const query = z
       .object({
         kind: z.enum(["remote", "local", "broken", "other", "non_media"]).optional(),
         section: z.string().trim().min(1).max(200).optional(),
         storagePolicy: storagePolicySchema.optional(),
         relativePathPrefix: z.string().trim().max(2000).optional(),
-        search: z.string().trim().max(500).optional(),
+        search: z.string().trim().optional(),
         status: z.enum(["current", "missing", "all"]).default("current"),
         limit: z.coerce.number().int().min(1).max(250).default(100),
         offset: z.coerce.number().int().min(0).default(0)
       })
       .parse(request.query);
-    return listMediaLinksPage(db, {
+    const options = {
       kind: query.kind as LinkKind | undefined,
       section: query.section,
       storagePolicy: query.storagePolicy as StoragePolicyKind | undefined,
@@ -246,7 +249,10 @@ export function registerLibraryRoutes(app: FastifyInstance, db: Db, jobs: JobRun
       status: query.status,
       limit: query.limit,
       offset: query.offset
-    });
+    };
+    if (!query.search) return listMediaLinksPage(db, options);
+    const { kind, section, storagePolicy, relativePathPrefix, status } = options;
+    return searchGuard.run(request, reply, { search: query.search, offset: query.offset, filters: [kind, section, storagePolicy, relativePathPrefix, status] }, (transaction) => listMediaLinksPage(transaction, options, db));
   });
 
   app.get("/api/media-links/tree", async (request) => {
@@ -399,7 +405,7 @@ export function registerLibraryRoutes(app: FastifyInstance, db: Db, jobs: JobRun
   });
 
   app.delete("/api/storage-policies/:id", async (request) => {
-    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const params = idParamsSchema.parse(request.params);
     return withResourceMutationGuard(db, async (transaction) => {
       const existing = await first(transaction.select().from(schema.storagePolicies).where(eq(schema.storagePolicies.id, params.id)).limit(1));
       if (!existing) throw new StoragePolicyRequestError(404, "Storage policy item not found");
