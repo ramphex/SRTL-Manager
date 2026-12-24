@@ -1,8 +1,9 @@
 node_modules/
 dist/
 data/
-# Database backups: the default SRTL_BACKUP_HOST_PATH, and dumps made by hand.
+# Secret files for Docker, the default SRTL_BACKUP_HOST_PATH, and dumps made by hand.
 /backups/
+/secrets/
 *.dump
 *.dump.sha256
 srtl-manager-backup*.sql

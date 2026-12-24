@@ -5,6 +5,7 @@
 .DS_Store
 data
 backups
+secrets
 **/*.dump
 **/*.dump.sha256
 **/srtl-manager-backup*.sql

@@ -30,6 +30,15 @@ Install dependencies with `npm ci`, then run `npm run dev`. The development UI a
 
 New filesystem mutations require server-side containment checks, durable recovery behavior, cancellation handling, and failure-path tests.
 
+## Publishing
+
+Images are published only by GitHub Actions, through [`publish-image.yml`](.github/workflows/publish-image.yml). It builds one archive for amd64 and arm64, scans both, pushes exactly that archive, then moves the `beta` or `latest` tag and signs a build provenance statement. Nothing in it reads the Actions cache, because jobs that run npm packages can write to that cache. Keep caching off in any action added there.
+
+- **Beta:** set the version (`0.1.2-beta.1`) and changelog on `beta` and push. Run **Actions > CI > Run workflow** on `beta` with `publish_beta` on. The checks run first, then `publish-beta`. When it is done, create the `v0.1.2-beta.1` GitHub release as a prerelease on the same commit.
+- **Stable:** set the version (`0.1.2`) and changelog on `beta`, promote `beta` to `main`, then publish the `v0.1.2` GitHub release on the current `main` commit. `release.yml` runs the checks and publishes the image.
+
+A run started by hand never cancels another run. If the `attest` job fails, the run still succeeds and the image is published but not signed: open that job and re-run it.
+
 ## License And Conduct
 
 By submitting a contribution, you agree that it is licensed under the repository's [MIT License](LICENSE). Participation is also subject to the [Code of Conduct](CODE_OF_CONDUCT.md).

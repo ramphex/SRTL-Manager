@@ -73,6 +73,7 @@ rsync_args=(
     --exclude dist
     --exclude data
     --exclude /backups
+    --exclude /secrets
     --exclude /geoip
     --exclude /geolite2
     --exclude '*.dump'

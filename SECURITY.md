@@ -4,6 +4,8 @@
 
 Only the newest stable and beta releases receive security fixes while the project is pre-1.0.
 
+Published images are scanned before release and signed with a build provenance statement. See [Verifying the image](README.md#verifying-the-image).
+
 ## Reporting
 
 Do not open a public issue for a suspected vulnerability. Use [GitHub private vulnerability reporting](https://github.com/ramphex/SRTL-Manager/security/advisories/new) for this repository and include the affected version, reproduction steps, impact, and any proposed mitigation.
