@@ -36,6 +36,13 @@ const press = () =>
     await new Promise((resolve) => setTimeout(resolve, 10));
   });
 
+const dialog = () => document.querySelector('[role="dialog"]');
+const choose = (label: string) =>
+  act(async () => {
+    [...dialog()!.querySelectorAll("button")].find((button) => button.textContent === label)!.click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+
 function scanJob(progress: Record<string, unknown>): JobRecord {
   return { id: 7, type: "scan", status: "failed", options: { scanSymlinks: true, scanLocal: true, scanRemote: false, symlinkSections: ["movies", "shows"], localSections: ["movies"] }, progress } as unknown as JobRecord;
 }
@@ -43,6 +50,13 @@ function scanJob(progress: Record<string, unknown>): JobRecord {
 it("scans again with the emptied folders confirmed", async () => {
   await render(<EmptiedScanAction job={scanJob({ emptiedSections: [{ section: "movies", title: "Movies", previous: 3, current: 0 }] })} />);
   await press();
+  expect(dialog()?.querySelector("h2")?.textContent).toBe("Was Movies emptied on purpose?");
+  expect(api.startScan).not.toHaveBeenCalled();
+  await choose("Cancel");
+  expect(dialog()).toBeNull();
+  expect(api.startScan).not.toHaveBeenCalled();
+  await press();
+  await choose("Emptied on purpose");
   expect(api.startScan).toHaveBeenCalledWith({ scanSymlinks: true, scanLocal: true, scanRemote: false, symlinkSections: ["movies", "shows"], localSections: ["movies"], confirmFewerLinks: { movies: 0 } });
   expect(container.textContent).toBe("Scan job #41 queued.");
 });
@@ -52,6 +66,8 @@ it("scans again with emptied storage confirmed, along with what was confirmed be
   job.options = { scanSymlinks: false, scanLocal: true, scanRemote: false, confirmFewerLinks: { shows: 0 } };
   await render(<EmptiedScanAction job={job} />);
   await press();
+  expect(dialog()?.textContent).toContain("A drive or share that is not mounted looks the same.");
+  await choose("Emptied on purpose");
   expect(api.startScan).toHaveBeenCalledWith(expect.objectContaining({ scanLocal: true, confirmFewerLinks: { shows: 0 }, confirmEmptyStorage: ["local"] }));
 });
 
