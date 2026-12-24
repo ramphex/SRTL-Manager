@@ -4,19 +4,23 @@ import { sql } from "drizzle-orm";
 import type { PathsSettings } from "../../shared/types";
 import type { DbExecutor } from "../db/database";
 import * as schema from "../db/schema";
+import { ConflictError } from "../errors";
 import { withFilesystemTimeout } from "./filesystemSafety";
 import { isPathInside } from "./media";
 
-export type StorageRoot = { root: string; real: string };
+/** `failure` says why `real` is only the configured path: storage did not say where that leads. */
+export type StorageRoot = { root: string; real: string; failure?: LinkTargetState };
 
 /**
  * Where a target written inside a storage location leads. "direct": to that path itself, whether or not a file is
  * there. "indirect": through a symlink in storage, to `realPath`. "unfollowed": through a symlink that leads nowhere
- * right now, or that could not be followed.
+ * right now, or that could not be followed; `realPath` is then the last place it was seen to lead to, if any.
  */
 export interface LinkTargetState {
   state: "direct" | "indirect" | "unfollowed";
   realPath: string | null;
+  /** Why storage did not say where it leads. Nothing may be deleted on the strength of such an answer. Not recorded. */
+  failure?: string;
 }
 
 const direct: LinkTargetState = { state: "direct", realPath: null };
@@ -28,11 +32,29 @@ function isMissing(error: unknown): boolean {
   return error !== null && typeof error === "object" && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR");
 }
 
+/** An error that says a path leads nowhere, and not that storage could not answer. */
+function leadsNowhere(error: unknown): boolean {
+  return isMissing(error) || (error !== null && typeof error === "object" && "code" in error && (error.code === "ELOOP" || error.code === "ENAMETOOLONG"));
+}
+
+function failed(error: unknown): LinkTargetState {
+  return { ...unfollowed, failure: error instanceof Error ? error.message : String(error) };
+}
+
+/** Whether a new answer changes what is recorded. One without a place never replaces the last place known. */
+function changesRecord(before: LinkTargetState | undefined, now: LinkTargetState): boolean {
+  return !before || before.state !== now.state || (before.realPath !== now.realPath && !(now.state === "unfollowed" && now.realPath === null));
+}
+
 export async function storageRootsOf(paths: PathsSettings): Promise<StorageRoot[]> {
   return Promise.all(
     [paths.localDir, paths.remoteDir].filter(Boolean).map(async (configuredRoot) => {
       const root = path.resolve(configuredRoot);
-      return { root, real: await withFilesystemTimeout(fs.realpath(root), `Resolving ${root}`).catch(() => root) };
+      try {
+        return { root, real: await withFilesystemTimeout(fs.realpath(root), `Resolving ${root}`) };
+      } catch (error) {
+        return leadsNowhere(error) ? { root, real: root } : { root, real: root, failure: failed(error) };
+      }
     })
   );
 }
@@ -47,13 +69,19 @@ export function isInStorage(targetPath: string, storageRoots: StorageRoot[]): bo
   return storageRoots.some(({ root }) => isPathInside(root, targetPath));
 }
 
+/** The state of a target that resolves to `real`. */
+function resolvedState(targetPath: string, real: string, storageRoots: StorageRoot[]): LinkTargetState {
+  const realPath = storagePathOf(real, storageRoots);
+  if (realPath === null) return storageRoots.find((candidate) => candidate.failure)?.failure ?? direct;
+  return realPath === targetPath ? direct : { state: "indirect", realPath };
+}
+
 export async function linkTargetState(targetPath: string, storageRoots: StorageRoot[]): Promise<LinkTargetState> {
   const target = path.resolve(targetPath);
   try {
-    const realPath = storagePathOf(await withFilesystemTimeout(fs.realpath(target), `Resolving ${target}`), storageRoots);
-    return realPath === null || realPath === targetPath ? direct : { state: "indirect", realPath };
+    return resolvedState(targetPath, await withFilesystemTimeout(fs.realpath(target), `Resolving ${target}`), storageRoots);
   } catch (error) {
-    if (!isMissing(error)) return unfollowed;
+    if (!leadsNowhere(error)) return failed(error);
   }
   // Nothing there: either the file is gone, or a symlink on the way leads nowhere, and then the file may still exist.
   const root = storageRoots.find((candidate) => isPathInside(candidate.root, target))?.root;
@@ -64,20 +92,19 @@ export async function linkTargetState(targetPath: string, storageRoots: StorageR
     try {
       if ((await withFilesystemTimeout(fs.lstat(current), `Checking ${current}`)).isSymbolicLink()) return unfollowed;
     } catch (error) {
-      return isMissing(error) ? direct : unfollowed;
+      return leadsNowhere(error) ? direct : failed(error);
     }
   }
   return direct;
 }
 
+const recordedRealPath = sql`case when excluded.state = 'unfollowed' then coalesce(excluded.real_path, link_target_states.real_path) else excluded.real_path end`;
+
 export async function recordLinkTargetStates(db: DbExecutor, states: ReadonlyMap<string, LinkTargetState>): Promise<void> {
   // One order everywhere, so scans of different folders that share targets cannot wait on each other.
   // Hardly any change between scans, so a large set is compared first instead of written again.
   const known = states.size > writeBatchSize ? await knownLinkTargetStates(db) : null;
-  const changed = [...states].filter(([target, value]) => {
-    const before = known?.get(target);
-    return !before || before.state !== value.state || before.realPath !== value.realPath;
-  });
+  const changed = [...states].filter(([target, value]) => changesRecord(known?.get(target), value));
   const rows = changed.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)).map(([targetPath, value]) => ({ targetPath, state: value.state, realPath: value.realPath }));
   for (let offset = 0; offset < rows.length; offset += writeBatchSize) {
     await db
@@ -85,8 +112,8 @@ export async function recordLinkTargetStates(db: DbExecutor, states: ReadonlyMap
       .values(rows.slice(offset, offset + writeBatchSize))
       .onConflictDoUpdate({
         target: schema.linkTargetStates.targetPath,
-        set: { state: sql`excluded.state`, realPath: sql`excluded.real_path` },
-        setWhere: sql`(link_target_states.state, link_target_states.real_path) is distinct from (excluded.state, excluded.real_path)`
+        set: { state: sql`excluded.state`, realPath: recordedRealPath },
+        setWhere: sql`(link_target_states.state, link_target_states.real_path) is distinct from (excluded.state, ${recordedRealPath})`
       });
   }
 }
@@ -108,41 +135,54 @@ export async function knownLinkTargetStates(db: DbExecutor): Promise<Map<string,
   return new Map(rows.map((row) => [row.targetPath, { state: row.state as LinkTargetState["state"], realPath: row.realPath }]));
 }
 
-type Place = { real: string } | "missing" | "unfollowed";
+type Place = { real: string } | "missing" | "unfollowed" | { failure: LinkTargetState };
 
 /**
  * Follows many targets inside storage as they are on disk now. Each folder on the way is listed once, which also says
- * which of its entries are symlinks, so the cost follows the number of folders and not the number of links.
+ * which of its entries are symlinks, so the cost follows the number of folders and not the number of links. Where a
+ * folder cannot be listed, its entries are asked for one by one. With `mustFollow`, throws at the first target storage
+ * gives no answer for.
  */
-async function followTargetsOnDisk(targets: Iterable<string>, storageRoots: StorageRoot[], signal?: AbortSignal): Promise<Map<string, LinkTargetState | "missing">> {
-  const listings = new Map<string, Promise<Map<string, boolean> | "missing" | "unfollowed">>();
+async function followTargetsOnDisk(targets: Iterable<string>, storageRoots: StorageRoot[], { signal, mustFollow = false }: { signal?: AbortSignal; mustFollow?: boolean } = {}): Promise<Map<string, LinkTargetState | "missing">> {
+  const listings = new Map<string, Promise<Map<string, boolean> | "missing" | "unlisted">>();
+  // Folders that answered neither a listing nor a direct question, so the rest of their entries need not wait as well.
+  const silent = new Map<string, LinkTargetState>();
   const folders = new Map<string, Promise<Place>>();
   const listed = (folder: string) => {
     let listing = listings.get(folder);
     if (!listing) {
       listing = withFilesystemTimeout(fs.readdir(folder, { withFileTypes: true }), `Reading ${folder}`).then(
         (entries) => new Map(entries.map((entry) => [entry.name, entry.isSymbolicLink()] as const)),
-        (error: unknown) => (isMissing(error) ? "missing" as const : "unfollowed" as const)
+        (error: unknown) => (isMissing(error) ? "missing" as const : "unlisted" as const)
       );
       listings.set(folder, listing);
     }
     return listing;
   };
   const placeOf = async (target: string, storage: StorageRoot): Promise<Place> => {
-    if (target === storage.root) return { real: storage.real };
+    if (target === storage.root) return storage.failure ? { failure: storage.failure } : { real: storage.real };
     const parent = await folderOf(path.dirname(target), storage);
-    if (typeof parent === "string") return parent;
+    if (typeof parent === "string" || "failure" in parent) return parent;
     const listing = await listed(parent.real);
-    if (typeof listing === "string") return listing;
+    if (listing === "missing") return listing;
     const entryPath = path.join(parent.real, path.basename(target));
-    const isSymlink = listing.get(path.basename(target));
+    const isSymlink = listing === "unlisted" ? undefined : listing.get(path.basename(target));
     if (isSymlink === false) return { real: entryPath };
+    const noAnswer = silent.get(parent.real);
+    if (noAnswer) return { failure: noAnswer };
     try {
-      return { real: await withFilesystemTimeout(fs.realpath(entryPath), `Resolving ${entryPath}`) };
-    } catch (error) {
-      if (!isMissing(error)) return "unfollowed";
+      try {
+        return { real: await withFilesystemTimeout(fs.realpath(entryPath), `Resolving ${entryPath}`) };
+      } catch (error) {
+        if (!leadsNowhere(error)) throw error;
+      }
       // A symlink that leads nowhere may still lead to a file once its storage is back.
-      return isSymlink ? "unfollowed" : "missing";
+      if (isSymlink ?? (listing === "unlisted" && (await isSymlinkOnDisk(entryPath)))) return "unfollowed";
+      return "missing";
+    } catch (error) {
+      const failure = failed(error);
+      if (listing === "unlisted") silent.set(parent.real, failure);
+      return { failure };
     }
   };
   const folderOf = (folder: string, storage: StorageRoot) => {
@@ -153,20 +193,25 @@ async function followTargetsOnDisk(targets: Iterable<string>, storageRoots: Stor
   const pending = [...new Set(targets)];
   const states = new Map<string, LinkTargetState | "missing">();
   let next = 0;
+  let stopped = false;
   await Promise.all(
     Array.from({ length: Math.min(resolveConcurrency, pending.length) }, async () => {
-      while (next < pending.length) {
+      while (next < pending.length && !stopped) {
         signal?.throwIfAborted();
         const written = pending[next++]!;
         const target = path.resolve(written);
         const storage = storageRoots.find((candidate) => isPathInside(candidate.root, target));
         if (!storage) continue;
         const place = await placeOf(target, storage);
-        if (place === "missing") states.set(written, "missing");
-        else if (place === "unfollowed") states.set(written, unfollowed);
-        else {
-          const realPath = storagePathOf(place.real, storageRoots);
-          states.set(written, realPath === null || realPath === written ? direct : { state: "indirect", realPath });
+        if (place === "missing") {
+          states.set(written, "missing");
+          continue;
+        }
+        const state = place === "unfollowed" ? unfollowed : "failure" in place ? place.failure : resolvedState(written, place.real, storageRoots);
+        states.set(written, state);
+        if (mustFollow && state.failure !== undefined) {
+          stopped = true;
+          throw new ConflictError(`Nothing was deleted, because where symlinks to ${written} lead could not be checked (${state.failure}).`);
         }
       }
     })
@@ -174,9 +219,18 @@ async function followTargetsOnDisk(targets: Iterable<string>, storageRoots: Stor
   return states;
 }
 
+async function isSymlinkOnDisk(entryPath: string): Promise<boolean> {
+  try {
+    return (await withFilesystemTimeout(fs.lstat(entryPath), `Checking ${entryPath}`)).isSymbolicLink();
+  } catch (error) {
+    if (leadsNowhere(error)) return false;
+    throw error;
+  }
+}
+
 /** Follows targets on disk, and records them so the next look is free. */
-export async function followLinkTargets(db: DbExecutor, targets: Iterable<string>, storageRoots: StorageRoot[]): Promise<Map<string, LinkTargetState>> {
-  const found = await followTargetsOnDisk(targets, storageRoots);
+export async function followLinkTargets(db: DbExecutor, targets: Iterable<string>, storageRoots: StorageRoot[], options: { mustFollow?: boolean } = {}): Promise<Map<string, LinkTargetState>> {
+  const found = await followTargetsOnDisk(targets, storageRoots, options);
   const states = new Map([...found].map(([target, state]) => [target, state === "missing" ? direct : state] as const));
   await recordLinkTargetStates(db, states);
   return states;
@@ -186,17 +240,18 @@ export async function followLinkTargets(db: DbExecutor, targets: Iterable<string
  * Follows every current link into storage again and corrects what is recorded. A folder replaced by a symlink, or a
  * symlink pointed elsewhere, changes where links lead without any link changing, so a job that deletes files does this
  * first. Links of library folders that are no longer in the settings count too: the media server may still use them.
+ * Throws when storage does not say where one of them leads.
  */
 export async function refreshLinkTargetStates(db: DbExecutor, paths: PathsSettings, signal?: AbortSignal): Promise<void> {
   const known = await knownLinkTargetStates(db);
   const current = await db.execute<{ target_path: string }>(sql`select distinct ml.target_path from media_links ml where ml.missing_since is null and ${insideStorage(paths)}`);
-  const found = await followTargetsOnDisk([...new Set([...known.keys(), ...current.rows.map((row) => row.target_path)])], await storageRootsOf(paths), signal);
+  const found = await followTargetsOnDisk([...new Set([...known.keys(), ...current.rows.map((row) => row.target_path)])], await storageRootsOf(paths), { signal, mustFollow: true });
   const changed = new Map<string, LinkTargetState>();
   for (const [target, state] of found) {
     const before = known.get(target);
     // With nothing there now, the last place it was seen to lead to stays in use.
     const now = state === "missing" ? (before ?? direct) : state;
-    if (!before || before.state !== now.state || before.realPath !== now.realPath) changed.set(target, now);
+    if (changesRecord(before, now)) changed.set(target, now);
   }
   await recordLinkTargetStates(db, changed);
 }

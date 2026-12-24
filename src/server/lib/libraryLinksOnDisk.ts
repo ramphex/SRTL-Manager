@@ -59,5 +59,5 @@ export async function addLibraryLinksOnDisk(db: DbExecutor, extra: ExtraSymlinks
       throw new Error(`the library folder ${settings.sectionTitles?.[section]?.trim() || section} holds ${found.links.toLocaleString()} symlinks instead of ${before.links.toLocaleString()}; it may not be mounted`);
     }
   }
-  await addIndirectLinks(db, extra, paths, follow);
+  await addIndirectLinks(db, extra, paths, follow, { mustFollow: true });
 }

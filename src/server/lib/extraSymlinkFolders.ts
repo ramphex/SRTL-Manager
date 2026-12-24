@@ -71,9 +71,10 @@ const resolveConcurrency = 16;
 /**
  * Adds links whose written target is not the file they use: one outside both storage locations, such as a second mount,
  * or one that passes through a symlink inside storage. Without this they would not protect that file. One that cannot
- * be followed right now may lead to any file with its name, so those count as in use.
+ * be followed right now may lead to any file with its name, so those count as in use, and so does the last place it was
+ * seen to lead to. With `mustFollow`, throws when storage does not say where one leads.
  */
-export async function addIndirectLinks(db: DbExecutor, extra: ExtraSymlinks, paths: PathsSettings, links: LinkToFollow[], options: { limit?: number } = {}): Promise<void> {
+export async function addIndirectLinks(db: DbExecutor, extra: ExtraSymlinks, paths: PathsSettings, links: LinkToFollow[], options: { limit?: number; mustFollow?: boolean } = {}): Promise<void> {
   if (links.length === 0) return;
   const storageRoots = await storageRootsOf(paths);
   const libraryLinks = (extra.libraryLinks ??= new Set<string>());
@@ -95,13 +96,16 @@ export async function addIndirectLinks(db: DbExecutor, extra: ExtraSymlinks, pat
   for (const link of links) {
     if (!isInStorage(link.targetPath, storageRoots)) outside.push(link);
     else if (link.state === "indirect" && link.realPath) use(link, link.realPath);
-    // One that led nowhere at the last scan may lead somewhere now.
-    else if (link.state !== "direct") unknown.push(link);
+    else if (link.state !== "direct") {
+      // One that led nowhere at the last scan may lead somewhere now.
+      unknown.push(link);
+      if (link.realPath) use(link, link.realPath);
+    }
   }
   if (unknown.length > 0) {
     // Over the limit, the ones never followed go first, so each look leaves fewer for the next.
     const now = options.limit === undefined || unknown.length <= options.limit ? unknown : unknown.sort((left, right) => Number(left.state !== null) - Number(right.state !== null)).slice(0, options.limit);
-    const states = await followLinkTargets(db, now.map((link) => link.targetPath), storageRoots);
+    const states = await followLinkTargets(db, now.map((link) => link.targetPath), storageRoots, { mustFollow: options.mustFollow });
     for (const link of now) {
       const found = states.get(link.targetPath);
       if (found?.state === "indirect" && found.realPath) use(link, found.realPath);
@@ -163,7 +167,11 @@ async function rememberedTargetState(target: string, storageRoots: StorageRoot[]
 async function resolveTarget(linkPath: string, storageRoots: StorageRoot[]): Promise<string | null> {
   const raw = await withFilesystemTimeout(fs.readlink(linkPath), `Reading symlink ${linkPath}`);
   const target = path.resolve(path.dirname(linkPath), raw);
-  if (isInStorage(target, storageRoots)) return (await rememberedTargetState(target, storageRoots)).realPath ?? target;
+  if (isInStorage(target, storageRoots)) {
+    const state = await rememberedTargetState(target, storageRoots);
+    if (state.failure !== undefined) throw new Error(state.failure);
+    return state.realPath ?? target;
+  }
   // A link to another link, such as one in the library, still ends up at a stored file.
   const real = await withFilesystemTimeout(fs.realpath(target), `Resolving symlink ${linkPath}`).catch(() => null);
   if (!real) return null;

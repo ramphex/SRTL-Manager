@@ -167,6 +167,104 @@ describe("a library link through a symlink inside storage", () => {
     await expect(exists(now)).resolves.toBe(true);
   });
 
+  describe("in a storage folder that cannot be listed", () => {
+    let used: string;
+    const folder = () => remote("links");
+
+    // The symlink in storage has another name than the file, so only where it leads protects that file.
+    beforeEach(async () => {
+      used = await library.put(remote("real/A/A.mkv"));
+      await fs.mkdir(folder());
+      await fs.symlink(used, path.join(folder(), "other name.mkv"));
+      await library.link("shows", "A (2000)/A.mkv", path.join(folder(), "other name.mkv"));
+    });
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      await fs.chmod(folder(), 0o755);
+    });
+
+    const noPermission = () => fs.chmod(folder(), 0o111);
+    const slowListing = async () => {
+      vi.stubEnv("SRTL_FILESYSTEM_TIMEOUT_MS", "1000");
+      const readdir = fs.readdir.bind(fs) as (...args: unknown[]) => Promise<never>;
+      vi.spyOn(fs, "readdir").mockImplementation(((...args: unknown[]) => (args[0] === folder() ? new Promise(() => undefined) : readdir(...args))) as never);
+    };
+    const recorded = async () => (await library.app.database.db.select().from(schema.linkTargetStates).where(eq(schema.linkTargetStates.targetPath, path.join(folder(), "other name.mkv"))))[0];
+
+    it.each([["without permission", noPermission], ["because it is slow", slowListing]])("keeps a linked file when another one is purged, %s", async (_name, block) => {
+      await library.scan();
+      const [unrelated, linked] = [await library.fileAt(remote("K.2000/K.mkv")), await library.fileAt(used)];
+      await block();
+      const jobId = await library.app.jobs.startOrphanPurge("remote", [unrelated.id], "delete");
+      await library.run();
+      expect((await library.job(jobId)).status).toBe("completed");
+      await expect(exists(unrelated.filePath)).resolves.toBe(false);
+      await expect(recorded()).resolves.toMatchObject({ state: "indirect", realPath: used });
+
+      expect((await listOrphanReview(library.app.database.db, "remote", 7)).items).toEqual([]);
+      await expect(library.app.jobs.startOrphanPurge("remote", [linked.id], "delete")).rejects.toThrow("Still linked from");
+      await expect(exists(used)).resolves.toBe(true);
+    });
+
+    it.each([["without permission", noPermission], ["because it is slow", slowListing]])("keeps a remote source another link uses, %s", async (_name, block) => {
+      const link = await library.link("movies", "A (2000)/A.mkv", used);
+      await setSetting(library.app.database.db, "advancedSettings", { cleanup: { deleteRemoteSourceAfterCopy: true, holdDays: 7, reRequestsPerMinute: 6 }, copy: { byteCompare: true } });
+      await library.scan();
+      await library.app.database.db.update(schema.mediaLinks).set({ storagePolicy: "location_1" }).where(eq(schema.mediaLinks.linkPath, link));
+      const row = (await library.links()).find((candidate) => candidate.linkPath === link)!;
+      await block();
+      const jobId = await library.app.jobs.startCopy({ direction: "to_local", linkIds: [row.id] });
+      await library.run();
+      const job = await library.job(jobId);
+      expect(job.status).toBe("completed");
+      expect(job.events).toContain("another symlink still points to it (in shows)");
+      await expect(exists(used)).resolves.toBe(true);
+    });
+
+    it("deletes nothing while where the link leads cannot be read at all, and goes on once it can", async () => {
+      await library.scan();
+      const unrelated = await library.fileAt(remote("K.2000/K.mkv"));
+      await fs.chmod(folder(), 0);
+      const jobId = await library.app.jobs.startOrphanPurge("remote", [unrelated.id], "delete");
+      await library.run();
+      const job = await library.job(jobId);
+      expect(job.status).toBe("failed");
+      expect(JSON.stringify(job.progress) + job.events).toContain("could not be checked");
+      await expect(exists(unrelated.filePath)).resolves.toBe(true);
+
+      // A scan that runs into it does not forget the place either.
+      await library.scan();
+      await expect(recorded()).resolves.toMatchObject({ realPath: used });
+
+      await fs.chmod(folder(), 0o755);
+      await library.scan();
+      await expect(recorded()).resolves.toMatchObject({ state: "indirect", realPath: used });
+      const again = await library.app.jobs.startOrphanPurge("remote", [unrelated.id], "delete");
+      await library.run();
+      expect((await library.job(again)).status).toBe("completed");
+      await expect(exists(unrelated.filePath)).resolves.toBe(false);
+    });
+
+    it("refuses when the link was never followed", async () => {
+      await library.scan();
+      const { id } = await library.fileAt(used);
+      await library.app.database.pool.query("delete from link_target_states");
+      await fs.chmod(folder(), 0);
+      await expect(library.app.jobs.startOrphanPurge("remote", [id], "delete")).rejects.toThrow("could not be checked");
+    });
+
+    it("still protects the file the link last led to when its symlink leads nowhere now", async () => {
+      await library.scan();
+      const { id } = await library.fileAt(used);
+      await fs.unlink(path.join(folder(), "other name.mkv"));
+      await fs.symlink(remote("not there.mkv"), path.join(folder(), "other name.mkv"));
+      await library.scan();
+      await expect(recorded()).resolves.toMatchObject({ state: "unfollowed", realPath: used });
+      await expect(library.app.jobs.startOrphanPurge("remote", [id], "delete")).rejects.toThrow("Still linked from");
+    });
+  });
+
   it("follows the links of a whole library by reading each folder once", async () => {
     for (let file = 0; file < 30; file += 1) {
       await library.put(remote(`Show/S01E${file}.mkv`));

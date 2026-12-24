@@ -567,12 +567,12 @@ export async function followLinksBeforeDeleting(db: DbExecutor, paths: PathsSett
   await refreshLinkTargetStates(db, paths, signal);
 }
 
-/** A fresh read of the extra symlink folders for a purge; refuses when any of them cannot be read in full. Empty when none are set. */
+/** A fresh read of what links use, for a purge. Refuses when an extra symlink folder, or where a link leads, cannot be read. */
 export async function extraSymlinksForPurge(db: DbExecutor, paths: PathsSettings, options: { limit?: number } = {}): Promise<ExtraSymlinks> {
   const extra = await readExtraSymlinks(paths, extraSymlinkFolders().length > 0 ? (await getSectionSettings(db)).sections : []);
   const refusal = extraSymlinkRefusal(extra);
   if (refusal) throw new ConflictError(refusal);
-  await addIndirectLinks(db, extra, paths, await linksToFollow(db), options);
+  await addIndirectLinks(db, extra, paths, await linksToFollow(db), { ...options, mustFollow: true });
   return extra;
 }
 
@@ -1217,7 +1217,9 @@ async function assertNoLiveLink(db: DbExecutor, operation: PurgeOperation, stora
     if (liveLink) throw new Error(`Symlink ${liveLink} points to this file; it is no longer an orphan`);
   }
   // Reached through a symlink in storage, this would delete a file listed, and maybe linked, under its own path.
-  if ((await linkTargetState(operation.filePath, await storageRootsOf(paths))).state === "indirect") throw new Error("This path leads through a symlink to another file in storage; nothing was purged");
+  const ownPath = await linkTargetState(operation.filePath, await storageRootsOf(paths));
+  if (ownPath.failure !== undefined) throw new Error(`The path to this file could not be checked (${ownPath.failure}); nothing was purged`);
+  if (ownPath.state === "indirect") throw new Error("This path leads through a symlink to another file in storage; nothing was purged");
   const extraSymlinks = await extraSymlinksForPurge(db, paths);
   const extraLink = extraLinkCovering(extraSymlinks, operation.filePath);
   if (extraLink) throw new Error(`Symlink ${extraLink} points to this file; it is still in use`);
