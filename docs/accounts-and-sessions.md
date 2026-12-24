@@ -83,6 +83,7 @@ The owner cannot be disabled, deleted or demoted any other way. The database enf
 - A disabled account gets the same message and takes the same time as a wrong password.
 - After 5 failed attempts for one username, from any address, that username is locked for 30 seconds. Each further failure doubles the lock, up to 15 minutes. After 20 failed attempts from one address, that address is locked for 1 minute, doubling up to 1 hour. A successful sign-in clears both. Locked attempts get "Too many sign-in attempts. Try again later." Restarting the API also clears lockouts.
 - On top of that, each address may try to sign in 5 times a minute and change account settings 5 times a minute.
+- Two passwords are checked at a time, one per address. When both checks are busy, a sign-in waits up to 5 seconds before it gets "busy, try again".
 - New and changed passwords need at least 12 characters. A shorter password set before this rule keeps working until you change it.
 - Passwords are stored as scrypt hashes with their cost parameters recorded. A password stored with older, weaker parameters is upgraded the next time you sign in with it.
 
