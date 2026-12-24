@@ -2,7 +2,9 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { setSetting } from "../src/server/db/database";
 import * as schema from "../src/server/db/schema";
+import { expireHeldOrphans, restoreHeldOrphans } from "../src/server/jobs/orphanPurge";
 import { storageRootProblem } from "../src/server/lib/storageMounts";
 import { createLibraryHarness, exists, remount, unmount, type LibraryHarness } from "./libraryHarness";
 
@@ -47,18 +49,67 @@ it("lets a person say that storage was emptied on purpose, from any scan that st
   expect((await library.scan()).status).toBe("completed");
 });
 
-it("settles purged files that were held there", async () => {
+it("does not wait for purged files that were held there, and still restores them if the storage turns up again", async () => {
   await library.scan();
-  const file = await library.fileAt(path.join(library.paths.localDir, "shows/B (2001)/B.mkv"));
-  await library.app.jobs.startOrphanPurge("local", [file.id], "hold");
+  const filePath = path.join(library.paths.localDir, "shows/B (2001)/B.mkv");
+  await library.app.jobs.startOrphanPurge("local", [(await library.fileAt(filePath)).id], "hold");
   await library.run();
   await library.app.database.db.update(schema.storageFiles).set({ missingSince: new Date().toISOString() }).where(eq(schema.storageFiles.rootType, "local"));
-  await emptyLocal();
+  await unmount(library.paths.localDir);
   await expect(problem()).resolves.toContain("holds purged files");
   const failed = await library.scan({ scanSymlinks: false, scanRemote: false });
   expect((await library.job(failed.jobId)).progress.emptiedStorage).toEqual(["local"]);
   expect((await library.scan({ confirmEmptyStorage: ["local"] })).status).toBe("completed");
   await expect(problem()).resolves.toBeNull();
+  expect((await library.scan()).status).toBe("completed");
+
+  // The end of the holding period does not write it off either, even once there are other files on the storage.
+  await library.put(path.join(library.paths.localDir, "movies/New/New.mkv"));
+  const later = Date.now() + 30 * 86_400_000;
+  expect(await expireHeldOrphans(library.app.database.db, library.paths, later)).toBe(0);
+  const [held] = await library.app.database.db.select().from(schema.orphanPurgeOperations);
+  expect(held!.stage).toBe("held");
+  await remount(library.paths.localDir);
+  expect(await restoreHeldOrphans(library.app.database.db, library.paths, [held!.id])).toEqual({ restored: 1, errors: [] });
+  await expect(exists(filePath)).resolves.toBe(true);
+});
+
+it("expects files held after the storage was confirmed as emptied", async () => {
+  await library.scan();
+  await emptyLocal();
+  await library.scan({ confirmEmptyStorage: ["local"] });
+  const file = await library.put(path.join(library.paths.localDir, "shows/C (2001)/C.mkv"));
+  await library.scan();
+  await library.app.jobs.startOrphanPurge("local", [(await library.fileAt(file)).id], "hold");
+  await library.run();
+  await unmount(library.paths.localDir);
+  await expect(problem()).resolves.toContain("holds purged files");
+});
+
+it.each([
+  ["keeps the remote source of a copy to it when nothing shows that it is mounted", false],
+  ["deletes the remote source of a copy to it when it is the storage that was set up", true]
+])("%s", async (_name, proven) => {
+  const { db } = library.app.database;
+  const source = await library.put(path.join(library.paths.remoteDir, "C.2002/C.mkv"));
+  const link = await library.link("movies", "C (2002)/C.mkv", source);
+  await setSetting(db, "advancedSettings", { cleanup: { deleteRemoteSourceAfterCopy: true, holdDays: 7, reRequestsPerMinute: 6 }, copy: { byteCompare: true } });
+  await library.scan();
+  if (!proven) {
+    const [active] = await db.select().from(schema.pathConfigurations).where(eq(schema.pathConfigurations.status, "active"));
+    const { mount: _mount, device: _device, ...identity } = JSON.parse(active!.localIdentity) as Record<string, unknown>;
+    await db.update(schema.pathConfigurations).set({ localIdentity: JSON.stringify({ ...identity, mount: null, device: null }) }).where(eq(schema.pathConfigurations.id, active!.id));
+  }
+  await unmount(library.paths.localDir);
+  expect((await library.scan({ confirmEmptyStorage: ["local"] })).status).toBe("completed");
+  await db.update(schema.mediaLinks).set({ storagePolicy: "location_1" }).where(eq(schema.mediaLinks.linkPath, link));
+  const row = (await library.links()).find((candidate) => candidate.linkPath === link)!;
+  const jobId = await library.app.jobs.startCopy({ direction: "to_local", linkIds: [row.id] });
+  await library.run();
+  const job = await library.job(jobId);
+  expect(job.status).toBe("completed");
+  expect(job.events.includes("Kept remote source")).toBe(!proven);
+  await expect(exists(source)).resolves.toBe(!proven);
 });
 
 it("changes nothing for storage that is back, and nothing for storage that is another one", async () => {

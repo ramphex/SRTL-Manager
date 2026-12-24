@@ -27,6 +27,10 @@ export function setAsidePath(filePath: string, id: number): string {
   return path.join(path.dirname(filePath), `${path.basename(filePath, extension)}.srtl-removing-${id}${extension}`);
 }
 
+export async function isSetAside(asidePath: string): Promise<boolean> {
+  return (await lstatOrNull(asidePath)) !== null;
+}
+
 /** Gives a file that was set aside its own name again. False when nothing was set aside. */
 export async function putBackSetAside(filePath: string, asidePath: string): Promise<boolean> {
   if (!(await lstatOrNull(asidePath))) return false;
@@ -37,6 +41,14 @@ export async function putBackSetAside(filePath: string, asidePath: string): Prom
     throw new Error(`the file is now at ${asidePath} and could not be put back (${reasonOf(error)})`, { cause: error });
   }
   return true;
+}
+
+/** The delete stopped without knowing where the file is. It may still have to be put back. */
+export class SetAsideUnsettledError extends Error {
+  constructor(message: string, cause: unknown) {
+    super(message, { cause });
+    this.name = "SetAsideUnsettledError";
+  }
 }
 
 export interface SetAsideDelete {
@@ -55,11 +67,20 @@ export interface SetAsideDelete {
  */
 export async function deleteAfterSettingAside({ filePath, asidePath, expected, confirm }: SetAsideDelete): Promise<void> {
   if (await lstatOrNull(asidePath)) throw new Error(`a file is already set aside at ${asidePath}`);
+  let answered = false;
+  const renaming = fs.rename(filePath, asidePath).finally(() => {
+    answered = true;
+  });
   try {
-    await withFilesystemTimeout(fs.rename(filePath, asidePath), `Setting aside ${filePath}`);
+    await withFilesystemTimeout(renaming, `Setting aside ${filePath}`);
   } catch (error) {
+    if (!answered) {
+      // The storage may still do it. Then the file gets its name back, here or, if this process stops first, by a later look.
+      void renaming.then(() => putBackSetAside(filePath, asidePath)).catch(() => undefined);
+      throw new SetAsideUnsettledError(`the storage did not answer in time, so it was not deleted (${reasonOf(error)})`, error);
+    }
     // A slow mount can report a failure for a rename that went through.
-    await putBackSetAside(filePath, asidePath);
+    await putBackOrUnsettled(filePath, asidePath, error);
     throw new Error(`the storage could not rename it, so it could not be deleted safely (${errorCode(error) ?? reasonOf(error)})`, { cause: error });
   }
   try {
@@ -71,11 +92,15 @@ export async function deleteAfterSettingAside({ filePath, asidePath, expected, c
       if (await lstatOrNull(asidePath)) throw error;
     });
   } catch (error) {
-    try {
-      await putBackSetAside(filePath, asidePath);
-    } catch (restoreError) {
-      throw new Error(`${reasonOf(error)}; ${reasonOf(restoreError)}`, { cause: restoreError });
-    }
+    await putBackOrUnsettled(filePath, asidePath, error);
     throw error;
+  }
+}
+
+async function putBackOrUnsettled(filePath: string, asidePath: string, reason: unknown): Promise<void> {
+  try {
+    await putBackSetAside(filePath, asidePath);
+  } catch (error) {
+    throw new SetAsideUnsettledError(`${reasonOf(reason)}; ${reasonOf(error)}`, error);
   }
 }

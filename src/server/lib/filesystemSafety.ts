@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, type Dir } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isPathInside } from "./media";
@@ -73,8 +73,7 @@ export function sameEntry(before: EntryStat, after: EntryStat): boolean {
   return before.mode === after.mode && before.size === after.size && before.mtimeMs === after.mtimeMs;
 }
 
-export async function openFileWithTimeout(filePath: string, description: string, timeoutMs?: number): Promise<Awaited<ReturnType<typeof fs.open>>> {
-  const opening = openRegularFile(filePath);
+async function openWithTimeout<T extends { close(): Promise<void> }>(opening: Promise<T>, description: string, timeoutMs?: number): Promise<T> {
   try {
     return await withFilesystemTimeout(opening, description, timeoutMs);
   } catch (error) {
@@ -82,6 +81,14 @@ export async function openFileWithTimeout(filePath: string, description: string,
     void opening.then((handle) => handle.close()).catch(() => undefined);
     throw error;
   }
+}
+
+export async function openFileWithTimeout(filePath: string, description: string, timeoutMs?: number): Promise<Awaited<ReturnType<typeof fs.open>>> {
+  return openWithTimeout(openRegularFile(filePath), description, timeoutMs);
+}
+
+export async function openFolderWithTimeout(folder: string, description: string, timeoutMs?: number): Promise<Dir> {
+  return openWithTimeout(fs.opendir(folder), description, timeoutMs);
 }
 
 function abortError(): Error {

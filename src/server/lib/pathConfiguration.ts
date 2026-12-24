@@ -7,7 +7,7 @@ import { ConflictError } from "../errors";
 import { unresolvedCopyReconciliation } from "../jobs/copyReconciliation";
 import { schedulerLockKey } from "../jobs/scheduling";
 import { assertPathParentInside } from "./filesystemSafety";
-import { inspectMountIdentity, persistentRootIdentityMatch } from "./mountIdentity";
+import { inspectMountIdentity, persistentRootIdentityMatch, rootIdentityIsProven } from "./mountIdentity";
 import type {
   JobEventRecord,
   ManagedPathRoot,
@@ -379,13 +379,22 @@ function configurationIdentities(row: PathConfigurationRow | null): Record<Manag
  * comparable was recorded, so installs without a recorded identity are never held back by this check.
  */
 export async function storageRootIdentityState(db: DbExecutor, root: Exclude<ManagedPathRoot, "symlink">, rootPath: string): Promise<"same" | "different" | "unreadable" | "unknown"> {
+  return (await compareStorageRoot(db, root, rootPath)).state;
+}
+
+/** Whether a storage root is certainly the storage the active configuration was set up with. */
+export async function storageRootIsProven(db: DbExecutor, root: Exclude<ManagedPathRoot, "symlink">, rootPath: string): Promise<boolean> {
+  return (await compareStorageRoot(db, root, rootPath)).proven;
+}
+
+async function compareStorageRoot(db: DbExecutor, root: Exclude<ManagedPathRoot, "symlink">, rootPath: string): Promise<{ state: "same" | "different" | "unreadable" | "unknown"; proven: boolean }> {
   const active = (await first(db.select().from(schema.pathConfigurations).where(eq(schema.pathConfigurations.status, "active")).limit(1))) ?? null;
   const expected = configurationIdentities(active)[root];
   const configuredPath = root === "local" ? active?.localDir : active?.remoteDir;
   const actual = await inspectRoot(rootPath, filesystemReadTimeoutMs);
-  if (!actual.available) return "unreadable";
-  if (!expected?.available || !configuredPath || path.resolve(configuredPath) !== path.resolve(rootPath)) return "unknown";
-  return persistentRootIdentityMatch(expected, actual) ? "same" : "different";
+  if (!actual.available) return { state: "unreadable", proven: false };
+  if (!expected?.available || !configuredPath || path.resolve(configuredPath) !== path.resolve(rootPath)) return { state: "unknown", proven: false };
+  return { state: persistentRootIdentityMatch(expected, actual) ? "same" : "different", proven: rootIdentityIsProven(expected, actual) };
 }
 
 async function latestBlockingMigration(db: Db): Promise<PathMigrationRow | null> {

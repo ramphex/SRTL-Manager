@@ -17,6 +17,7 @@ export async function pruneTerminalJobHistory(db: Db, retentionDays: number, now
           AND jobs.type <> 'path_migration'
           AND jobs.finished_at IS NOT NULL
           AND jobs.finished_at < ${cutoff}
+          AND NOT EXISTS (SELECT 1 FROM copy_operations AS deleting WHERE deleting.job_id = jobs.id AND deleting.source_delete_pending)
           AND NOT EXISTS (
             SELECT 1
             FROM copy_operations AS recovery_operation

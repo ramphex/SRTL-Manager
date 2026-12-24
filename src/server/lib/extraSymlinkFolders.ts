@@ -98,9 +98,11 @@ export async function addIndirectLinks(db: DbExecutor, extra: ExtraSymlinks, pat
     // One that led nowhere at the last scan may lead somewhere now.
     else if (link.state !== "direct") unknown.push(link);
   }
-  if (options.limit === undefined || unknown.length <= options.limit) {
-    const states = await followLinkTargets(db, unknown.map((link) => link.targetPath), storageRoots);
-    for (const link of unknown) {
+  if (unknown.length > 0) {
+    // Over the limit, the ones never followed go first, so each look leaves fewer for the next.
+    const now = options.limit === undefined || unknown.length <= options.limit ? unknown : unknown.sort((left, right) => Number(left.state !== null) - Number(right.state !== null)).slice(0, options.limit);
+    const states = await followLinkTargets(db, now.map((link) => link.targetPath), storageRoots);
+    for (const link of now) {
       const found = states.get(link.targetPath);
       if (found?.state === "indirect" && found.realPath) use(link, found.realPath);
       else if (found?.state === "unfollowed") cannotFollow(link);
@@ -142,6 +144,11 @@ function unfollowedLinkTo(extra: ExtraSymlinks, targetPath: string): string | nu
 
 const rememberedStates = new Map<string, { at: number; state: LinkTargetState }>();
 const rememberStatesMs = 10 * 60_000;
+
+/** Makes the next look at the extra folders follow every target again. */
+export function forgetRememberedTargets(): void {
+  rememberedStates.clear();
+}
 
 // The folders are read again for every purged file, so where their targets lead is only looked up now and then.
 async function rememberedTargetState(target: string, storageRoots: StorageRoot[]): Promise<LinkTargetState> {

@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { assertReadableRegularFile, openFileWithTimeout } from "../src/server/lib/filesystemSafety";
+import { assertReadableRegularFile, openFileWithTimeout, openFolderWithTimeout } from "../src/server/lib/filesystemSafety";
 
 const realOpen = fs.open;
 
@@ -35,6 +35,25 @@ async function tempFile(): Promise<{ filePath: string; remove: () => Promise<voi
 async function expectClosed(handle: Awaited<ReturnType<typeof fs.open>>): Promise<void> {
   await vi.waitFor(() => expect(handle.fd).toBe(-1));
 }
+
+it("closes a folder that opens after the deadline", async () => {
+  const { filePath, remove } = await tempFile();
+  const opendir = fs.opendir;
+  try {
+    const opened: Awaited<ReturnType<typeof fs.opendir>>[] = [];
+    vi.spyOn(fs, "opendir").mockImplementation(async (folder) => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      opened.push(await opendir(folder));
+      return opened[0]!;
+    });
+    await expect(openFolderWithTimeout(path.dirname(filePath), "Sample folder", 10)).rejects.toThrow("Sample folder timed out");
+    await vi.waitFor(() => expect(opened).toHaveLength(1));
+    await vi.waitFor(() => expect(opened[0]!.read()).rejects.toMatchObject({ code: "ERR_DIR_CLOSED" }));
+  } finally {
+    vi.restoreAllMocks();
+    await remove();
+  }
+});
 
 describe("openFileWithTimeout", () => {
   afterEach(() => vi.restoreAllMocks());

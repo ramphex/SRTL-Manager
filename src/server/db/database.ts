@@ -7,6 +7,7 @@ import type { DefaultStoragePolicy, SectionContentType, SectionSettings } from "
 import { inferSectionContentType, normalizeSectionContentType } from "../../shared/sections";
 import { applyMediaServerKeyMigration, applyMediaServerKindMigration, applyMediaServerMigration } from "./mediaServerMigration";
 import { applyLinkTargetMigration } from "./linkTargetMigration";
+import { applySourceDeleteMigration } from "./sourceDeleteMigration";
 import { applyInvitationMigration } from "./invitationMigration";
 import { applyWatchSyncMigration } from "./watchSyncMigration";
 import { applyBackupMigration } from "./backupMigration";
@@ -38,7 +39,7 @@ export interface DatabaseOpenOptions {
   discardUnreadableCredentials?: boolean;
 }
 
-export const currentSchemaVersion = 42;
+export const currentSchemaVersion = 43;
 
 const ddl = [
   `CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`,
@@ -1132,6 +1133,18 @@ async function initializeDatabase(pool: Pool): Promise<void> {
         // Where library links into storage really lead, so a link through a symlinked folder protects its file.
         await applyLinkTargetMigration(client);
         await client.query(`INSERT INTO schema_migrations (version, name, applied_at) VALUES (42, 'link_target_states', $1)`, [nowIso()]);
+        await client.query("COMMIT");
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      }
+    }
+    if (!applied.has(43)) {
+      await client.query("BEGIN");
+      try {
+        // Marks copies whose remote source is being deleted, so a delete that was cut short is found again.
+        await applySourceDeleteMigration(client);
+        await client.query(`INSERT INTO schema_migrations (version, name, applied_at) VALUES (43, 'source_delete_pending', $1)`, [nowIso()]);
         await client.query("COMMIT");
       } catch (error) {
         await client.query("ROLLBACK");

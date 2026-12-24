@@ -7,7 +7,7 @@ import { getJsonSetting, getSectionSettings, nowIso, type Db, type DbExecutor } 
 import * as schema from "../db/schema";
 import { ConflictError, publicErrorMessage } from "../errors";
 import { parseEpisodeNumbers } from "../lib/episodeNumbers";
-import { addIndirectLinks, extraLinkCovering, extraLinkTouchingFolder, extraSymlinkFolders, extraSymlinkRefusal, isLibraryLink, readExtraSymlinks, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
+import { addIndirectLinks, extraLinkCovering, extraLinkTouchingFolder, extraSymlinkFolders, extraSymlinkRefusal, forgetRememberedTargets, isLibraryLink, readExtraSymlinks, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
 import { assertExistingPathInside, assertPathParentInside, withFilesystemTimeout } from "../lib/filesystemSafety";
 import { openAndClose, openErrorCode, type OpenCheck } from "../lib/openCheck";
 import { assertStillInside, deleteHoldingEntry, ensureFolderInside, inspectHoldingEntry, moveIntoHoldingArea, moveOutOfHoldingArea, removeEmptyHoldingFolders } from "../lib/holdingArea";
@@ -17,8 +17,8 @@ import { effectiveIntegrity } from "../lib/mediaIntegrity";
 import { buildTitleIndex, matchReleaseTitles, releaseKeyOf, releaseNameOf, type IndexedTitle, type TitleIndex } from "../lib/releaseTitles";
 import { jobErrorMessage } from "./jobErrors";
 import { linkDropWarning, openLinkDrops } from "../lib/linkDrops";
-import { linksToFollow, linkTargetState, maxLinksFollowedAtOnce, storageRootsOf, unfollowedLinkCount } from "../lib/linkTargets";
-import { assertStorageMounted, StorageNotMountedError } from "../lib/storageMounts";
+import { linksToFollow, linkTargetState, maxLinksFollowedAtOnce, refreshLinkTargetStates, storageRootsOf, unfollowedLinkCount } from "../lib/linkTargets";
+import { assertStorageMounted, storageEmptiedAt, StorageNotMountedError } from "../lib/storageMounts";
 import { completeSymlinkScanTimes, getInventoryScanTimestamps } from "../lib/scanner";
 import { unresolvedCopyReconciliation } from "./copyReconciliation";
 import { withResourceMutationGuard } from "./resourceMutationGuard";
@@ -284,7 +284,7 @@ export async function symlinkInventoryStaleness(db: DbExecutor, now = Date.now()
   const linkDrops = await openLinkDrops(db, settings);
   if (stale.length > 0) return { at, linkDrops, warning: `The last complete symlink scan of ${stale.join(", ")} started more than 24 hours ago. ${rescan}` };
   if (linkDrops.length > 0) return { at, linkDrops, warning: linkDropWarning(linkDrops) };
-  const unfollowed = await unfollowedLinkCount(db, paths);
+  const unfollowed = await unfollowedLinkCount(db, paths, settings.sections);
   return { at, linkDrops, warning: unfollowed > maxLinksFollowedAtOnce ? `Where ${unfollowed.toLocaleString()} symlinks lead is not recorded yet. Run a full symlink scan before purging.` : null };
 }
 
@@ -561,12 +561,18 @@ export async function purgeableOrphans(db: DbExecutor, rootType: StorageRootType
   return { eligible, rejected };
 }
 
+/** What a job does before it deletes files, and again now and then while it runs: every link is followed as it is on disk now. */
+export async function followLinksBeforeDeleting(db: DbExecutor, paths: PathsSettings, signal?: AbortSignal): Promise<void> {
+  forgetRememberedTargets();
+  await refreshLinkTargetStates(db, paths, signal);
+}
+
 /** A fresh read of the extra symlink folders for a purge; refuses when any of them cannot be read in full. Empty when none are set. */
-export async function extraSymlinksForPurge(db: DbExecutor, paths: PathsSettings): Promise<ExtraSymlinks> {
+export async function extraSymlinksForPurge(db: DbExecutor, paths: PathsSettings, options: { limit?: number } = {}): Promise<ExtraSymlinks> {
   const extra = await readExtraSymlinks(paths, extraSymlinkFolders().length > 0 ? (await getSectionSettings(db)).sections : []);
   const refusal = extraSymlinkRefusal(extra);
   if (refusal) throw new ConflictError(refusal);
-  await addIndirectLinks(db, extra, paths, await linksToFollow(db));
+  await addIndirectLinks(db, extra, paths, await linksToFollow(db), options);
   return extra;
 }
 
@@ -1456,6 +1462,9 @@ export async function expireHeldOrphans(db: Db, paths: PathsSettings, now = Date
     const targets = [operation.heldPath, ...parseExtras(operation.extras).map((extra) => extra.to)].filter((value): value is string => Boolean(value));
     if (!root || targets.some((target) => !isPathInside(holdRoot, target))) continue;
     try {
+      const emptiedAt = await storageEmptiedAt(db, paths, operation.rootType as StorageRootType);
+      // Nothing to delete, and the storage it was held on may turn up again, so it stays restorable.
+      if (emptiedAt !== null && (operation.completedAt ?? operation.updatedAt) <= emptiedAt && !(await inspectHoldingEntry(root, operation.heldPath!))) continue;
       for (const target of targets) {
         if (!(await inspectHoldingEntry(root, target))) await assertGoneFromMountedStorage(db, paths, operation, target);
       }

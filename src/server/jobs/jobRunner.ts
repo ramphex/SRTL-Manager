@@ -22,12 +22,12 @@ import {
   type CopyProgressUpdate
 } from "../lib/copier";
 import type { MediaExpectation } from "../lib/mediaIntegrity";
-import { deletedTitleLinksForJob, executeOrphanPurgeOperation, extraSymlinksForPurge, findCameBack, KeepsComingBackError, linkToFolderAbove, markCameBack, maxDeleteRounds, noteListedOnly, operationsForJob, recheckCandidates, restoreHeldOrphan, purgeableDamagedFiles, purgeableLeftoverFolders, purgeableOrphans, queueReRequestsForJob, rootPathFor, symlinkInventoryStaleness, titleRelativePath } from "./orphanPurge";
+import { deletedTitleLinksForJob, executeOrphanPurgeOperation, extraSymlinksForPurge, findCameBack, followLinksBeforeDeleting, KeepsComingBackError, linkToFolderAbove, markCameBack, maxDeleteRounds, noteListedOnly, operationsForJob, recheckCandidates, restoreHeldOrphan, purgeableDamagedFiles, purgeableLeftoverFolders, purgeableOrphans, queueReRequestsForJob, rootPathFor, symlinkInventoryStaleness, titleRelativePath } from "./orphanPurge";
 import { queueRescansForJob, queueSearchesForRemovedLinks, rescanSummaryText, titlesWithReRequest, type DeletedTitleLinks } from "../lib/reRequests";
 import type { ArrRescanSummary } from "../../shared/reRequests";
-import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, canonicalPathForClaim, openRegularFile, sameEntry, withFilesystemTimeout } from "../lib/filesystemSafety";
+import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, canonicalPathForClaim, openFileWithTimeout, sameEntry, withFilesystemTimeout } from "../lib/filesystemSafety";
 import { isMediaFile, isPathInside } from "../lib/media";
-import { isPathConfigurationBlocked, runPathMigration } from "../lib/pathConfiguration";
+import { isPathConfigurationBlocked, runPathMigration, storageRootIsProven } from "../lib/pathConfiguration";
 import { completeOnboardingScan } from "../lib/onboarding";
 import { defaultScanOptions, getStoragePolicyMap, listMediaLinks, persistScanResult, requiredStorageRootsForScan, scanLibrary, scanLinkCoverage, scanResultStorageFiles, type ScanActivity } from "../lib/scanner";
 import { copyHeaderGate, fileHeaderChecksEnabled, runScanHeaderChecks, type ScanHeaderRun } from "../lib/headerChecks";
@@ -48,12 +48,13 @@ import { arrDiskCheckConfigured, runArrDiskCheck } from "../lib/arrDiskCheck";
 import { brokenLinkMountChecks, brokenLinkRows, brokenLinkSafety, brokenLinkTargetRoot, brokenTargetState, linkFileName, mountWarning, outsideTargetProblem } from "../lib/brokenLinks";
 import { extraLinkCovering, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
 import { admissionErrorFrom, jobErrorMessage as errorMessage } from "./jobErrors";
-import { assertStillEmptied, confirmedEmptyStorage, EmptiedStorageError, settleHeldFiles } from "../lib/emptiedStorage";
-import { currentLinkCounts, EmptiedSectionsError, recordLinkDrops } from "../lib/linkDrops";
+import { setSourceDeletePending, settleSourceDeletes } from "./sourceDeletes";
+import { assertStillEmptied, confirmedEmptyStorage, EmptiedStorageError } from "../lib/emptiedStorage";
+import { currentLinkCounts, currentLinkTargets, EmptiedSectionsError, recordLinkDrops, SectionMostlyGoneError } from "../lib/linkDrops";
 import { addLibraryLinksOnDisk } from "../lib/libraryLinksOnDisk";
-import { linkTargetState, storageRootsOf } from "../lib/linkTargets";
-import { deleteAfterSettingAside, putBackSetAside, setAsidePath } from "../lib/setAsideDelete";
-import { assertStorageMounted } from "../lib/storageMounts";
+import { linkTargetState, maxLinksFollowedAtOnce, storageRootsOf } from "../lib/linkTargets";
+import { deleteAfterSettingAside, putBackSetAside, SetAsideUnsettledError, setAsidePath } from "../lib/setAsideDelete";
+import { assertStorageMounted, rememberStorageEmptied, storageEmptiedAt } from "../lib/storageMounts";
 import { runWatchSyncJob, type WatchSyncJobOptions } from "../lib/watchSyncEngine";
 import { runBackup, type BackupRuntime } from "../lib/backups";
 import { runInviteExpiry } from "../lib/invitations/invitations";
@@ -103,6 +104,10 @@ type StoredCopyOptions = CopyOptions & { behavior?: CopyJobBehaviorSettings; del
 type CopyProgressStage = CopyProgressUpdate["stage"] | "queued" | "done" | "skipped" | "conflict" | "partially_failed" | "failed" | "completed" | "cancelled";
 const maxSelectionTitlesPerJob = 100;
 const maxAdvisorySelectionLinkIds = 1_000;
+
+// A long purge follows every link again after this long.
+const followLinksAgainMs = 10 * 60_000;
+const settleSourceDeletesMs = 60_000;
 
 /** Aborts a running job whose files sit on a stack that went down; the job is requeued, not failed. */
 class StackHoldPauseError extends Error {
@@ -1450,6 +1455,11 @@ async function sourceDeleteGuard(db: DbExecutor, paths: PathsSettings, signal: A
     // As for any remote file: without a recent scan, nothing says which links the library should have.
     const { warning } = await symlinkInventoryStaleness(db);
     if (warning) return { problem: warning, inUse };
+    // Someone said this storage was emptied, and nothing shows that it is the real one: the copies may be under a mount that dropped.
+    if ((await storageEmptiedAt(db, paths, "local")) !== null && !(await storageRootIsProven(db, "local", paths.localDir))) {
+      return { problem: "local storage was confirmed as emptied, and SRTL cannot tell whether it is mounted", inUse };
+    }
+    await followLinksBeforeDeleting(db, paths, signal);
     const extra = await extraSymlinksForPurge(db, paths);
     await addLibraryLinksOnDisk(db, extra, paths, await getSectionSettings(db), signal);
     return { problem: null, inUse: extra };
@@ -1460,7 +1470,7 @@ async function sourceDeleteGuard(db: DbExecutor, paths: PathsSettings, signal: A
 
 /** Opens a file and reads its start, so an answer from a cache is not taken for the file. */
 async function assertFileOpens(filePath: string, sizeBytes: number): Promise<void> {
-  const handle = await withFilesystemTimeout(openRegularFile(filePath), `Opening ${filePath}`);
+  const handle = await openFileWithTimeout(filePath, `Opening ${filePath}`);
   try {
     if ((await handle.stat()).size !== sizeBytes) throw new Error("the copy does not have the size that was verified");
     if (sizeBytes > 0 && (await withFilesystemTimeout(handle.read(Buffer.alloc(1), 0, 1, 0), `Reading ${filePath}`)).bytesRead !== 1) throw new Error("the copy could not be read");
@@ -1496,7 +1506,7 @@ async function deleteVerifiedRemoteSource(db: DbExecutor, paths: PathsSettings, 
   });
   const asidePath = setAsidePath(sourcePath, operation.id);
   if (!stat) {
-    if (await fs.lstat(asidePath).then(() => true, () => false)) throw new Error(`it is still set aside at ${asidePath}`);
+    if (await fs.lstat(asidePath).then(() => true, () => false)) throw new SetAsideUnsettledError(`it is still set aside at ${asidePath}`, null);
     return false;
   }
   if (!stat.isFile()) throw new Error("source is no longer a regular file");
@@ -1557,7 +1567,8 @@ async function removeLocalConflictCandidates(
   preservedPath: string,
   expectedIdentities: Map<string, CopyCleanupIdentity>,
   currentLinkId: number,
-  selectedDestinations: CopySelectedDestinationIndex
+  selectedDestinations: CopySelectedDestinationIndex,
+  inUse: ExtraSymlinks
 ): Promise<{ removed: string[]; keptInUse: Array<{ filePath: string; sections: string[] }> }> {
   const timestamp = nowIso();
   const removed: string[] = [];
@@ -1570,6 +1581,11 @@ async function removeLocalConflictCandidates(
     const users = await sectionsLinkingFile(db, candidatePath, currentLinkId);
     if (users.length > 0) {
       keptInUse.push({ filePath: candidatePath, sections: users });
+      continue;
+    }
+    const usedBy = extraLinkCovering(inUse, candidatePath) ?? (await linkToFolderAbove(db, path.dirname(candidatePath)));
+    if (usedBy) {
+      keptInUse.push({ filePath: candidatePath, sections: [usedBy] });
       continue;
     }
     await assertExistingPathInside(paths.localDir, candidatePath, "Local replacement candidate");
@@ -2621,6 +2637,20 @@ export class JobRunner {
     }));
   }
 
+  /** A symlink scan of one library folder, after a rescan of titles in it was refused. Null when one is waiting already. */
+  async startSectionScanAfterHeldRescan(section: string): Promise<number | null> {
+    const options = await normalizeScanOptions(this.db, { scanSymlinks: true, scanLocal: false, scanRemote: false, symlinkSections: [section] });
+    const waiting = await dbGet<{ id: number }>(this.db, sql`
+      SELECT id FROM jobs
+      WHERE type = 'scan' AND status = 'queued'
+        AND (options::jsonb ->> 'scanSymlinks')::boolean
+        AND coalesce(jsonb_array_length(nullif(options::jsonb -> 'titleScopes', 'null'::jsonb)), 0) = 0
+        AND (options::jsonb -> 'symlinkSections') ? ${section}
+      LIMIT 1
+    `);
+    return waiting ? null : this.enqueuePreparedJob("scan", (transaction) => prepareScanJob(transaction, options));
+  }
+
   async createJob(type: JobRecord["type"], progress: unknown = {}): Promise<number> {
     return this.enqueueJob(type, progress, true, []);
   }
@@ -3370,7 +3400,8 @@ export class JobRunner {
     return this.enqueuePreparedJob("orphan_purge", async (transaction) => {
       const staleness = await symlinkInventoryStaleness(transaction);
       if (staleness.warning) throw new AdmissionError(staleness.warning);
-      const extra = await extraSymlinksForPurge(transaction, paths);
+      // The job follows every link again before it deletes anything, so this may leave the rest of a very long list to it.
+      const extra = await extraSymlinksForPurge(transaction, paths, { limit: maxLinksFollowedAtOnce });
       const { eligible, rejected } = requested.length > 0 ? await purgeableOrphans(transaction, rootType, requested, undefined, extra, includeRecent) : { eligible: [], rejected: [] };
       const folders = await purgeableLeftoverFolders(transaction, rootType, requestedFolders, undefined, extra, includeRecent);
       const allRejected = [...rejected, ...folders.rejected];
@@ -3675,6 +3706,7 @@ export class JobWorker {
   private readonly stackHold: JobWorkerOptions["stackHold"];
   private readonly activeAbortControllers = new Map<number, AbortController>();
   private readonly activeRuns = new Set<Promise<void>>();
+  private sourceDeletesSettledAt: number | null = null;
   private activeBackupRuns = 0;
   private stopRequested = false;
   private loopRunning = false;
@@ -3725,6 +3757,7 @@ export class JobWorker {
       while (!this.stopRequested) {
         let claimedAny = false;
         while (!this.stopRequested && (this.hasFreeJobSlot() || this.activeBackupRuns === 0)) {
+          await this.settleSourceDeletesIfDue();
           const freeJobSlot = this.hasFreeJobSlot();
           if (freeJobSlot && (await isPathConfigurationBlocked(this.db))) await this.requeueInterruptedJobsForPathMigration();
           const claimed = await this.claimNextJob(!freeJobSlot);
@@ -3779,6 +3812,7 @@ export class JobWorker {
     if (this.stopRequested) return false;
     if (await isPathConfigurationBlocked(this.db)) await this.requeueInterruptedJobsForPathMigration();
     if (this.stopRequested) return false;
+    await this.settleSourceDeletesIfDue();
     const claimed = await this.claimNextJob();
     if (!claimed) return false;
     if (this.stopRequested) {
@@ -3787,6 +3821,18 @@ export class JobWorker {
     }
     await this.runClaimedJob(claimed.job);
     return true;
+  }
+
+  /** A look now and then at files whose delete was cut short by a job that will not run again. */
+  private async settleSourceDeletesIfDue(): Promise<void> {
+    if (this.sourceDeletesSettledAt !== null && Date.now() - this.sourceDeletesSettledAt < settleSourceDeletesMs) return;
+    this.sourceDeletesSettledAt = Date.now();
+    try {
+      if ((await this.stackHoldReason()) !== null || (await isPathConfigurationBlocked(this.db))) return;
+      await settleSourceDeletes(this.db, await getJsonSetting<PathsSettings>(this.db, "paths", { symlinkDir: "", localDir: "", remoteDir: "" }));
+    } catch (error: unknown) {
+      this.logger.warn(`SRTL worker ${this.workerId} could not look for interrupted source deletes: ${errorMessage(error)}`);
+    }
   }
 
   private wake(): void {
@@ -4640,7 +4686,8 @@ export class JobWorker {
           await ctx.setProgress(scanProgressPayload(normalizedOptions, "scanning", activity.message, liveTotals, activity));
         },
         requiredRoots.filter((required) => !emptiedStorage.has(required.rootType)),
-        normalizedOptions.scanSymlinks ? await currentLinkCounts(this.db) : undefined
+        normalizedOptions.scanSymlinks ? await currentLinkCounts(this.db) : undefined,
+        (section) => currentLinkTargets(this.db, section)
       );
       await ctx.setProgress(scanProgressPayload(normalizedOptions, "indexing", "Writing scan results to the inventory database", result.inventory));
       for (const issue of result.storageScanIssues) {
@@ -4717,7 +4764,7 @@ export class JobWorker {
           headerChecks: { enabled: headerChecksEnabled, results: headerRun?.results },
           emptiedStorage
         });
-        await settleHeldFiles(leaseDb, paths, emptiedStorage);
+        await rememberStorageEmptied(leaseDb, paths, emptiedStorage);
         await recordLinkDrops(leaseDb, normalizedOptions, normalizedOptions.symlinkSections ?? configuredSections.sections, linksBefore);
         if (ctx.signal.aborted) throw (ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error("Scan indexing was cancelled"));
         await leaseDb.update(schema.scanRuns).set({ status: "completed", finishedAt: nowIso(), errorMessage: null, ...inventory }).where(eq(schema.scanRuns.id, scanRun.id));
@@ -4775,6 +4822,15 @@ export class JobWorker {
         ...(error instanceof EmptiedSectionsError && !normalizedOptions.titleScopes?.length ? { emptiedSections: error.sections } : {}),
         ...(error instanceof EmptiedStorageError && !normalizedOptions.titleScopes?.length ? { emptiedStorage: error.roots } : {})
       });
+      if (normalizedOptions.titleScopes?.length) {
+        // What Radarr, Sonarr or a person reported about these titles must not get lost with this job. A full scan of the
+        // folder takes it in, or shows what is wrong with the folder and lets someone confirm it.
+        const held = error instanceof SectionMostlyGoneError ? [error.section] : error instanceof EmptiedSectionsError ? error.sections.map((drop) => drop.section) : [];
+        for (const section of held) {
+          const followUpId = await new JobRunner(this.db).startSectionScanAfterHeldRescan(section).catch(() => null);
+          if (followUpId !== null) await ctx.event("warn", `Queued a full symlink scan of ${(await getSectionSettings(this.db)).sectionTitles?.[section]?.trim() || section} as job #${followUpId}`, { section });
+        }
+      }
       throw error;
     }
   }
@@ -5214,10 +5270,15 @@ export class JobWorker {
 
     await setProgress("preparing", `Preparing ${name.toLowerCase()}`);
     await ctx.event("info", `${name} started`, { total, mode: operations[0]!.mode, rootType: operations[0]!.rootType, reRequest, ...(rescan ? { rescan } : {}), ...(includeRecent ? { includeRecent } : {}) });
+    let linksFollowedAt: number | null = null;
     for (const operation of operations) {
       if (operation.stage !== "planned") continue;
       if (await ctx.isCancelled()) break;
       await setProgress("purging", `Checking ${path.basename(operation.filePath)}`);
+      if (!damaged && (linksFollowedAt === null || Date.now() - linksFollowedAt > followLinksAgainMs)) {
+        await followLinksBeforeDeleting(this.db, paths, ctx.signal);
+        linksFollowedAt = Date.now();
+      }
       try {
         const outcome = await ctx.withLeaseDb(async (leaseDb) => {
           const journal = await first(
@@ -6300,11 +6361,28 @@ export class JobWorker {
     };
     // Reading every library link takes a while on a large library, so it happens once, before the final transaction.
     let sourceGuard: SourceDeleteGuard | null = null;
+    // What uses the local files a copy replaced, or why that is not known.
+    let replacedInUse: ExtraSymlinks | string = "the library's symlinks were not read";
     const readLinksBeforeDeletes = async () => {
+      const deletesSources = normalizedOptions.deleteRemoteSource === true && normalizedOptions.direction === "to_local" && copyBehavior.byteCompare;
+      if (deletesSources) sourceGuard = await sourceDeleteGuard(this.db, paths, ctx.signal);
       // Where the links lead decides which previous local files are still in use as well.
-      if (replacementCandidateEntries.size > 0) await extraSymlinksForPurge(this.db, paths).catch(() => undefined);
-      if (!normalizedOptions.deleteRemoteSource || normalizedOptions.direction !== "to_local" || !copyBehavior.byteCompare) return;
-      sourceGuard = await sourceDeleteGuard(this.db, paths, ctx.signal);
+      if (replacementCandidateEntries.size > 0) {
+        try {
+          await followLinksBeforeDeleting(this.db, paths, ctx.signal);
+          replacedInUse = await extraSymlinksForPurge(this.db, paths);
+        } catch (error: unknown) {
+          replacedInUse = errorMessage(error);
+        }
+      }
+      // A worker that is stopping has not learned anything about the files: the job runs again and deletes them then.
+      if (ctx.signal.aborted && !(await ctx.isCancelled())) throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new WorkerShutdownError();
+      if (!deletesSources || sourceGuard?.problem) return;
+      const deleting = await this.db
+        .select({ id: schema.copyOperations.id })
+        .from(schema.copyOperations)
+        .where(and(eq(schema.copyOperations.jobId, ctx.jobId), eq(schema.copyOperations.stage, "committed"), inArray(schema.copyOperations.resultStatus, ["copied", "repointed"])));
+      await setSourceDeletePending(this.db, deleting.map((operation) => operation.id), true);
     };
     // Copies that finished stay installed when a job fails on other items, so their replaced local
     // files and displaced backups are finalized either way. Only a terminated job rolls everything back.
@@ -6318,6 +6396,7 @@ export class JobWorker {
         try {
           const installed = committedOperations.find((operation) => operation.mediaLinkId === entry.linkId);
           if (!installed) throw new Error("the copy that replaces them is not recorded");
+          if (typeof replacedInUse === "string") throw new Error(replacedInUse);
           await assertCopyInstalled(leaseDb, paths, installed);
           const { removed, keptInUse } = await removeLocalConflictCandidates(
             leaseDb,
@@ -6326,7 +6405,8 @@ export class JobWorker {
             entry.destinationPath,
             entry.expectedIdentities,
             entry.linkId,
-            selectedDestinations
+            selectedDestinations,
+            replacedInUse
           );
           if (removed.length > 0) {
             await leaseDb.insert(schema.jobEvents).values({
@@ -6372,6 +6452,7 @@ export class JobWorker {
         } else {
           for (const operation of committedOperations) {
             if (operation.resultStatus !== "copied" && operation.resultStatus !== "repointed") continue;
+            let settled = true;
             try {
               if (!sourceGuard) throw new Error("the library's symlinks were not read");
               const removed = await deleteVerifiedRemoteSource(leaseDb, paths, operation, sourceGuard);
@@ -6386,7 +6467,9 @@ export class JobWorker {
               }
             } catch (error: unknown) {
               finalizationWarnings.push(`Kept remote source ${operation.sourcePath}: ${errorMessage(error)}`);
+              settled = !(error instanceof SetAsideUnsettledError);
             }
+            if (settled) await setSourceDeletePending(leaseDb, [operation.id], false);
           }
         }
       }

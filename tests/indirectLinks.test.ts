@@ -1,12 +1,14 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { eq } from "drizzle-orm";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setSetting } from "../src/server/db/database";
 import * as schema from "../src/server/db/schema";
+import { JobRunner } from "../src/server/jobs/jobRunner";
 import { listOrphanReview } from "../src/server/jobs/orphanPurge";
 import { removeExpectedSymlink } from "../src/server/jobs/symlinkCleanup";
 import { listBrokenLinkReview } from "../src/server/lib/brokenLinks";
+import { refreshLinkTargetStates } from "../src/server/lib/linkTargets";
 import { createLibraryHarness, exists, unmount, type LibraryHarness } from "./libraryHarness";
 
 let library: LibraryHarness;
@@ -104,15 +106,101 @@ describe("a library link through a symlink inside storage", () => {
     await expect(library.app.jobs.startOrphanPurge("remote", [(await library.fileAt(other)).id], "delete")).resolves.toBeGreaterThan(0);
   });
 
-  it("asks for a full scan when too many links have not been followed yet", async () => {
-    await library.scan();
-    await library.app.database.pool.query(
+  const addLinks = (section: string, total: number) =>
+    library.app.database.pool.query(
       `insert into media_links (section, item_name, relative_path, link_path, target_path, kind, target_exists, is_media, updated_at)
-       select 'movies', 'T' || n, 'T' || n || '/T.mkv', $1 || '/movies/T' || n || '/T.mkv', $2 || '/T' || n || '/T.mkv', 'remote', true, true, 't' from generate_series(1, 5001) n`,
-      [library.paths.symlinkDir, library.paths.remoteDir]
+       select $3, 'T' || n, 'T' || n || '/T.mkv', $1 || '/' || $3 || '/T' || n || '/T.mkv', $2 || '/T' || n || '/T.mkv', 'remote', true, true, 't' from generate_series(1, ${total}) n`,
+      [library.paths.symlinkDir, library.paths.remoteDir, section]
     );
+
+  it("asks for a full scan while too many links have not been followed yet", async () => {
+    await library.scan();
+    await addLinks("movies", 10_001);
     const review = await listOrphanReview(library.app.database.db, "remote", 7);
     expect(review.staleWarning).toContain("Where 5,001 symlinks lead is not recorded yet");
+  });
+
+  it("does not wait for links of a library folder that is no longer in the settings, and still keeps their files", async () => {
+    const used = await library.put(remote("real/A/A.mkv"));
+    const direct = await library.put(remote("B/B.mkv"));
+    const free = await library.put(remote("C/C.mkv"));
+    await fs.symlink(remote("real"), remote("alias"));
+    await library.scan();
+    await addLinks("removed", 10_001);
+    await library.app.database.pool.query("update media_links set target_path = $1 where item_name = 'T10001'", [remote("alias/A/A.mkv")]);
+    await library.app.database.pool.query("update media_links set target_path = $1 where item_name = 'T10000'", [direct]);
+
+    await expect(library.app.jobs.startOrphanPurge("remote", [(await library.fileAt(direct)).id], "delete")).rejects.toThrow("no longer an orphan");
+    await library.app.jobs.startOrphanPurge("remote", [(await library.fileAt(free)).id], "delete");
+    // Refused right away when this link is among the ones followed for the request, and by the job otherwise.
+    await library.app.jobs.startOrphanPurge("remote", [(await library.fileAt(used)).id], "delete").catch(() => undefined);
+    await library.run();
+    expect(await Promise.all([used, direct, free].map(exists))).toEqual([true, true, false]);
+  });
+
+  it("protects a file whose folder was replaced by a symlink after the last symlink scan", async () => {
+    await library.put(remote("real/A/A.mkv"));
+    await library.link("movies", "A (2000)/A.mkv", remote("real/A/A.mkv"));
+    await library.scan();
+    await fs.rename(remote("real"), remote("real2"));
+    await fs.symlink(remote("real2"), remote("real"));
+    await library.scan({ scanSymlinks: false });
+
+    const file = await library.fileAt(remote("real2/A/A.mkv"));
+    const jobId = await library.app.jobs.startOrphanPurge("remote", [file.id], "delete");
+    await library.run();
+    expect((await library.job(jobId)).status).toBe("failed");
+    await expect(exists(file.filePath)).resolves.toBe(true);
+  });
+
+  it("protects the file a symlink in storage was pointed at after the last scan", async () => {
+    await library.put(remote("one/A/A.mkv"));
+    const now = await library.put(remote("two/A/A.mkv"));
+    await fs.symlink(remote("one"), remote("alias"));
+    await library.link("movies", "A (2000)/A.mkv", remote("alias/A/A.mkv"));
+    await library.scan();
+    const { id } = await library.fileAt(now);
+    await fs.unlink(remote("alias"));
+    await fs.symlink(remote("two"), remote("alias"));
+    await library.app.jobs.startOrphanPurge("remote", [id], "delete");
+    await library.run();
+    await expect(exists(now)).resolves.toBe(true);
+  });
+
+  it("follows the links of a whole library by reading each folder once", async () => {
+    for (let file = 0; file < 30; file += 1) {
+      await library.put(remote(`Show/S01E${file}.mkv`));
+      await library.link("shows", `Show/S01E${file}.mkv`, remote(`Show/S01E${file}.mkv`));
+    }
+    await library.scan();
+    const spies = [vi.spyOn(fs, "readdir"), vi.spyOn(fs, "realpath"), vi.spyOn(fs, "lstat")];
+    await refreshLinkTargetStates(library.app.database.db, library.paths);
+    const calls = spies.map((spy) => spy.mock.calls.length);
+    vi.restoreAllMocks();
+    // The remote folder and the show's folder; the two storage folders themselves.
+    expect(calls).toEqual([2, 2, 0]);
+  });
+
+  it("keeps a remote source another link uses since its folder became a symlink", async () => {
+    await library.put(remote("real/A/A.mkv"));
+    await library.link("shows", "A (2000)/A.mkv", remote("real/A/A.mkv"));
+    await setSetting(library.app.database.db, "advancedSettings", { cleanup: { deleteRemoteSourceAfterCopy: true, holdDays: 7, reRequestsPerMinute: 6 }, copy: { byteCompare: true } });
+    await library.scan();
+    await fs.rename(remote("real"), remote("real2"));
+    await fs.symlink(remote("real2"), remote("real"));
+    const source = remote("real2/A/A.mkv");
+    const link = await library.link("movies", "A (2000)/A.mkv", source);
+    const runner = new JobRunner(library.app.database.db);
+    await runner.startExternalTitleScan([{ section: "movies", itemName: "A (2000)" }]);
+    await library.run();
+    await library.app.database.db.update(schema.mediaLinks).set({ storagePolicy: "location_1" }).where(eq(schema.mediaLinks.linkPath, link));
+    const row = (await library.links()).find((candidate) => candidate.linkPath === link)!;
+    const jobId = await library.app.jobs.startCopy({ direction: "to_local", linkIds: [row.id] });
+    await library.run();
+    const job = await library.job(jobId);
+    expect(job.status).toBe("completed");
+    expect(job.events).toContain("Kept remote source");
+    await expect(exists(source)).resolves.toBe(true);
   });
 
   it("keeps a remote source that another link uses through it", async () => {

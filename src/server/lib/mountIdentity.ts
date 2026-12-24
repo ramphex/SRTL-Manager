@@ -53,6 +53,12 @@ export function persistentRootIdentityMatch(expected: PathRootIdentity | null, a
   return actual.mount.mountPoint !== path.parse(actual.realPath).root;
 }
 
+/** Whether this is certainly the storage that was recorded, and not only nothing known against it. */
+export function rootIdentityIsProven(expected: PathRootIdentity | null, actual: PathRootIdentity): boolean {
+  if (!persistentRootIdentityMatch(expected, actual)) return false;
+  return Boolean(expected?.mount) || Boolean(expected?.device && expected.device === actual.device);
+}
+
 export async function inspectMountIdentity(realPath: string): Promise<PathMountIdentity | null> {
   if (process.platform !== "linux") return null;
   const contents = await fs.readFile("/proc/self/mountinfo", "utf8");

@@ -487,6 +487,8 @@ export const copyOperations = pgTable(
     sizeBytes: bigint("size_bytes", { mode: "number" }),
     errorMessage: text("error_message"),
     reconciliationResolvedAt: text("reconciliation_resolved_at"),
+    // The remote source is being deleted after the copy, and may have its set-aside name.
+    sourceDeletePending: boolean("source_delete_pending").notNull().default(false),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
     completedAt: text("completed_at")

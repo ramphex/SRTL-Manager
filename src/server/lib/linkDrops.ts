@@ -1,4 +1,5 @@
-import { and, inArray, isNull, sql } from "drizzle-orm";
+import path from "node:path";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { LinkDrop, ScanOptions, SectionSettings } from "../../shared/types";
 import { nowIso, type DbExecutor } from "../db/database";
 import * as schema from "../db/schema";
@@ -14,10 +15,12 @@ export const linkDropLimits = {
   minimum: 50,
   share: 0.25,
   /** More than half of a small section, from this many on. */
-  smallMinimum: 10,
+  smallMinimum: 3,
+  /** The only title of a section, or all of them, losing most of their links count from this many on. */
+  allTitlesMinimum: 10,
   /** Always, however large the section is. */
   always: 1_000,
-  /** Fewer links than that are fine when they all belonged to this many titles, and another title kept its links. */
+  /** Any number is fine when they all belonged to this many titles, and another title kept its links. */
   deletedTitles: 2
 } as const;
 
@@ -42,10 +45,9 @@ export function isLargeLinkLoss(current: number, previous: number): boolean {
 /** Whether links disappeared the way they do when a folder is not mounted, and not because a title or two was deleted. */
 export function isLinkDrop(current: SectionLinks, previous: SectionLinks): boolean {
   if (!isLargeLinkLoss(current.links, previous.links)) return false;
-  if (previous.links - current.links >= linkDropLimits.always) return true;
   let reduced = 0;
   for (const [title, links] of previous.titles) if ((current.titles.get(title) ?? 0) < links) reduced += 1;
-  return reduced > linkDropLimits.deletedTitles || reduced === previous.titles.size;
+  return reduced > linkDropLimits.deletedTitles || (reduced === previous.titles.size && previous.links - current.links >= linkDropLimits.allTitlesMinimum);
 }
 
 export function sectionLinksOf(titles: Iterable<string>): SectionLinks {
@@ -80,6 +82,12 @@ export async function currentLinkCounts(db: DbExecutor): Promise<Map<string, Sec
     sections.set(row.section, section);
   }
   return sections;
+}
+
+/** What the current links of a section point to. */
+export async function currentLinkTargets(db: DbExecutor, section: string): Promise<Set<string>> {
+  const rows = await db.selectDistinct({ targetPath: schema.mediaLinks.targetPath }).from(schema.mediaLinks).where(and(isNull(schema.mediaLinks.missingSince), eq(schema.mediaLinks.section, section)));
+  return new Set(rows.map((row) => path.resolve(row.targetPath)));
 }
 
 export function countOf(counts: ReadonlyMap<string, SectionLinks>, section: string): SectionLinks {
@@ -157,9 +165,9 @@ export class EmptiedSectionsError extends AppError {
 
 /** A title rescan found its titles gone along with much of their section. Nothing was written. */
 export class SectionMostlyGoneError extends AppError {
-  constructor(title: string, current: number, previous: number) {
+  constructor(readonly section: string, title: string, current: number, previous: number) {
     super(
-      `Only ${current.toLocaleString()} of ${previous.toLocaleString()} symlinks in ${title} are still there. It may not be mounted, so nothing was changed. If they really are gone, run a full symlink scan.`,
+      `Only ${current.toLocaleString()} of ${previous.toLocaleString()} titles in ${title} are still there. It may not be mounted, so nothing was changed.`,
       409,
       { code: "section_mostly_gone" }
     );
@@ -167,19 +175,14 @@ export class SectionMostlyGoneError extends AppError {
 }
 
 /**
- * Throws when rescanned titles lost links and the folders of the section's other titles are gone as well: the titles
- * were not deleted then, the library folder is not there. `folders` is what the section folder lists now.
+ * Throws when most titles of a library folder are gone at once: the rescanned ones were not deleted then, the folder is
+ * not there. `there` holds the known titles that still have a folder or links, and `renamed` how many of the others
+ * are there under a new name.
  */
-export function assertTitlesNotLostWithSection(sectionTitle: string, known: SectionLinks, rescanned: string[], found: SectionLinks, folders: ReadonlySet<string>): void {
-  const titles = new Map<string, number>();
-  let links = 0;
-  for (const [title, count] of known.titles) {
-    const left = rescanned.includes(title) ? Math.min(count, found.titles.get(title) ?? 0) : folders.has(title) ? count : 0;
-    titles.set(title, left);
-    links += left;
-  }
-  const allGone = links === 0 && known.titles.size > linkDropLimits.deletedTitles;
-  if (allGone || isLinkDrop({ links, titles }, known)) throw new SectionMostlyGoneError(sectionTitle, links, known.links);
+export function assertTitlesNotLostWithSection(section: string, sectionTitle: string, known: SectionLinks, there: ReadonlySet<string>, renamed: number): void {
+  const total = known.titles.size;
+  const left = Math.min(total, there.size + renamed);
+  if ((left === 0 && total > linkDropLimits.deletedTitles) || isLargeLinkLoss(left, total)) throw new SectionMostlyGoneError(section, sectionTitle, left, total);
 }
 
 /** Why a section without a single link cannot be accepted, or null. `expected` is what the inventory has for it. */

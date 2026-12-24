@@ -1,12 +1,10 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
 import path from "node:path";
 import type { PathsSettings, ScanOptions, StorageRootType } from "../../shared/types";
-import { nowIso, type DbExecutor } from "../db/database";
-import * as schema from "../db/schema";
+import type { DbExecutor } from "../db/database";
 import { holdingFolderName } from "./media";
 import { storageRootIdentityState } from "./pathConfiguration";
 import { storageRootUnavailableMessage, type RequiredStorageRoot } from "./scanner";
-import { readableFolderState, storageRootPath } from "./storageMounts";
+import { expectsHeldFiles, readableFolderState, storageRootPath } from "./storageMounts";
 
 /** A scan found storage empty that has files recorded in it. Nothing was written. */
 export class EmptiedStorageError extends Error {
@@ -14,11 +12,6 @@ export class EmptiedStorageError extends Error {
     super(`${reasons.join(". ")}. If it was emptied on purpose, ${canConfirm ? "confirm it and scan again" : "run a full scan to confirm it"}.`);
     this.name = "EmptiedStorageError";
   }
-}
-
-async function heldOperations(db: DbExecutor, rootType: StorageRootType): Promise<number> {
-  const rows = await db.execute<{ total: number | string }>(sql`select count(*) as total from orphan_purge_operations where root_type = ${rootType} and stage = 'held'`);
-  return Number(rows.rows[0]?.total ?? 0);
 }
 
 /** True as well when it cannot be read: only an empty or missing folder shows that the held files are gone. */
@@ -46,7 +39,7 @@ export async function confirmedEmptyStorage(db: DbExecutor, paths: PathsSettings
     const recorded = required.find((candidate) => candidate.rootType === rootType);
     const scanned = rootType === "local" ? options.scanLocal : options.scanRemote;
     const root = storageRootPath(paths, rootType);
-    const heldFilesGone = async () => scanned && (await heldOperations(db, rootType)) > 0 && !(await holdingFolderIsUsed(root));
+    const heldFilesGone = async () => scanned && (await expectsHeldFiles(db, paths, rootType)) && !(await holdingFolderIsUsed(root));
     const confirmed = options.confirmEmptyStorage?.includes(rootType) === true;
     if (!recorded && !confirmed && !(await heldFilesGone())) continue;
     if (!(await isEmptied(db, paths, rootType))) continue;
@@ -66,17 +59,4 @@ export async function assertStillEmptied(db: DbExecutor, paths: PathsSettings, r
   for (const rootType of roots) {
     if (!(await isEmptied(db, paths, rootType))) throw new Error(`${rootType === "local" ? "Local" : "Remote"} storage changed during the scan, so nothing was changed. Scan again.`);
   }
-}
-
-/** Held files on storage confirmed as emptied cannot be restored any more. */
-export async function settleHeldFiles(db: DbExecutor, paths: PathsSettings, roots: ReadonlySet<StorageRootType>): Promise<number> {
-  const gone: StorageRootType[] = [];
-  for (const rootType of roots) if (!(await holdingFolderIsUsed(storageRootPath(paths, rootType)))) gone.push(rootType);
-  if (gone.length === 0) return 0;
-  const settled = await db
-    .update(schema.orphanPurgeOperations)
-    .set({ stage: "expired", updatedAt: nowIso() })
-    .where(and(eq(schema.orphanPurgeOperations.stage, "held"), inArray(schema.orphanPurgeOperations.rootType, gone)))
-    .returning({ id: schema.orphanPurgeOperations.id });
-  return settled.length;
 }

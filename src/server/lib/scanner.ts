@@ -14,7 +14,7 @@ import { getStoragePolicyLookup, resolveUnplacedStoragePolicies, storagePolicyFo
 import { applyPendingOnboardingPolicy } from "./onboarding";
 import { applyDefaultPoliciesToNewTitles, type DefaultPolicyTitle } from "./defaultPolicy";
 import { holdingFolderName, isCoveredByPath, isMediaFile, isPathInside, safeRelativePath } from "./media";
-import { assertReadableRegularFile, withFilesystemTimeout } from "./filesystemSafety";
+import { assertReadableRegularFile, openFolderWithTimeout, withFilesystemTimeout } from "./filesystemSafety";
 import { confirmOpenable } from "./openCheck";
 import { reconcileStorageFilePolicies } from "./storageFilePolicies";
 import { effectiveIntegrity } from "./mediaIntegrity";
@@ -272,7 +272,7 @@ async function readDirectoryEntries(dir: string, label: string, enough?: (entrie
   const entries: Dirent[] = [];
   let handle: Dir | null = null;
   try {
-    handle = await withFilesystemTimeout(fs.opendir(dir), `${label} ${dir}`);
+    handle = await openFolderWithTimeout(dir, `${label} ${dir}`);
     for (;;) {
       const entry = await withFilesystemTimeout(handle.read(), `${label} ${dir}`);
       if (!entry) break;
@@ -285,6 +285,30 @@ async function readDirectoryEntries(dir: string, label: string, enough?: (entrie
   } finally {
     await handle?.close().catch(() => undefined);
   }
+}
+
+/** How many of these folders or symlinks lead to one of the targets by a symlink in them. */
+async function countEntriesLinkingTo(directory: string, entries: Dirent[], targets: ReadonlySet<string>, isCancelled?: ScanCancellationCheck): Promise<number> {
+  let found = 0;
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(symlinkCheckConcurrency, entries.length) }, async () => {
+      while (next < entries.length) {
+        const entry = entries[next++]!;
+        const entryPath = path.join(directory, entry.name);
+        // One that cannot be read is not counted; the title it may hold then stays missing.
+        const linkPaths = entry.isDirectory() ? await walkSymlinks(entryPath, isCancelled).catch(() => []) : [entryPath];
+        await throwIfScanCancelled(isCancelled);
+        for (const linkPath of linkPaths) {
+          const target = await withFilesystemTimeout(fs.readlink(linkPath), `Reading symlink ${linkPath}`).catch(() => null);
+          if (target === null || !targets.has(path.resolve(path.dirname(linkPath), target))) continue;
+          found += 1;
+          break;
+        }
+      }
+    })
+  );
+  return found;
 }
 
 /** Every symlink under a folder. Fails when any part of it cannot be read. */
@@ -643,7 +667,8 @@ export async function scanLibrary(
   isCancelled?: ScanCancellationCheck,
   onProgress?: ScanActivityReporter,
   requiredStorageRoots: RequiredStorageRoot[] = [],
-  linksBefore: ReadonlyMap<string, SectionLinks> = new Map()
+  linksBefore: ReadonlyMap<string, SectionLinks> = new Map(),
+  linkTargetsBefore: (section: string) => Promise<ReadonlySet<string>> = async () => new Set()
 ): Promise<ScanResult> {
   const assertRequiredStorageRootsMounted = async () => {
     for (const required of requiredStorageRoots) await assertStorageRootMounted(paths, required);
@@ -777,8 +802,15 @@ export async function scanLibrary(
       const known = countOf(linksBefore, section);
       const found = sectionLinksOf(links.slice(linksFoundBefore).map((link) => link.itemName));
       if (scopedTitles?.some((title) => (found.titles.get(title) ?? 0) < (known.titles.get(title) ?? 0))) {
-        const folders = new Set(await withFilesystemTimeout(fs.readdir(sectionRoot), `Reading symlink directory ${sectionRoot}`));
-        if (folders.size > 0) assertTitlesNotLostWithSection(settings.sectionTitles?.[section]?.trim() || section, known, scopedTitles, found, folders);
+        const entries = await withFilesystemTimeout(fs.readdir(sectionRoot, { withFileTypes: true }), `Reading symlink directory ${sectionRoot}`);
+        if (entries.length > 0) {
+          const listed = new Map(entries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => [entry.isDirectory() ? entry.name : filenameTitle(entry.name), entry] as const));
+          const there = new Set([...known.titles.keys()].filter((title) => (scopedTitles.includes(title) ? (found.titles.get(title) ?? 0) > 0 : listed.has(title))));
+          const added = there.size < known.titles.size ? [...listed].filter(([title]) => !known.titles.has(title)).map(([, entry]) => entry) : [];
+          // A rename moves the symlinks of a title as they are, so they still point to the same files.
+          const renamed = added.length > 0 ? await countEntriesLinkingTo(sectionRoot, added, await linkTargetsBefore(section), isCancelled) : 0;
+          assertTitlesNotLostWithSection(section, settings.sectionTitles?.[section]?.trim() || section, known, there, renamed);
+        }
       }
       if (found.links > 0) continue;
       // An unmounted library folder lists nothing. Taking that as "no links" would turn every file it linked into an orphan.

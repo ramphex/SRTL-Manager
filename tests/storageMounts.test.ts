@@ -319,7 +319,8 @@ describe("deleting the remote source after a copy", () => {
     await expect(exists(link.targetPath)).resolves.toBe(true);
   });
 
-  it("picks up a delete that a crash interrupted, and says so", async () => {
+  /** What a worker that crashed in the middle of the delete leaves behind: a queued job, and a source with its set-aside name. */
+  async function crashedDelete() {
     const link = await scannedLink("A");
     const rename = fs.rename.bind(fs);
     const block = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
@@ -329,14 +330,124 @@ describe("deleting the remote source after a copy", () => {
     const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
     await runJob(jobId);
     block.mockRestore();
-    const [operation] = await ctx.database.db.select().from(schema.copyOperations).where(eq(schema.copyOperations.jobId, jobId));
-    await fs.rename(link.targetPath, setAsidePath(link.targetPath, operation!.id));
+    const [operation] = await ctx.database.db.update(schema.copyOperations).set({ sourceDeletePending: true }).where(eq(schema.copyOperations.jobId, jobId)).returning();
+    const asidePath = setAsidePath(link.targetPath, operation!.id);
+    await fs.rename(link.targetPath, asidePath);
     await ctx.database.db.update(schema.jobs).set({ status: "queued", finishedAt: null }).where(eq(schema.jobs.id, jobId));
+    return { link, jobId, asidePath, operationId: operation!.id };
+  }
 
+  const isPending = async (jobId: number) => (await ctx.database.db.select().from(schema.copyOperations).where(eq(schema.copyOperations.jobId, jobId)))[0]!.sourceDeletePending;
+
+  it("picks up a delete that a crash interrupted, and says so", async () => {
+    const { link, jobId } = await crashedDelete();
     const { messages } = await runJob(jobId);
     expect(messages).toContain("Put back a remote source that was being deleted when the worker stopped");
     expect(messages).toContain("Deleted remote source after verified copy");
     await expect(fs.readdir(path.dirname(link.targetPath))).resolves.toEqual([]);
     await expect(fs.readFile(link.linkPath, "utf8")).resolves.toBe("sample content");
+    await expect(isPending(jobId)).resolves.toBe(false);
+  });
+
+  it("puts the source back when the job is terminated before it could continue", async () => {
+    const { link, jobId } = await crashedDelete();
+    await ctx.jobs.terminate(jobId);
+    const { status, messages } = await runJob(jobId);
+    expect(status).toBe("cancelled");
+    expect(messages).toContain("Put back a remote source whose delete was cut short");
+    await expect(fs.readdir(path.dirname(link.targetPath))).resolves.toEqual(["A.mkv"]);
+    await expect(isPending(jobId)).resolves.toBe(false);
+  });
+
+  it("keeps looking for a source it could not find while the storage is away, and stops once it is there", async () => {
+    const { link, jobId, asidePath, operationId } = await crashedDelete();
+    await recordFile("remote", await put(path.join(paths.remoteDir, "K/K.mkv")));
+    await ctx.jobs.terminate(jobId);
+    const long = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    await ctx.database.db.update(schema.copyOperations).set({ updatedAt: long }).where(eq(schema.copyOperations.id, operationId));
+    await unmount(paths.remoteDir);
+    await runJob(jobId);
+    await expect(isPending(jobId)).resolves.toBe(true);
+
+    await remount(paths.remoteDir);
+    await fs.rename(asidePath, link.targetPath);
+    await runJob(jobId);
+    await expect(isPending(jobId)).resolves.toBe(false);
+  });
+
+  describe("with storage that answers late", () => {
+    beforeEach(() => vi.stubEnv("SRTL_FILESYSTEM_TIMEOUT_MS", "1000"));
+    afterEach(() => vi.unstubAllEnvs());
+    const late = () => new Promise((resolve) => setTimeout(resolve, 1_400));
+
+    it("gives the source its name back when the rename finishes after the delete was given up", async () => {
+      const link = await scannedLink("A");
+      const rename = fs.rename.bind(fs);
+      vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+        if (String(from) === link.targetPath) await late();
+        await rename(from, to);
+      });
+      const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
+      expect((await runJob(jobId)).messages.join("\n")).toMatch(/Kept remote source .*did not answer in time/);
+      await late();
+      await expect(fs.readdir(path.dirname(link.targetPath))).resolves.toEqual(["A.mkv"]);
+    });
+
+    it("finds such a source on the next run when the worker stopped before the rename finished", async () => {
+      const link = await scannedLink("A");
+      const rename = fs.rename.bind(fs);
+      let aside = "";
+      const block = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+        if (String(from) !== link.targetPath) return rename(from, to);
+        aside = String(to);
+        await new Promise(() => undefined);
+      });
+      const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
+      expect((await runJob(jobId)).status).toBe("completed");
+      block.mockRestore();
+      await fs.rename(link.targetPath, aside);
+      await runJob(jobId);
+      await expect(fs.readdir(path.dirname(link.targetPath))).resolves.toEqual(["A.mkv"]);
+    });
+
+    it("closes a copy that opened too late", async () => {
+      const link = await scannedLink("A");
+      const copy = path.join(paths.localDir, "movies/A/A.mkv");
+      const open = fs.open.bind(fs);
+      const opened: Awaited<ReturnType<typeof fs.open>>[] = [];
+      vi.spyOn(fs, "open").mockImplementation(async (file, ...rest) => {
+        const deleting = String(file) === copy && !(await exists(link.targetPath));
+        if (deleting) await late();
+        const handle = await open(file, ...rest);
+        if (deleting) opened.push(handle);
+        return handle;
+      });
+      const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
+      expect((await runJob(jobId)).messages.join("\n")).toMatch(/Kept remote source .*timed out/);
+      await late();
+      expect(opened.map((handle) => handle.fd)).toEqual([-1]);
+      await expect(exists(link.targetPath)).resolves.toBe(true);
+    });
+  });
+
+  it("deletes the source after a restart when the worker stopped while it read the library", async () => {
+    const link = await scannedLink("A");
+    const jobId = await ctx.jobs.startCopy({ direction: "to_local", linkIds: [link.id] });
+    const worker = new JobWorker(ctx.database.db, { workerId: "storage-mounts", pollIntervalMs: 1, logger: silentLogger, copyRunner: plainRunner });
+    const readdir = fs.readdir.bind(fs) as typeof fs.readdir;
+    const stop = vi.spyOn(fs, "readdir").mockImplementation((async (folder: string, options: never) => {
+      if (folder === path.join(paths.symlinkDir, "movies")) worker.stop();
+      return readdir(folder, options);
+    }) as never);
+    await worker.runOnce();
+    stop.mockRestore();
+    expect((await ctx.jobs.getJob(jobId))?.status).toBe("queued");
+    await expect(exists(link.targetPath)).resolves.toBe(true);
+
+    const { status, messages } = await runJob(jobId);
+    expect(status).toBe("completed");
+    expect(messages).toContain("Deleted remote source after verified copy");
+    expect(messages.join("\n")).not.toContain("Kept remote source");
+    await expect(exists(link.targetPath)).resolves.toBe(false);
   });
 });
