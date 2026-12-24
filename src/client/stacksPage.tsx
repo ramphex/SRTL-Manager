@@ -10,7 +10,7 @@ import { formatBytes, formatDate, formatTime, timeOnlyFormatOptions, useModalLif
 import type { TimeFormatPreference } from "../shared/types";
 import { useAccess } from "./access";
 import { NotAllowed } from "./notAllowed";
-import { HelperUpdateNotice } from "./stackSettings";
+import { HelperUpdateNotice, WorkerSecretNotice } from "./stackSettings";
 
 const stacksKey = ["stacks"] as const;
 const statsKey = ["stacks-stats"] as const;
@@ -512,6 +512,7 @@ export function StacksPage() {
             <p className="verification-disabled-warning backup-alert" role="alert"><TriangleAlert size={15} aria-hidden="true" /> <span>{state.message ?? "The stack helper is not answering."}</span></p>
           ) : null}
           {state?.helper && !state.helper.upToDate ? <HelperUpdateNotice helper={state.helper} /> : null}
+          {state?.helper?.secretCommand ? <WorkerSecretNotice command={state.helper.secretCommand} /> : null}
           {hold?.held ? (
             <p className="verification-disabled-warning backup-alert" role="status"><TriangleAlert size={15} aria-hidden="true" /> <span>Scans, copies and purges are paused: {hold.reason}.</span></p>
           ) : null}

@@ -30,9 +30,9 @@ function state(overrides: Partial<StacksState> = {}): StacksState {
     message: null,
     hold: { held: false, reason: null },
     mounts: [],
-    helper: { version: "2.0.0", protocol: 2, requiredVersion: "2.0.0", requiredProtocol: 2, upToDate: true, canUpdate: true, updateCommand: "sudo true" },
+    helper: { version: "2.1.0", protocol: 2, requiredVersion: "2.1.0", requiredProtocol: 2, upToDate: true, canUpdate: true, updateCommand: "sudo true", secretCommand: null },
     status: {
-      helperVersion: "2.0.0",
+      helperVersion: "2.1.0",
       protocol: 2,
       docker: true,
       checkedAt: now,
@@ -320,9 +320,9 @@ test("shows logs and usage on a phone screen without horizontal scrolling", asyn
 
 test("says when the helper needs updating, and keeps working", async ({ page }) => {
   const command = "sudo curl -fsSL -o /usr/local/sbin/srtl-stack-helper https://example.test/srtl-stack-helper && sudo systemctl restart srtl-stack-helper";
-  await mockApi(page, { stacks: state({ helper: { version: "1.2.0", protocol: 1, requiredVersion: "2.0.0", requiredProtocol: 2, upToDate: false, canUpdate: false, updateCommand: command } }) });
+  await mockApi(page, { stacks: state({ helper: { version: "1.2.0", protocol: 1, requiredVersion: "2.1.0", requiredProtocol: 2, upToDate: false, canUpdate: false, updateCommand: command, secretCommand: null } }) });
   await page.goto(`${baseUrl}/stacks`);
-  await expect(page.getByText("The stack helper needs updating: version 1.2.0 is installed, 2.0.0 or newer is needed.")).toBeVisible();
+  await expect(page.getByText("The stack helper needs updating: version 1.2.0 is installed, 2.1.0 or newer is needed.")).toBeVisible();
   await expect(page.getByLabel("Update command")).toHaveText(command);
   await expect(page.getByRole("button", { name: "Copy command" })).toBeVisible();
   await expect(page.getByRole("table", { name: "Stacks" }).locator("tbody tr")).toHaveCount(3);
