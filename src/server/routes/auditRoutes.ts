@@ -8,6 +8,7 @@ import type { JobRunner } from "../jobs/jobRunner";
 import type { AuditOptions, AuditResultPage, AuditRunRecord, JobStatus } from "../../shared/types";
 import { normalizeAdvancedSettings } from "../../shared/advancedSettings";
 import { rollingAuditCoverage } from "../jobs/rollingAudit";
+import { idParamsSchema, idSchema } from "../requestIds";
 
 const maxBulkSelectionItems = 100_000;
 const largeSelectionBodyLimitBytes = 4 * 1024 * 1024;
@@ -16,8 +17,8 @@ const auditOptionsSchema = z.object({
   mode: z.enum(["fast", "deep"]),
   sections: z.array(z.string().trim().min(1).max(200)).min(1, "Select at least one audit folder").optional(),
   targets: z.array(z.enum(["local", "remote"])).min(1, "Select at least one audit target").optional(),
-  linkIds: z.array(z.coerce.number().int().positive()).max(maxBulkSelectionItems).optional(),
-  storageFileIds: z.array(z.coerce.number().int().positive()).min(1, "Select at least one file to audit").max(maxBulkSelectionItems).optional(),
+  linkIds: z.array(idSchema).max(maxBulkSelectionItems).optional(),
+  storageFileIds: z.array(idSchema).min(1, "Select at least one file to audit").max(maxBulkSelectionItems).optional(),
   section: z.string().trim().min(1).max(200).optional(),
   itemName: z.string().trim().min(1).max(500).optional(),
   relativePathPrefix: z.string().trim().min(1).max(2000).optional(),
@@ -108,19 +109,19 @@ export function registerAuditRoutes(app: FastifyInstance, db: Db, jobs: JobRunne
   app.get("/api/audits", async () => listAuditHistory(db));
 
   app.get("/api/audits/job/:jobId", async (request) => {
-    const params = z.object({ jobId: z.coerce.number().int().positive() }).parse(request.params);
+    const params = z.object({ jobId: idSchema }).parse(request.params);
     return findAuditRunByJobId(db, params.jobId);
   });
 
   app.get("/api/audits/:id", async (request, reply) => {
-    const params = z.object({ id: z.coerce.number() }).parse(request.params);
+    const params = idParamsSchema.parse(request.params);
     const row = await first(db.select().from(schema.auditRuns).where(eq(schema.auditRuns.id, params.id)).limit(1));
     if (!row) return reply.code(404).send({ error: "Audit run not found" });
     return row;
   });
 
   app.get("/api/audits/:id/results/page", async (request): Promise<AuditResultPage> => {
-    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const params = idParamsSchema.parse(request.params);
     const query = z
       .object({
         limit: z.coerce.number().int().min(1).max(500).default(100),

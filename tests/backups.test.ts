@@ -157,6 +157,24 @@ describe("backup location validation", () => {
     expect(await backupLocationRefusal(path.join(dir, "fine"), [media])).toBeNull();
   });
 
+  it("refuses the app's own folders, also through links, and allows a folder of its own inside them", async () => {
+    const rootDir = path.join(dir, "app");
+    const appFolders = { rootDir, dataDir: path.join(dir, "data"), webRoot: path.join(rootDir, "dist", "client") };
+    await fsp.mkdir(path.join(appFolders.webRoot, "assets"), { recursive: true });
+    await fsp.mkdir(appFolders.dataDir);
+    await fsp.symlink(appFolders.webRoot, path.join(dir, "to-web"));
+    await fsp.symlink(appFolders.dataDir, path.join(dir, "to-data"));
+    await fsp.symlink(rootDir, path.join(dir, "to-app"));
+    for (const location of [rootDir, appFolders.dataDir, appFolders.webRoot, path.join(appFolders.webRoot, "assets"), path.join(appFolders.webRoot, "new"), path.join(dir, "to-web"), path.join(dir, "to-web", "new"), path.join(dir, "to-data"), path.join(dir, "to-app"), path.join(dir, "to-app", "dist", "client")]) {
+      expect(await backupLocationRefusal(location, [], appFolders), location).toMatch(/SRTL Manager itself uses/);
+    }
+    for (const location of [path.join(appFolders.dataDir, "backups"), path.join(dir, "to-data", "backups"), path.join(rootDir, "data", "backups"), "/backups", path.join(dir, "elsewhere")]) {
+      expect(await backupLocationRefusal(location, [], appFolders), location).toBeNull();
+    }
+    // The configured folder may itself be reached through a link.
+    expect(await backupLocationRefusal(appFolders.dataDir, [], { ...appFolders, dataDir: path.join(dir, "to-data") })).toMatch(/SRTL Manager itself uses/);
+  });
+
   it("creates the folder privately and leaves the chosen location's own mode alone", async () => {
     const location = path.join(dir, "shared");
     await fsp.mkdir(location, { mode: 0o755 });
@@ -323,6 +341,7 @@ describe("backup files on disk", () => {
       defaultLocation: dir,
       pgBinDir: null,
       paths: { symlinkDir: "", localDir: "", remoteDir: "" },
+      appFolders: { rootDir: "/nonexistent/app", dataDir: "/nonexistent/app/data", webRoot: "/nonexistent/app/dist/client" },
       runCommand
     });
     const listOk: BackupCommandRunner = async () => ({ exitCode: 0, stdout: "12; 1259 1 TABLE public schema_migrations owner\n", stderr: "" });

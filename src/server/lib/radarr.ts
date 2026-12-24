@@ -45,6 +45,7 @@ export const radarrWebhookSecretSchema = arrWebhookSecretSchema;
 export const radarrInstanceIdSchema = store.instanceIdSchema;
 export const radarrInstanceNameSchema = store.instanceNameSchema;
 export const radarrSettingsSchema = store.settingsSchema;
+export const radarrStoredSettings = store.settings;
 type MovieRow = typeof schema.radarrMovies.$inferSelect;
 const mapLimit = arrMapLimit;
 const digest = arrDigest;

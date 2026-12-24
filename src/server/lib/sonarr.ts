@@ -50,6 +50,7 @@ const { storedInstances, settings, writeSettings, locked, commitCurrent, candida
 export const sonarrInstanceIdSchema = store.instanceIdSchema;
 export const sonarrInstanceNameSchema = store.instanceNameSchema;
 export const sonarrSettingsSchema = store.settingsSchema;
+export const sonarrStoredSettings = store.settings;
 export const sonarrTagPolicy = arrTagPolicy;
 
 const forInstance = (config: Pick<StoredSettings, "id">) => eq(schema.sonarrSeries.instanceId, config.id);

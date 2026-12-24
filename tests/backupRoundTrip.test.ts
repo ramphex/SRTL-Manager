@@ -69,7 +69,7 @@ describe("a real backup, restored", () => {
     await setSetting(database.db, "backupRoundTripCheck", { value: "survives", sealed });
     await database.pool.query(`INSERT INTO admin_users (username, password_hash, created_at, role) VALUES ('restored-admin', 'hash', $1, 'owner')`, [nowIso()]);
 
-    const runtime: BackupRuntime = { databaseUrl: source.databaseUrl, defaultLocation: root, pgBinDir: binDir, paths: { symlinkDir: "", localDir: "", remoteDir: "" } };
+    const runtime: BackupRuntime = { databaseUrl: source.databaseUrl, defaultLocation: root, pgBinDir: binDir, paths: { symlinkDir: "", localDir: "", remoteDir: "" }, appFolders: { rootDir: "/nonexistent/app", dataDir: "/nonexistent/app/data", webRoot: "/nonexistent/app/dist/client" } };
     const jobId = await new JobRunner(database.db).startBackup("manual");
     await new JobWorker(database.db, { workerId: "round-trip", logger: quietLogger, backup: runtime }).runOnce();
     const job = await new JobRunner(database.db).getJob(jobId);

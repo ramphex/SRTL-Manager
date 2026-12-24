@@ -46,11 +46,9 @@ describe("action audit trail", () => {
     const created = await call("POST", "/api/media-servers", { kind: "jellyfin", name: "Living room", url: "http://192.168.1.20:8096", token: "testJellyfinKey", prefixMappings: [] });
     expect(created.statusCode).toBe(200);
     const serverId = created.json<{ servers: Array<{ id: string }> }>().servers[0]!.id;
-    expect(await trail()).toEqual([]);
-
     const removed = await call("DELETE", `/api/media-servers/${serverId}`);
     expect(removed.statusCode).toBe(200);
-    expect(await trail()).toEqual([
+    expect((await trail()).slice(0, 1)).toEqual([
       {
         id: expect.any(String),
         at: expect.stringMatching(/^\d{4}-\d\d-\d\dT/),
@@ -64,7 +62,7 @@ describe("action audit trail", () => {
     ]);
     // A removal that fails records nothing.
     expect((await call("DELETE", `/api/media-servers/${serverId}`)).statusCode).toBe(404);
-    expect(await trail()).toHaveLength(1);
+    expect((await trail()).filter((entry) => entry.action === "media_server.remove")).toHaveLength(1);
   });
 
   it("records Radarr and Sonarr instance removals", async () => {
@@ -81,7 +79,7 @@ describe("action audit trail", () => {
         targets: { instanceId, name: `Main ${service}` }
       });
     }
-    expect(await trail()).toHaveLength(2);
+    expect((await trail()).filter((entry) => entry.action.endsWith("_instance.remove"))).toHaveLength(2);
   });
 
   it("records a Now Playing stop with the server and session but not the viewer or the message", async () => {
@@ -132,7 +130,7 @@ describe("action audit trail", () => {
     await call("DELETE", `/api/media-servers/${serverId}`);
     const radarr = await call("POST", "/api/settings/radarr/instances", { name: "Later" });
     await call("DELETE", `/api/settings/radarr/instances/${radarr.json<{ settings: { id: string } }>().settings.id}`);
-    expect((await trail()).map((entry) => entry.action)).toEqual(["radarr_instance.remove", "media_server.remove"]);
+    expect((await trail()).map((entry) => entry.action)).toEqual(["radarr_instance.remove", "radarr_instance.add", "media_server.remove", "media_server.add"]);
     expect(await listActionAudit(app.database.db, 1)).toHaveLength(1);
     expect(actionAuditLimit).toBeGreaterThanOrEqual(100);
   });

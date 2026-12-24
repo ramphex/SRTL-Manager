@@ -74,7 +74,9 @@ async function databaseFingerprint(app: AppContext): Promise<Record<string, stri
   const fingerprint: Record<string, string> = {};
   for (const { table_name: table } of tables.rows) {
     const quoted = `"${table.replaceAll('"', '""')}"`;
-    const result = await app.database.pool.query<{ digest: string | null }>(`select md5(coalesce(string_agg(t::text, '|' order by t::text), '')) as digest from ${quoted} t`);
+    // Refused webhooks are recorded, once in a while per client. Nothing else may be.
+    const filter = table === "security_events" ? "where t.event <> 'webhook_rejected'" : "";
+    const result = await app.database.pool.query<{ digest: string | null }>(`select md5(coalesce(string_agg(t::text, '|' order by t::text), '')) as digest from ${quoted} t ${filter}`);
     fingerprint[table] = result.rows[0]?.digest ?? "";
   }
   return fingerprint;

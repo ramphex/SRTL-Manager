@@ -169,12 +169,12 @@ describe("error responses", () => {
   });
 
   it("answers invalid JSON, oversize bodies and unknown routes without internals", async () => {
-    const invalid = await app.app.inject({ method: "POST", url: "/api/now-playing/settings", headers: { cookie, "content-type": "application/json" }, payload: "{not json" });
+    const invalid = await app.app.inject({ method: "PUT", url: "/api/now-playing/settings", headers: { cookie, "content-type": "application/json" }, payload: "{not json" });
     expect(invalid.statusCode).toBe(400);
     expect(invalid.json()).toMatchObject({ error: expect.any(String), requestId: expect.any(String) });
     expectNoLeak(invalid.body);
 
-    const large = await app.app.inject({ method: "POST", url: "/api/now-playing/settings", headers: { cookie, "content-type": "application/json" }, payload: JSON.stringify({ pad: "x".repeat(300 * 1024) }) });
+    const large = await app.app.inject({ method: "PUT", url: "/api/now-playing/settings", headers: { cookie, "content-type": "application/json" }, payload: JSON.stringify({ pad: "x".repeat(300 * 1024) }) });
     expect(large.statusCode).toBe(413);
     expectNoLeak(large.body);
 

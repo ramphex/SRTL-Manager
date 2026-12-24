@@ -21,6 +21,7 @@ import {
   startJoinPlexSignIn
 } from "../lib/invitations/invitations";
 import { FailureThrottle, type ThrottlePolicy } from "../loginThrottle";
+import { idParamsSchema } from "../requestIds";
 import type { InviteCreateInput, JoinRequest } from "../../shared/invitations";
 
 /** Wrong codes per client before it has to wait: 10, then 1 minute doubling up to 1 hour. */
@@ -33,7 +34,7 @@ export interface JoinRouteOptions {
   codeThrottle?: FailureThrottle;
 }
 
-const idParams = z.object({ id: z.coerce.number().int().positive() });
+const idParams = idParamsSchema;
 const serverParams = z.object({ serverId: mediaServerIdSchema });
 const codeBody = z.object({ code: z.string().max(64) });
 const ticketBody = codeBody.extend({ ticket: z.string().max(64) });

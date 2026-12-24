@@ -16,6 +16,7 @@ import { createSonarrInstance, saveSonarrSettings } from "../../src/server/lib/s
 import { readSetupToken } from "../authHelpers";
 import { arrMockApiKey as apiKey, closeArrMocks, fakeRadarr, fakeSonarr, mockMovie } from "../reRequestMocks";
 import { createTestDatabase } from "../testDb";
+import { recordSymlinkScan } from "../scanFixtures";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 const oldTime = new Date(Date.now() - 3 * 86_400_000);
@@ -62,6 +63,8 @@ async function localFile(section: string, itemName: string, relativePath: string
 }
 
 for (const section of ["movies", "movies4k", "shows"]) await localFile(section, "Keeper (1999)", "Keeper.mkv", { integrity: "ok" });
+// Deletes are refused until a full symlink scan of every folder has finished.
+await recordSymlinkScan(db, { sections: ["movies", "movies4k", "shows"] });
 
 const setup = await app.app.inject({ method: "POST", url: "/api/auth/setup", payload: { setupToken: readSetupToken(app), username: "the-owner", password: ownerPassword, confirmPassword: ownerPassword } });
 const owner = String(setup.headers["set-cookie"]).split(";")[0]!;

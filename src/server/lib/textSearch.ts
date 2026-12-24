@@ -15,7 +15,13 @@ export function searchPrefilter(column: SQL, terms: SearchTerm[]): SQL | undefin
   return sql`(${sql.join(clauses, sql` and `)})`;
 }
 
+/** The longest search the server runs. A file name is at most 255 bytes, so a pasted one fits. */
+export const maxSearchLength = 300;
+export const maxSearchWords = 40;
+/** Words of one search that may be misspelled in a row. Every other word has to appear as typed. */
+export const maxSearchTypos = 4;
+
 /** Runs the shared matcher on text the database already normalised; normalising again folds anything it left. */
 export function matchesNormalizedSearch(terms: SearchTerm[], text: string | null): boolean {
-  return matchSearchTerms(terms, normalizeSearchText(text ?? "")) !== null;
+  return matchSearchTerms(terms, normalizeSearchText(text ?? ""), maxSearchTypos) !== null;
 }

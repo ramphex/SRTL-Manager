@@ -1,6 +1,7 @@
 import net from "node:net";
 
-function ipv6Groups(address: string): number[] | null {
+/** The eight 16-bit groups of an IPv6 address, or null when it is not one. */
+export function ipv6Groups(address: string): number[] | null {
   let text = address.split("%")[0]!.toLowerCase();
   const lastColon = text.lastIndexOf(":");
   const tail = text.slice(lastColon + 1);
@@ -28,6 +29,19 @@ function ipv6Groups(address: string): number[] | null {
  * IPv4-mapped IPv6 addresses count as the IPv4 address they carry.
  */
 export function clientBucket(address: string | undefined | null): string {
+  return addressPrefix(address, 4);
+}
+
+/**
+ * Like {@link clientBucket}, but IPv6 addresses are cut to their /48, the
+ * largest block one customer is usually handed. For sharing out a few slots,
+ * where a neighbour in the same block only waits a little longer.
+ */
+export function clientNetwork(address: string | undefined | null): string {
+  return addressPrefix(address, 3);
+}
+
+function addressPrefix(address: string | undefined | null, ipv6GroupCount: 3 | 4): string {
   const text = (address ?? "").trim();
   if (!text) return "unknown";
   if (net.isIPv4(text)) return text;
@@ -38,5 +52,5 @@ export function clientBucket(address: string | undefined | null): string {
   if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
     return [groups[6]! >> 8, groups[6]! & 0xff, groups[7]! >> 8, groups[7]! & 0xff].join(".");
   }
-  return `${groups.slice(0, 4).map((group) => group.toString(16)).join(":")}::/64`;
+  return `${groups.slice(0, ipv6GroupCount).map((group) => group.toString(16)).join(":")}::/${ipv6GroupCount * 16}`;
 }

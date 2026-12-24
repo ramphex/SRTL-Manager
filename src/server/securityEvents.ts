@@ -1,8 +1,31 @@
 import { and, desc, inArray, lt, sql } from "drizzle-orm";
 import type { FastifyRequest } from "fastify";
+import { clientBucket } from "./clientAddress";
 import type { Db } from "./db/database";
 import * as schema from "./db/schema";
 import { describeUserAgent, type SecurityEventRecord, type SecurityEventType } from "../shared/auth";
+
+/** How often one client's refused webhooks are recorded, however many it sends. */
+const rejectedWebhookIntervalMs = 10 * 60_000;
+const rejectedWebhookClientLimit = 1_000;
+
+/** Records webhooks refused for a wrong secret: which integration and instance, and never the secret that was sent. */
+export class RejectedWebhookLog {
+  private readonly recordedAt = new Map<string, number>();
+
+  constructor(private readonly db: Db, private readonly clock: () => number = Date.now) {}
+
+  async record(request: FastifyRequest, service: "radarr" | "sonarr", instanceId: string | null | undefined): Promise<void> {
+    const now = this.clock();
+    const key = `${service}\0${clientBucket(request.ip)}`;
+    const last = this.recordedAt.get(key);
+    if (last !== undefined && now - last < rejectedWebhookIntervalMs) return;
+    this.recordedAt.delete(key);
+    this.recordedAt.set(key, now);
+    if (this.recordedAt.size > rejectedWebhookClientLimit) this.recordedAt.delete(this.recordedAt.keys().next().value!);
+    await recordSecurityEvent(this.db, { event: "webhook_rejected", request, details: { service, ...(instanceId ? { instanceId } : {}) } });
+  }
+}
 
 /** The newest events kept regardless of age, so a flood of failures cannot grow the table without bound. */
 export const securityEventRowCap = 50_000;

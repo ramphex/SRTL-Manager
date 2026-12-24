@@ -12,7 +12,7 @@ let ctx: AppContext;
 let database: TestDatabaseHandle;
 let cookie: string;
 
-const releases = (version: string) => new Response(JSON.stringify([{ tag_name: `v${version}`, html_url: "https://example.com/release", body: "Notes", prerelease: false, draft: false }]), { status: 200 });
+const releases = (version: string) => new Response(JSON.stringify([{ tag_name: `v${version}`, html_url: "https://github.com/example/releases/tag/v1", body: "Notes", prerelease: false, draft: false }]), { status: 200 });
 const version = (refresh: boolean, headers: Record<string, string> = { cookie }, remoteAddress = "192.0.2.10") =>
   ctx.app.inject({ method: "GET", url: `/api/system/version${refresh ? "?refresh=true" : ""}`, headers, remoteAddress });
 
@@ -30,6 +30,7 @@ describe("version check", () => {
 
   afterEach(async () => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     await ctx.app.close();
     await database.cleanup();
     await fs.rm(root, { recursive: true, force: true });
@@ -77,5 +78,37 @@ describe("version check", () => {
     }
     expect((await version(false, otherSession, "192.0.2.20")).statusCode).toBe(200);
     expect(githubFetch).toHaveBeenCalledTimes(10);
+  });
+
+  it("gives up on an answer that stops halfway or is too large", async () => {
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(() => timeout(50));
+    // Sends its headers and the start of a body, then nothing more until the request is aborted.
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: { signal: AbortSignal }) => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("["));
+        init.signal.addEventListener("abort", () => controller.error(init.signal.reason));
+      }
+    }))));
+    expect((await version(true)).json()).toMatchObject({ stable: { latestVersion: null } });
+
+    let sent = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(new ReadableStream({
+      pull(controller) {
+        sent += 1;
+        if (sent > 64) return controller.close();
+        controller.enqueue(new Uint8Array(256 * 1024).fill(0x20));
+      }
+    }))));
+    expect((await version(true)).json()).toMatchObject({ stable: { latestVersion: null } });
+    expect(sent).toBeLessThan(10);
+  });
+
+  it("passes on a release link only when it leads to GitHub", async () => {
+    const release = (html_url: string) => new Response(JSON.stringify([{ tag_name: "v9.0.0", html_url, body: "Notes", prerelease: false, draft: false }]));
+    for (const [url, expected] of [["https://github.com/example/releases/tag/v9.0.0", "https://github.com/example/releases/tag/v9.0.0"], ["https://example.com/v9.0.0", null], ["javascript:alert(1)", null], ["https://github.com.example.com/v9.0.0", null]] as const) {
+      vi.stubGlobal("fetch", vi.fn(async () => release(url)));
+      expect((await version(true)).json().stable, url).toMatchObject({ latestVersion: "9.0.0", releaseUrl: expected });
+    }
   });
 });

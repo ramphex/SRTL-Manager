@@ -335,27 +335,50 @@ describe("authentication and sessions", () => {
       expect((await login(app, { remoteAddress: "192.0.2.10" })).statusCode).toBe(200);
     });
 
-    it("caps concurrent password checks and answers 429 when every slot is busy", async () => {
-      const app = await startApp();
-      await setupAdmin(app);
+    /** Holds every password check until released, and counts how many run at once. */
+    function holdPasswordChecks() {
       const original = passwordHashing.verify;
-      let releaseChecks!: () => void;
-      const held = new Promise<void>((resolve) => { releaseChecks = resolve; });
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
       const verify = vi.spyOn(passwordHashing, "verify").mockImplementation(async (secret, hash) => {
         await held;
         return original(secret, hash);
       });
-      const attempts = [1, 2, 3].map((client) => login(app, { password: "wrong-password", remoteAddress: `198.51.100.${client}` }));
+      return { verify, release };
+    }
+
+    it("runs two password checks at once and lets a third wait instead of refusing it", async () => {
+      const app = await startApp();
+      await setupAdmin(app);
+      const { verify, release } = holdPasswordChecks();
+      const attempts = [1, 2].map((client) => login(app, { password: "wrong-password", remoteAddress: `198.51.100.${client}` }));
       await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(2));
-      releaseChecks();
-      const statuses = (await Promise.all(attempts)).map((response) => response.statusCode).sort();
-      expect(statuses).toEqual([401, 401, 429]);
-      const busy = (await Promise.all(attempts)).find((response) => response.statusCode === 429)!;
-      expect(busy.json()).toMatchObject({ code: "sign_in_busy" });
-      expect(busy.headers["retry-after"]).toBe("1");
-      // The refused attempt was not counted against anyone.
-      verify.mockRestore();
-      expect((await login(app, { remoteAddress: "198.51.100.3" })).statusCode).toBe(200);
+      const owner = login(app, { remoteAddress: "198.51.100.3" });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(verify).toHaveBeenCalledTimes(2);
+      release();
+      expect((await Promise.all(attempts)).map((response) => response.statusCode)).toEqual([401, 401]);
+      expect((await owner).statusCode).toBe(200);
+    });
+
+    it("never lets one client, or one IPv6 network, hold every sign-in slot", async () => {
+      const app = await startApp();
+      await setupAdmin(app);
+      const { verify, release } = holdPasswordChecks();
+      // Different /64s of one /48 count as one client here.
+      const flood = [1, 2, 3, 4, 5, 6, 7, 8].map((subnet) => login(app, { username: `nobody_${subnet}`, password: "wrong-password", remoteAddress: `2001:db8:1:${subnet}::1` }));
+      await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(1));
+      const owner = login(app, { remoteAddress: "198.51.100.3" });
+      await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(2));
+      release();
+      expect((await owner).statusCode).toBe(200);
+      const responses = await Promise.all(flood);
+      const busy = responses.filter((response) => response.statusCode === 429);
+      // One was checked at once and four waited; the rest of the flood is refused straight away.
+      expect(responses.filter((response) => response.statusCode === 401)).toHaveLength(5);
+      expect(busy).toHaveLength(3);
+      expect(busy[0]!.json()).toMatchObject({ code: "sign_in_busy" });
+      expect(busy[0]!.headers["retry-after"]).toBe("1");
     });
 
     it("backs off exponentially per key up to a cap and forgets old failures", () => {

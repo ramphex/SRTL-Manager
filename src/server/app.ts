@@ -1,23 +1,22 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import { STATUS_CODES } from "node:http";
 import path from "node:path";
-import fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import fastify, { type FastifyError, type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import cookie from "@fastify/cookie";
 import cors from "@fastify/cors";
 import compress from "@fastify/compress";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
 import fastifyStatic from "@fastify/static";
-import swagger from "@fastify/swagger";
-import swaggerUi from "@fastify/swagger-ui";
 import { ZodError } from "zod";
 import { AppError, toClientError } from "./errors";
 import packageJson from "../../package.json";
 import type { AppConfig } from "./config";
 import { loadConfig, secretKeyOptions } from "./config";
 import { dummyPasswordHash, findActiveSession, hasOwner, type SessionPolicy } from "./auth";
-import { ConcurrencyGate, LoginThrottle, passwordVerificationSlots } from "./loginThrottle";
-import { pruneSecurityEvents } from "./securityEvents";
+import { createPasswordVerificationGate, LoginThrottle } from "./loginThrottle";
+import { pruneSecurityEvents, RejectedWebhookLog } from "./securityEvents";
 import { createSessionAccess, sessionCookieSettings } from "./sessionAccess";
 import { SetupTokenGate } from "./setupToken";
 import { openDatabase, type DatabaseContext } from "./db/database";
@@ -114,7 +113,18 @@ export function redactJoinCode(url: string): string {
 }
 
 function requestLogFields(request: FastifyRequest) {
-  return { method: request.method, url: redactJoinCode(request.url), host: request.host, remoteAddress: request.ip, remotePort: request.socket?.remotePort };
+  return { method: request.method, url: redactJoinCode(request.url), host: request.host, remoteAddress: request.ip, remotePort: request.socket?.remotePort, socketAddress: request.socket?.remoteAddress };
+}
+
+/**
+ * Answers a request Fastify refuses before routing, such as a URL that cannot be decoded. No hook runs for it, so the
+ * headers every other response gets are set here. The path stays out of the answer and the log: it may hold a join code.
+ */
+function rejectUnroutableRequest(error: FastifyError, request: FastifyRequest, reply: FastifyReply): void {
+  const statusCode = error.statusCode ?? 400;
+  const requestId = String(request.id);
+  request.log.warn({ code: error.code }, "Request rejected");
+  void reply.code(statusCode).header("X-Request-Id", requestId).header("X-Content-Type-Options", "nosniff").send({ error: STATUS_CODES[statusCode] ?? "Request failed", code: error.code.toLowerCase(), requestId });
 }
 
 export async function createApp(overrides: Partial<AppConfig> = {}, options: CreateAppOptions = {}): Promise<AppContext> {
@@ -142,7 +152,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
 
   // Each request gets a short random ID. It is logged with every line for the request and sent back to the
   // client, so a user can quote it and the matching server log entry can be found.
-  const app = fastify({ logger: { ...(options.logStream ? { stream: options.logStream } : {}), serializers: { req: requestLogFields } }, trustProxy: config.trustProxy, bodyLimit: defaultBodyLimitBytes, genReqId: () => randomBytes(5).toString("hex") });
+  const app = fastify({ logger: { ...(options.logStream ? { stream: options.logStream } : {}), serializers: { req: requestLogFields } }, trustProxy: config.trustProxy, bodyLimit: defaultBodyLimitBytes, genReqId: () => randomBytes(5).toString("hex"), frameworkErrors: rejectUnroutableRequest });
   if (storagePathsWaiting) app.log.warn(`Waiting for the required mounts before checking the storage paths: ${storagePathsWaiting}.`);
   app.addHook("onClose", async () => storagePaths.stop());
   if (secretKey.source === "generated") {
@@ -193,7 +203,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
       directives: {
         defaultSrc: ["'self'"],
         scriptSrc: ["'self'"],
-        styleSrc: ["'self'", "'unsafe-inline'"],
+        styleSrc: ["'self'"],
         imgSrc: ["'self'", "data:"],
         connectSrc: ["'self'"],
         frameAncestors: ["'none'"],
@@ -223,11 +233,13 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
 
   app.addHook("onRequest", async (request, reply) => {
     if (["GET", "HEAD", "OPTIONS"].includes(request.method)) return;
-    if (request.headers["sec-fetch-site"] === "cross-site") {
+    const origin = request.headers.origin;
+    const fetchSite = request.headers["sec-fetch-site"];
+    // A sibling subdomain counts as same-site, so without an origin to check it is refused too.
+    if (fetchSite === "cross-site" || (fetchSite === "same-site" && !origin)) {
       await reply.code(403).send({ error: "Cross-site requests are not allowed" });
       return;
     }
-    const origin = request.headers.origin;
     if (origin && !mutationOriginAllowed(request.protocol, request.headers.host, origin, trustedOrigins)) {
       // The join page may live on its own public hostname; that origin may call the join API and nothing else.
       if (joinOrigin && origin.replace(/\/$/, "") === joinOrigin && isJoinApiRoute(request.routeOptions.url)) return;
@@ -235,18 +247,20 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
     }
   });
 
-  const webhookAuthenticators: Record<WebhookKind, (request: FastifyRequest) => Promise<boolean>> = {
-    radarr: async (request) => {
-      const token = request.headers["x-srtl-webhook-secret"];
-      const instanceId = (() => { try { return webhookInstanceId(request); } catch { return undefined; } })();
-      return instanceId !== undefined && (await authenticateRadarrWebhook(database.db, instanceId, typeof token === "string" ? token : undefined));
-    },
-    sonarr: async (request) => {
-      const token = request.headers["x-srtl-webhook-secret"];
-      const instanceId = (() => { try { return sonarrWebhookInstanceId(request); } catch { return undefined; } })();
-      return instanceId !== undefined && (await authenticateSonarrWebhook(database.db, instanceId, typeof token === "string" ? token : undefined));
-    }
+  // The instance a webhook names: null for the original Radarr URL, undefined when the id is not one.
+  const webhookInstance: Record<WebhookKind, (request: FastifyRequest) => string | null | undefined> = {
+    radarr: (request) => { try { return webhookInstanceId(request); } catch { return undefined; } },
+    sonarr: (request) => { try { return sonarrWebhookInstanceId(request); } catch { return undefined; } }
   };
+  const authenticateWebhook = async (kind: WebhookKind, request: FastifyRequest): Promise<boolean> => {
+    const header = request.headers["x-srtl-webhook-secret"];
+    const token = typeof header === "string" ? header : undefined;
+    const instanceId = webhookInstance[kind](request);
+    if (instanceId === undefined) return false;
+    if (kind === "radarr") return authenticateRadarrWebhook(database.db, instanceId, token);
+    return instanceId !== null && authenticateSonarrWebhook(database.db, instanceId, token);
+  };
+  const rejectedWebhooks = new RejectedWebhookLog(database.db);
 
   // Counts a request made without a session. Returns true once it has answered 429.
   const rejectOverAnonymousLimit = async (request: FastifyRequest, reply: FastifyReply): Promise<boolean> => {
@@ -264,7 +278,9 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
   app.addHook("onRequest", async (request, reply) => {
     if (reply.sent) return;
     if (request.is404) {
-      await rejectOverAnonymousLimit(request, reply);
+      if (await rejectOverAnonymousLimit(request, reply)) return;
+      // Answered here, before the body would be read and parsed for a route that does not exist.
+      if (request.method !== "GET" && request.method !== "HEAD") await reply.code(404).send({ error: "Not found" });
       return;
     }
     const routeConfig = request.routeOptions.config;
@@ -275,8 +291,9 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
     }
     if (access === "internal" && isDirectLoopbackRequest(request)) return;
     if (access === "webhook") {
-      const authenticate = routeConfig.webhook ? webhookAuthenticators[routeConfig.webhook] : undefined;
-      if (!authenticate || !(await authenticate(request))) {
+      const kind = routeConfig.webhook;
+      if (!kind || !(await authenticateWebhook(kind, request))) {
+        if (kind) await rejectedWebhooks.record(request, kind, webhookInstance[kind](request));
         if (!(await rejectOverAnonymousLimit(request, reply))) await reply.code(401).send({ error: "Invalid webhook credentials" });
         return;
       }
@@ -345,6 +362,8 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
   });
 
   if (config.apiDocsEnabled) {
+    // Loaded only when wanted, so an instance without API docs never runs this code.
+    const [{ default: swagger }, { default: swaggerUi }] = await Promise.all([import("@fastify/swagger"), import("@fastify/swagger-ui")]);
     await app.register(swagger, {
       openapi: {
         info: {
@@ -356,6 +375,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
     await app.register(swaggerUi, { routePrefix: "/documentation" });
   }
 
+  const backupRuntime = { defaultLocation: config.backupDir, paths: config.paths, appFolders: { rootDir: config.rootDir, dataDir: config.dataDir, webRoot: config.webRoot } };
   const workerHealth = async () => {
     await database.pool.query("select 1");
     const workers = await database.db
@@ -376,7 +396,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
     const expectedWorkerCount = config.jobConcurrency.maxRunningJobs;
     const ready = readyWorkerCount >= expectedWorkerCount;
     // Only the kind of problem: this answer goes to local health checks, which have no business seeing paths.
-    const backupState = await getBackupState(database.db, { defaultLocation: config.backupDir, paths: config.paths }).catch(() => null);
+    const backupState = await getBackupState(database.db, backupRuntime).catch(() => null);
     return {
       ok: ready,
       database: "ready",
@@ -411,7 +431,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
     sessions,
     setupTokens,
     throttle,
-    verificationGate: new ConcurrencyGate(passwordVerificationSlots),
+    verificationGate: createPasswordVerificationGate(),
     securityEventRetentionDays: config.jobHistoryRetentionDays,
     stacksEnabled: config.stacks.enabled && (options.stackHelper !== undefined ? options.stackHelper !== null : true),
     invitesEnabled: config.invites.enabled
@@ -433,7 +453,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
   registerReRequestRoutes(app, database.db);
   registerJobRoutes(app, jobs, database.db);
   registerActionAuditRoutes(app, database.db);
-  registerBackupRoutes(app, database.db, jobs, { defaultLocation: config.backupDir, paths: config.paths });
+  registerBackupRoutes(app, database.db, jobs, backupRuntime);
   registerSystemRoutes(app);
   registerPathConfigurationRoutes(app, database.db, jobs, config.paths);
   const stackHelper = options.stackHelper !== undefined ? options.stackHelper : stackHelperFor(config.stacks);
@@ -453,6 +473,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
       cacheControl: false,
       maxAge: 0,
       immutable: false,
+      dotfiles: "deny",
       setHeaders(reply, filePath) {
         const relativePath = path.relative(config.webRoot, filePath);
         const isHashedAsset = relativePath.startsWith(`assets${path.sep}`);

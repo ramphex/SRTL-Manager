@@ -38,7 +38,7 @@ Changing the location does not move or remove backups already at the old one.
 
 ## Choosing a location
 
-The location must be an absolute path that the worker can write. It is refused if it is a system or temporary folder (such as `/etc` or `/tmp`), too broad to be a backup folder (such as `/home` or `/mnt`), a media or symlink root, inside one, or a parent of one. Symbolic links are followed before checking.
+The location must be an absolute path that the worker can write. It is refused if it is a system or temporary folder (such as `/etc` or `/tmp`), too broad to be a backup folder (such as `/home` or `/mnt`), a media or symlink root, inside one, or a parent of one. SRTL Manager's own app folder, data folder and web folder are refused too; a folder of its own inside the data folder, such as the default `backups`, is fine. Symbolic links are followed before checking.
 
 In Docker, the worker can only reach folders mounted into it, and the default location, `/backups`, is the folder `SRTL_BACKUP_HOST_PATH` points at. Create that folder before starting, owned by your `SRTL_UID`:
 

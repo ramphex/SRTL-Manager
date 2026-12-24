@@ -4,8 +4,8 @@ import { isBackupTime, maximumKeptBackups, minimumVerifiedBackups, type BackupSe
 import { setSetting, type Db } from "../db/database";
 import { AdmissionError } from "../errors";
 import type { JobRunner } from "../jobs/jobRunner";
-import { recordActionAudit } from "../lib/actionAudit";
-import { backupLocationRefusal, backupMediaRoots, backupScheduleAnchorKey, backupSettingsKey, getBackupSettings, getBackupState, type BackupRuntime } from "../lib/backups";
+import { changedFields, recordActionAudit, recordFieldChanges } from "../lib/actionAudit";
+import { backupRefusal, backupScheduleAnchorKey, backupSettingsKey, getBackupSettings, getBackupState, type BackupRuntime } from "../lib/backups";
 
 const backupSettingsSchema = z.object({
   enabled: z.boolean(),
@@ -15,7 +15,7 @@ const backupSettingsSchema = z.object({
   location: z.string().trim().max(1024).nullable().transform((value) => (value ? value.replace(/(?<=.)\/+$/, "") : null))
 });
 
-export function registerBackupRoutes(app: FastifyInstance, db: Db, jobs: JobRunner, runtime: Pick<BackupRuntime, "defaultLocation" | "paths">): void {
+export function registerBackupRoutes(app: FastifyInstance, db: Db, jobs: JobRunner, runtime: Pick<BackupRuntime, "defaultLocation" | "paths" | "appFolders">): void {
   app.get("/api/backups", async (_request, reply) => {
     reply.header("Cache-Control", "no-store");
     return getBackupState(db, runtime);
@@ -23,7 +23,7 @@ export function registerBackupRoutes(app: FastifyInstance, db: Db, jobs: JobRunn
 
   app.put("/api/backups/settings", async (request) => {
     const body: BackupSettings = backupSettingsSchema.parse(request.body ?? {});
-    const refusal = await backupLocationRefusal(body.location ?? runtime.defaultLocation, await backupMediaRoots(db, runtime));
+    const refusal = await backupRefusal(db, runtime, body.location ?? runtime.defaultLocation);
     // The deployment default stays readable as a state to fix; choosing a refused folder is simply not accepted.
     if (refusal && body.location) throw new AdmissionError(refusal);
     const previous = await getBackupSettings(db);
@@ -32,20 +32,13 @@ export function registerBackupRoutes(app: FastifyInstance, db: Db, jobs: JobRunn
       // A start time already in the past when this was saved does not run.
       await setSetting(db, backupScheduleAnchorKey, new Date().toISOString());
     }
-    const changed = (Object.keys(body) as Array<keyof BackupSettings>).filter((key) => previous[key] !== body[key]);
-    if (changed.length > 0) {
-      await recordActionAudit(db, request, {
-        action: "backup.settings_change",
-        summary: `Changed database backup settings: ${changed.join(", ")}`,
-        targets: Object.fromEntries(changed.map((key) => [key, { from: previous[key], to: body[key] }]))
-      });
-    }
+    await recordFieldChanges(db, request, { action: "backup.settings_change", summary: "Changed database backup settings", targets: {}, fields: changedFields(previous, body) });
     return getBackupState(db, runtime);
   });
 
   app.post("/api/backups/run", async (request) => {
     const settings = await getBackupSettings(db);
-    const refusal = await backupLocationRefusal(settings.location ?? runtime.defaultLocation, await backupMediaRoots(db, runtime));
+    const refusal = await backupRefusal(db, runtime, settings.location ?? runtime.defaultLocation);
     if (refusal) throw new AdmissionError(refusal);
     const jobId = await jobs.startBackup("manual");
     await recordActionAudit(db, request, { action: "backup.run", summary: "Started a database backup", targets: { jobId }, jobId });

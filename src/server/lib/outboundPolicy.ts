@@ -3,6 +3,7 @@
 // address, so a second DNS answer cannot redirect it.
 import { lookup } from "node:dns/promises";
 import { BlockList, isIP, type LookupFunction } from "node:net";
+import { ipv6Groups } from "../clientAddress";
 
 /** Address classes an allow list can name, alongside addresses and CIDR ranges. */
 export type OutboundClass = "loopback" | "private" | "public";
@@ -19,16 +20,22 @@ const classNames = new Set<OutboundClass>(["loopback", "private", "public"]);
 export const defaultOutboundPolicy: OutboundPolicy = { classes: new Set(["private", "public"]), ranges: [] };
 
 // Never reachable, whatever the allow list says: unspecified, link-local (including cloud metadata), multicast,
-// reserved and broadcast addresses.
+// reserved, benchmarking and broadcast addresses, and IPv6 ranges that tunnel to an IPv4 address of their own.
 const alwaysDenied = new BlockList();
 alwaysDenied.addSubnet("0.0.0.0", 8, "ipv4");
 alwaysDenied.addSubnet("169.254.0.0", 16, "ipv4");
+alwaysDenied.addSubnet("192.0.0.0", 24, "ipv4");
+alwaysDenied.addSubnet("198.18.0.0", 15, "ipv4");
 alwaysDenied.addSubnet("224.0.0.0", 4, "ipv4");
 alwaysDenied.addSubnet("240.0.0.0", 4, "ipv4");
 alwaysDenied.addAddress("100.100.100.200", "ipv4");
 alwaysDenied.addAddress("::", "ipv6");
 alwaysDenied.addSubnet("fe80::", 10, "ipv6");
+alwaysDenied.addSubnet("fec0::", 10, "ipv6");
 alwaysDenied.addSubnet("ff00::", 8, "ipv6");
+alwaysDenied.addSubnet("64:ff9b:1::", 48, "ipv6");
+alwaysDenied.addSubnet("2001::", 32, "ipv6");
+alwaysDenied.addSubnet("2002::", 16, "ipv6");
 alwaysDenied.addAddress("fd00:ec2::254", "ipv6");
 
 const loopback = new BlockList();
@@ -89,20 +96,23 @@ export function currentOutboundPolicy(): OutboundPolicy {
   return current.policy;
 }
 
-// IPv4 addresses written as IPv6 (::ffff:192.168.1.2 or ::ffff:c0a8:102) are judged as IPv4.
+// The first 96 bits of the IPv6 forms that carry an IPv4 address in their last 32: mapped (::ffff:a.b.c.d),
+// translated (::ffff:0:a.b.c.d), NAT64 (64:ff9b::a.b.c.d) and the old compatible form (::a.b.c.d).
+const ipv4CarrierPrefixes = new Set(["0:0:0:0:0:ffff", "0:0:0:0:ffff:0", "64:ff9b:0:0:0:0", "0:0:0:0:0:0"]);
+
+// An IPv4 address written as IPv6 is judged as that IPv4 address.
 function normalizeAddress(address: string): { address: string; family: "ipv4" | "ipv6" } | null {
   const lowered = address.toLowerCase().replace(/^\[|\]$/g, "").split("%", 1)[0]!;
   const family = isIP(lowered);
   if (family === 4) return { address: lowered, family: "ipv4" };
   if (family !== 6) return null;
-  if (lowered.startsWith("::ffff:")) {
-    const mapped = lowered.slice("::ffff:".length);
-    if (isIP(mapped) === 4) return { address: mapped, family: "ipv4" };
-    const groups = mapped.split(":");
-    if (groups.length === 2 && groups.every((group) => /^[0-9a-f]{1,4}$/.test(group))) {
-      const [high, low] = groups.map((group) => parseInt(group, 16)) as [number, number];
-      return { address: [high >> 8, high & 255, low >> 8, low & 255].join("."), family: "ipv4" };
-    }
+  const groups = ipv6Groups(lowered);
+  if (!groups) return null;
+  const [high, low] = groups.slice(6) as [number, number];
+  // :: and ::1 are addresses of their own, not IPv4 ones.
+  const unspecifiedOrLoopback = groups.slice(0, 7).every((group) => group === 0) && low <= 1;
+  if (!unspecifiedOrLoopback && ipv4CarrierPrefixes.has(groups.slice(0, 6).map((group) => group.toString(16)).join(":"))) {
+    return { address: [high >> 8, high & 255, low >> 8, low & 255].join("."), family: "ipv4" };
   }
   return { address: lowered, family: "ipv6" };
 }

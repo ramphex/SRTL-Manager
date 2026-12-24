@@ -4,6 +4,7 @@ import type { Db } from "../db/database";
 import { recordActionAudit } from "../lib/actionAudit";
 import { damagedFilesCsv, listDamagedFiles } from "../lib/damagedFiles";
 import type { JobRunner } from "../jobs/jobRunner";
+import { bodyIdSchema } from "../requestIds";
 
 export function registerDamagedRoutes(app: FastifyInstance, db: Db, jobs: JobRunner): void {
   app.get("/api/damaged-files", async () => listDamagedFiles(db));
@@ -19,7 +20,7 @@ export function registerDamagedRoutes(app: FastifyInstance, db: Db, jobs: JobRun
   app.post("/api/damaged-files/delete", { bodyLimit: 4 * 1024 * 1024 }, async (request) => {
     const body = z
       .object({
-        storageFileIds: z.array(z.number().int().positive()).min(1, "Choose at least one damaged file to delete").max(50_000),
+        storageFileIds: z.array(bodyIdSchema).min(1, "Choose at least one damaged file to delete").max(50_000),
         mode: z.enum(["hold", "delete"]),
         reRequest: z.boolean().default(false),
         rescan: z.boolean().default(false)

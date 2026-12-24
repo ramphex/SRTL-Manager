@@ -6,12 +6,13 @@ import { AppError } from "../errors";
 import { recordActionAudit } from "../lib/actionAudit";
 import { LoginThrottle } from "../loginThrottle";
 import { listSecurityEvents, recordSecurityEvent } from "../securityEvents";
+import { bodyIdSchema, idParamsSchema } from "../requestIds";
 import { minimumPasswordLength, type AccountList } from "../../shared/auth";
 import { accountRoles, roleLabels } from "../../shared/permissions";
 
 const accountEvents = ["account_created", "account_role_changed", "account_disabled", "account_enabled", "account_deleted", "account_password_reset", "ownership_transferred"];
 
-const idParams = z.object({ id: z.coerce.number().int().positive() });
+const idParams = idParamsSchema;
 const roleSchema = z.enum(accountRoles, { error: "Choose a role" });
 const usernameSchema = z.string({ error: "Username is required" }).trim().min(1, "Username is required").max(100, "Username must be 100 characters or fewer");
 const temporaryPasswordSchema = z
@@ -103,7 +104,7 @@ export function registerAccountRoutes(app: FastifyInstance, db: Db, options: Acc
   });
 
   app.post("/api/accounts/transfer-ownership", { config: { rateLimit: { max: 5, timeWindow: "1 minute" } } }, async (request, reply) => {
-    const body = z.object({ targetId: z.number({ error: "Choose an account" }).int().positive(), currentPassword: z.string({ error: "Current password is required" }).min(1, "Current password is required").max(256) }).parse(request.body);
+    const body = z.object({ targetId: z.number({ error: "Choose an account" }).pipe(bodyIdSchema), currentPassword: z.string({ error: "Current password is required" }).min(1, "Current password is required").max(256) }).parse(request.body);
     const session = request.adminSession;
     if (!session) throw new AppError("Authentication required", 401);
     try {
