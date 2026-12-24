@@ -188,12 +188,13 @@ export interface OwnershipTransfer {
  * Moves ownership after re-checking the owner's password, leaving them an
  * admin. The password check runs before the lock so its cost is not paid while
  * holding it. Inside the lock the caller must still be the owner, so of two
- * concurrent transfers the second is refused.
+ * concurrent transfers the second is refused. `verify` is the caller's password
+ * prompt, which counts wrong passwords.
  */
-export async function transferOwnership(db: Db, actorId: number, targetId: number, currentPassword: string): Promise<OwnershipTransfer> {
+export async function transferOwnership(db: Db, actorId: number, targetId: number, verify: (passwordHash: string) => Promise<boolean>): Promise<OwnershipTransfer> {
   const before = await first(db.select().from(schema.adminUsers).where(eq(schema.adminUsers.id, actorId)).limit(1));
   if (!before || !roleHasPermission(accountRole(before), "ownership.transfer")) throw new AccountForbiddenError();
-  if (!(await passwordHashing.verify(currentPassword, before.passwordHash))) throw new WrongPasswordError();
+  if (!(await verify(before.passwordHash))) throw new WrongPasswordError();
   const transfer = await withAccountsLock(db, async (transaction) => {
     const actor = await currentActor(transaction, actorId);
     if (!roleHasPermission(accountRole(actor), "ownership.transfer") || actor.passwordHash !== before.passwordHash) throw new AccountForbiddenError();

@@ -26,6 +26,7 @@ import { AppError } from "../errors";
 import * as schema from "../db/schema";
 import { markOnboardingAccountCreated } from "../lib/onboarding";
 import { ConcurrencyGate, LoginThrottle } from "../loginThrottle";
+import type { PasswordPrompt } from "../passwordPrompt";
 import { listSecurityEvents, recordSecurityEvent } from "../securityEvents";
 import { sessionClient, type SessionAccess } from "../sessionAccess";
 import { setupStatusVisibleTo, type SetupTokenGate } from "../setupToken";
@@ -85,6 +86,7 @@ export interface AuthRouteOptions {
   throttle: LoginThrottle;
   /** Caps concurrent password checks, see {@link ConcurrencyGate}. */
   verificationGate: ConcurrencyGate;
+  passwordPrompt: PasswordPrompt;
   securityEventRetentionDays: number;
   /** Stack management is turned on (SRTL_STACKS). */
   stacksEnabled?: boolean;
@@ -227,16 +229,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: Db, options: AuthRo
     const user = await first(db.select().from(schema.adminUsers).where(eq(schema.adminUsers.id, session.userId)).limit(1));
     if (!user) return reply.code(401).send({ error: "Authentication required" });
 
-    const release = verificationGate.tryAcquire();
-    if (!release) throw signInBusy(reply);
-    let passwordMatches: boolean;
-    try {
-      passwordMatches = await passwordHashing.verify(body.currentPassword, user.passwordHash);
-    } finally {
-      release();
-    }
-    if (!passwordMatches) {
-      await recordSecurityEvent(db, { event: "reauthentication_failed", request, userId: user.id, username: user.username, sessionId: session.id });
+    if (!(await options.passwordPrompt.verify(request, reply, session, body.currentPassword, user.passwordHash))) {
       return reply.code(401).send({ error: "Current password is incorrect" });
     }
 

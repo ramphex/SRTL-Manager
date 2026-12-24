@@ -127,7 +127,7 @@ export function SessionsPanel() {
   );
 }
 
-const warningEvents = new Set(["login_failed", "login_locked", "setup_rejected", "reauthentication_failed"]);
+const warningEvents = new Set(["login_failed", "login_locked", "setup_rejected", "reauthentication_failed", "reauthentication_locked"]);
 
 export function SecurityEventsPanel() {
   const { timeFormat } = useUserPreferences();

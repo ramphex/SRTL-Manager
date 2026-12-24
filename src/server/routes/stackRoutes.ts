@@ -1,7 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { and, eq, gte, inArray } from "drizzle-orm";
 import { z } from "zod";
-import { passwordHashing } from "../auth";
 import type { Db } from "../db/database";
 import * as schema from "../db/schema";
 import { AppError } from "../errors";
@@ -9,7 +8,7 @@ import { recordActionAudit } from "../lib/actionAudit";
 import { clearStackHold, evaluateStackHold, readStackHold, setStackHold } from "../lib/stackHold";
 import { StackHelperError, type StackHelper } from "../lib/stackHelper";
 import type { NowPlayingHub } from "../lib/nowPlaying/hub";
-import { recordSecurityEvent } from "../securityEvents";
+import type { PasswordPrompt } from "../passwordPrompt";
 import {
   stackActions,
   stackHelperCompatibility,
@@ -85,6 +84,7 @@ const actionRateLimit = { rateLimit: { max: 10, timeWindow: "1 minute" } };
 
 export interface StackRouteOptions {
   helper: StackHelper;
+  passwordPrompt: PasswordPrompt;
   /** SRTL's own version, for the command that installs the matching helper. */
   appVersion: string;
   /** SRTL_REQUIRED_MOUNTS, shown next to the stack that holds each one. */
@@ -188,8 +188,7 @@ export function registerStackRoutes(app: FastifyInstance, db: Db, options: Stack
     const session = request.adminSession;
     if (!session) throw new AppError("Authentication required", 401);
     const [user] = await db.select({ passwordHash: schema.adminUsers.passwordHash }).from(schema.adminUsers).where(eq(schema.adminUsers.id, session.userId)).limit(1);
-    if (user && (await passwordHashing.verify(password, user.passwordHash))) return true;
-    await recordSecurityEvent(db, { event: "reauthentication_failed", request, userId: session.userId, username: session.username, sessionId: session.id, details: { action } });
+    if (user && (await options.passwordPrompt.verify(request, reply, session, password, user.passwordHash, action))) return true;
     await reply.code(401).send({ error: "That password is not right.", code: "wrong_password" });
     return false;
   };

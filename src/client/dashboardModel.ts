@@ -200,13 +200,13 @@ export function accountsStatus(list: AccountList | undefined): DashboardStatusRo
   };
 }
 
-const failedSignInEvents = new Set(["login_failed", "login_locked", "reauthentication_failed"]);
+const failedSignInEvents = new Set(["login_failed", "login_locked", "reauthentication_failed", "reauthentication_locked"]);
 
 export function securityStatus(page: SecurityEventPage | undefined, now = Date.now()): DashboardStatusRow | null {
   if (!page?.events) return null;
   const recent = page.events.filter((event) => now - Date.parse(event.createdAt) <= 86_400_000);
   const failed = recent.filter((event) => failedSignInEvents.has(event.event)).length;
-  const locked = recent.filter((event) => event.event === "login_locked").length;
+  const locked = recent.filter((event) => event.event === "login_locked" || event.event === "reauthentication_locked").length;
   return {
     key: "security",
     label: "Security",

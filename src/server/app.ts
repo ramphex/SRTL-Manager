@@ -17,6 +17,7 @@ import type { AppConfig } from "./config";
 import { loadConfig, secretKeyOptions } from "./config";
 import { dummyPasswordHash, findActiveSession, hasOwner, type SessionPolicy } from "./auth";
 import { ConcurrencyGate, LoginThrottle, passwordVerificationSlots } from "./loginThrottle";
+import { PasswordPrompt } from "./passwordPrompt";
 import { pruneSecurityEvents } from "./securityEvents";
 import { createSessionAccess, sessionCookieSettings } from "./sessionAccess";
 import { SetupTokenGate } from "./setupToken";
@@ -407,17 +408,19 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
     return { ...health, ok: true, storage };
   });
   const throttle = new LoginThrottle();
+  const passwordPrompt = new PasswordPrompt(database.db);
   registerAuthRoutes(app, database.db, {
     sessions,
     setupTokens,
     throttle,
     verificationGate: new ConcurrencyGate(passwordVerificationSlots),
+    passwordPrompt,
     securityEventRetentionDays: config.jobHistoryRetentionDays,
     stacksEnabled: config.stacks.enabled && (options.stackHelper !== undefined ? options.stackHelper !== null : true),
     invitesEnabled: config.invites.enabled
   });
 
-  registerAccountRoutes(app, database.db, { throttle });
+  registerAccountRoutes(app, database.db, { throttle, passwordPrompt });
   registerOnboardingRoutes(app, database.db);
   registerSettingsRoutes(app, database.db);
   registerRadarrRoutes(app, database.db);
@@ -438,7 +441,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
   registerPathConfigurationRoutes(app, database.db, jobs, config.paths);
   const stackHelper = options.stackHelper !== undefined ? options.stackHelper : stackHelperFor(config.stacks);
   if (config.stacks.enabled && stackHelper) {
-    registerStackRoutes(app, database.db, { helper: stackHelper, appVersion: packageJson.version, requiredMounts, activeStreams: () => nowPlayingStreamCount(nowPlaying), ...options.stackRouteTiming });
+    registerStackRoutes(app, database.db, { helper: stackHelper, passwordPrompt, appVersion: packageJson.version, requiredMounts, activeStreams: () => nowPlayingStreamCount(nowPlaying), ...options.stackRouteTiming });
   }
   if (config.invites.enabled) {
     registerInviteAdminRoutes(app, database.db, { joinOrigin: config.invites.joinOrigin });

@@ -5,7 +5,8 @@ import type { Db } from "../db/database";
 import { AppError } from "../errors";
 import { recordActionAudit } from "../lib/actionAudit";
 import { LoginThrottle } from "../loginThrottle";
-import { listSecurityEvents, recordSecurityEvent } from "../securityEvents";
+import type { PasswordPrompt } from "../passwordPrompt";
+import { listSecurityEvents } from "../securityEvents";
 import { minimumPasswordLength, type AccountList } from "../../shared/auth";
 import { accountRoles, roleLabels } from "../../shared/permissions";
 
@@ -22,6 +23,7 @@ const accountChangeLimit = { rateLimit: { max: 30, timeWindow: "1 minute" } };
 
 export interface AccountRouteOptions {
   throttle: LoginThrottle;
+  passwordPrompt: PasswordPrompt;
 }
 
 export function registerAccountRoutes(app: FastifyInstance, db: Db, options: AccountRouteOptions): void {
@@ -107,7 +109,7 @@ export function registerAccountRoutes(app: FastifyInstance, db: Db, options: Acc
     const session = request.adminSession;
     if (!session) throw new AppError("Authentication required", 401);
     try {
-      const transfer = await transferOwnership(db, session.userId, body.targetId, body.currentPassword);
+      const transfer = await transferOwnership(db, session.userId, body.targetId, (passwordHash) => options.passwordPrompt.verify(request, reply, session, body.currentPassword, passwordHash, "transfer_ownership"));
       await recordActionAudit(db, request, {
         action: "account.ownership_transfer",
         summary: `Transferred ownership from "${transfer.previousOwner}" to "${transfer.newOwner}"`,
@@ -116,7 +118,6 @@ export function registerAccountRoutes(app: FastifyInstance, db: Db, options: Acc
       return { ok: true };
     } catch (error) {
       if (error instanceof WrongPasswordError) {
-        await recordSecurityEvent(db, { event: "reauthentication_failed", request, userId: session.userId, username: session.username, sessionId: session.id, details: { action: "transfer_ownership" } });
         return reply.code(401).send({ error: error.message, code: error.code });
       }
       throw error;
