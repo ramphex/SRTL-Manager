@@ -53,6 +53,17 @@ describe("what a failure tells people", () => {
     expect(jobErrorMessage(new Error("File changed after it was inventoried"))).toBe("File changed after it was inventoried");
   });
 
+  it("keeps them out of a real job that fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const jobId = await library.app.jobs.startAudit("fast");
+    await library.app.database.db.execute(sql`alter table media_links rename to media_links_away`);
+    await library.run();
+    const job = await library.job(jobId);
+    expect(job.status).toBe("failed");
+    expect(job.events).toContain("A database request failed");
+    expect(job.events).not.toMatch(/Failed query|media_links|select /);
+  });
+
   it("only passes on refusals written for the person asking", () => {
     const written = new ConflictError("Not now");
     expect(admissionErrorFrom(written, "Generic")).toBe(written);
