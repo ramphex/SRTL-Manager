@@ -101,7 +101,7 @@ const bootId = randomUUID();
 const workerId = `${workerBaseId}:${bootId}`;
 const copyTransferLimiter = new CopyTransferLimiter(config.jobConcurrency.maxActiveCopyFiles);
 const startedAt = nowIso();
-const backupRuntime = { databaseUrl: config.databaseUrl, defaultLocation: config.backupDir, pgBinDir: config.pgBinDir, paths: config.paths };
+const backupRuntime = { databaseUrl: config.databaseUrl, defaultLocation: config.backupDir, pgBinDir: config.pgBinDir, paths: config.paths, appFolders: { rootDir: config.rootDir, dataDir: config.dataDir, webRoot: config.webRoot } };
 const worker = new JobWorker(database.db, {
   workerId,
   backup: backupRuntime,

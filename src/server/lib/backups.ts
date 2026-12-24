@@ -72,12 +72,20 @@ export interface BackupCommandResult {
 
 export type BackupCommandRunner = (command: BackupCommand) => Promise<BackupCommandResult>;
 
+export interface BackupAppFolders {
+  rootDir: string;
+  dataDir: string;
+  webRoot: string;
+}
+
 export interface BackupRuntime {
   databaseUrl: string;
   defaultLocation: string;
   pgBinDir: string | null;
   /** Environment-configured media roots; the database's saved paths are checked as well. */
   paths: PathsSettings;
+  /** Folders SRTL itself uses, which are not places to keep backups. */
+  appFolders: BackupAppFolders;
   runCommand?: BackupCommandRunner;
   freeBytes?: (directory: string) => Promise<number>;
 }
@@ -175,6 +183,15 @@ function refusalForResolvedPath(candidate: string, mediaRoots: readonly string[]
   return null;
 }
 
+/**
+ * The web root is public, so nothing inside it either. The app and data folders hold the app's own files and the
+ * secret key; a folder inside them, such as the default `backups` in the data folder, is fine.
+ */
+function refusalForAppFolders(candidate: string, folders: BackupAppFolders): string | null {
+  if (candidate !== folders.rootDir && candidate !== folders.dataDir && !isPathInside(folders.webRoot, candidate)) return null;
+  return "That backup location is a folder SRTL Manager itself uses. Choose a dedicated folder for backups.";
+}
+
 async function nearestRealPath(candidate: string): Promise<string> {
   let existing = candidate;
   const missing: string[] = [];
@@ -194,14 +211,23 @@ async function nearestRealPath(candidate: string): Promise<string> {
  * Why a location may not hold backups, or null when it may. The check follows
  * symbolic links, so a link cannot lead back into a system folder or the library.
  */
-export async function backupLocationRefusal(location: string, mediaRoots: readonly string[]): Promise<string | null> {
+export async function backupLocationRefusal(location: string, mediaRoots: readonly string[], appFolders?: BackupAppFolders): Promise<string | null> {
   if (!path.isAbsolute(location)) return "The backup location must be an absolute path.";
   if (location.includes("\0") || location.split("/").includes("..")) return "The backup location must be a plain path without '..'.";
   const roots = mediaRoots.filter(Boolean).map((root) => path.resolve(root));
   const lexical = refusalForResolvedPath(path.resolve(location), roots);
   if (lexical) return lexical;
   const realRoots = await Promise.all(roots.map((root) => nearestRealPath(root)));
-  return refusalForResolvedPath(await nearestRealPath(path.resolve(location)), [...roots, ...realRoots]);
+  const realLocation = await nearestRealPath(path.resolve(location));
+  const refusal = refusalForResolvedPath(realLocation, [...roots, ...realRoots]);
+  if (refusal || !appFolders) return refusal;
+  const [rootDir, dataDir, webRoot] = await Promise.all([appFolders.rootDir, appFolders.dataDir, appFolders.webRoot].map((folder) => nearestRealPath(path.resolve(folder))));
+  return refusalForAppFolders(realLocation, { rootDir: rootDir!, dataDir: dataDir!, webRoot: webRoot! });
+}
+
+/** Why the location may not hold this deployment's backups, or null when it may. */
+export async function backupRefusal(db: Db, runtime: Pick<BackupRuntime, "paths" | "appFolders">, location: string): Promise<string | null> {
+  return backupLocationRefusal(location, await backupMediaRoots(db, runtime), runtime.appFolders);
 }
 
 export async function backupMediaRoots(db: Db, runtime: Pick<BackupRuntime, "paths">): Promise<string[]> {
@@ -603,7 +629,7 @@ export async function refreshBackupStatus(db: Db, runtime: BackupRuntime): Promi
     backups: []
   };
   try {
-    const refusal = await backupLocationRefusal(location, await backupMediaRoots(db, runtime));
+    const refusal = await backupRefusal(db, runtime, location);
     if (refusal) throw new BackupFailure(refusal);
     const prepared = await withFilesystemTimeout(prepareBackupDirectory(location), "Backup location check", locationCheckTimeoutMs);
     status.permissionsWarning = prepared.permissionsWarning;
@@ -627,7 +653,7 @@ export async function runBackup(db: Db, runtime: BackupRuntime, ctx: BackupJobCo
   };
   try {
     await report("checking", "Checking the backup location");
-    const refusal = await backupLocationRefusal(location, await backupMediaRoots(db, runtime));
+    const refusal = await backupRefusal(db, runtime, location);
     if (refusal) throw new BackupFailure(refusal);
     const facts = await databaseFacts(db);
     const pgDumpVersion = await checkTools(runtime, facts);
@@ -740,7 +766,7 @@ async function lastBackupRun(db: Db): Promise<BackupRunSummary | null> {
   };
 }
 
-export async function getBackupState(db: Db, runtime: Pick<BackupRuntime, "defaultLocation" | "paths">, now = new Date()): Promise<BackupState> {
+export async function getBackupState(db: Db, runtime: Pick<BackupRuntime, "defaultLocation" | "paths" | "appFolders">, now = new Date()): Promise<BackupState> {
   const settings = await getBackupSettings(db);
   const location = settings.location ?? runtime.defaultLocation;
   const savedStatus = await getJsonSetting<BackupLocationStatus | null>(db, backupStatusKey, null);
@@ -752,7 +778,7 @@ export async function getBackupState(db: Db, runtime: Pick<BackupRuntime, "defau
       .limit(1)
   );
   const lastRun = await lastBackupRun(db);
-  const locationRefusal = await backupLocationRefusal(location, await backupMediaRoots(db, runtime));
+  const locationRefusal = await backupRefusal(db, runtime, location);
   const anchorAt = await getJsonSetting<string | null>(db, backupScheduleAnchorKey, null);
   const alert: BackupAlert | null = (await isOnboardingComplete(db))
     ? backupAlert({ settings, anchorAt, locationRefusal, status, lastRun, activeJobId: active?.id ?? null, now })

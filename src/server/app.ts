@@ -356,6 +356,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
     await app.register(swaggerUi, { routePrefix: "/documentation" });
   }
 
+  const backupRuntime = { defaultLocation: config.backupDir, paths: config.paths, appFolders: { rootDir: config.rootDir, dataDir: config.dataDir, webRoot: config.webRoot } };
   const workerHealth = async () => {
     await database.pool.query("select 1");
     const workers = await database.db
@@ -376,7 +377,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
     const expectedWorkerCount = config.jobConcurrency.maxRunningJobs;
     const ready = readyWorkerCount >= expectedWorkerCount;
     // Only the kind of problem: this answer goes to local health checks, which have no business seeing paths.
-    const backupState = await getBackupState(database.db, { defaultLocation: config.backupDir, paths: config.paths }).catch(() => null);
+    const backupState = await getBackupState(database.db, backupRuntime).catch(() => null);
     return {
       ok: ready,
       database: "ready",
@@ -433,7 +434,7 @@ export async function createApp(overrides: Partial<AppConfig> = {}, options: Cre
   registerReRequestRoutes(app, database.db);
   registerJobRoutes(app, jobs, database.db);
   registerActionAuditRoutes(app, database.db);
-  registerBackupRoutes(app, database.db, jobs, { defaultLocation: config.backupDir, paths: config.paths });
+  registerBackupRoutes(app, database.db, jobs, backupRuntime);
   registerSystemRoutes(app);
   registerPathConfigurationRoutes(app, database.db, jobs, config.paths);
   const stackHelper = options.stackHelper !== undefined ? options.stackHelper : stackHelperFor(config.stacks);
