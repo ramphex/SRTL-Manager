@@ -69,12 +69,17 @@ export function pathAndAncestors(candidate: string): string[] {
   }
 }
 
+/** A name may start with two dots; only ".." as a whole folder leads out. */
+function leadsOut(relativePath: string): boolean {
+  return relativePath === ".." || relativePath.startsWith(`..${path.sep}`) || path.isAbsolute(relativePath);
+}
+
 export function isPathInside(root: string, candidate: string): boolean {
   const relativePath = path.relative(path.resolve(root), path.resolve(candidate));
-  return relativePath === "" || (!relativePath.startsWith("..") && !path.isAbsolute(relativePath));
+  return !leadsOut(relativePath);
 }
 
 export function safeRelativePath(root: string, candidate: string): string {
   const relativePath = path.relative(root, candidate);
-  return relativePath.startsWith("..") ? candidate : relativePath;
+  return leadsOut(relativePath) ? candidate : relativePath;
 }

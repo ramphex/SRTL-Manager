@@ -1,7 +1,6 @@
-import fs from "node:fs/promises";
 import path from "node:path";
 import type { FileHeaderFailReason, FileHeaderStatus } from "../../shared/fileHeaders";
-import { withFilesystemTimeout } from "./filesystemSafety";
+import { openRegularFile, withFilesystemTimeout } from "./filesystemSafety";
 
 /**
  * The file header check. It catches files that are broken from the first byte, which the allocation and zero-sampling
@@ -115,7 +114,7 @@ export type HeaderReader = (filePath: string, length: number, timeoutMs: number)
 /** Opens the file, reads up to `length` bytes from the start and its current size, all within one deadline. */
 export const readFileHead: HeaderReader = async (filePath, length, timeoutMs) => {
   const work = (async () => {
-    const handle = await fs.open(filePath, "r");
+    const handle = await openRegularFile(filePath);
     try {
       const stat = await handle.stat();
       const buffer = Buffer.alloc(Math.max(0, Math.min(length, stat.size)));

@@ -10,7 +10,8 @@ export const sectionNameSchema = z
   .max(200, "Symlink folder must be 200 characters or fewer")
   .refine((value) => value !== "." && value !== ".." && !value.includes("/") && !value.includes("\\") && !value.includes("\0"), {
     message: "Symlink folder must be a direct folder name, not a path"
-  });
+  })
+  .refine((value) => !value.startsWith("."), { message: "Symlink folder names can't start with a dot" });
 
 export const sectionSettingsSchema = z.object({
   sections: z
