@@ -30,6 +30,10 @@ export class InviteFakes {
   nextShare = 40;
   /** Fail these "METHOD /path" requests with a 500. */
   failing = new Set<string>();
+  /** Do these "METHOD /path" requests, then drop the connection without answering, as a timeout or restart would. */
+  losingReply = new Set<string>();
+  /** Answer these "METHOD /path" requests with a web page, as a maintenance page would. */
+  maintenance = new Set<string>();
   jellyfinOffline = false;
   requests: string[] = [];
 
@@ -56,6 +60,18 @@ export class InviteFakes {
     const key = `${request.method} /${prefix}${route}`;
     this.requests.push(key);
     if (this.failing.has(key)) return reply.code(500).send({ error: "failing on purpose" });
+    if (this.maintenance.has(key)) return reply.type("text/html").send("<html><body>Back soon</body></html>");
+    if (this.losingReply.has(key)) {
+      const unsent = { code: () => unsent, type: () => unsent, send: () => unsent } as unknown as FastifyReply;
+      this.route(request, unsent, prefix, route);
+      reply.hijack();
+      request.raw.socket.destroy();
+      return reply;
+    }
+    return this.route(request, reply, prefix, route);
+  }
+
+  private route(request: FastifyRequest, reply: FastifyReply, prefix: string | undefined, route: string) {
     if (prefix === "jf") return this.jellyfin(request, reply, route);
     if (prefix === "plextv") return this.plexTv(request, reply, route);
     if (prefix === "plexclients") return this.plexClients(request, reply, route);

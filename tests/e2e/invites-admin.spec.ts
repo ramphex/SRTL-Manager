@@ -36,6 +36,7 @@ function joined(overrides: Partial<JoinedUser> = {}): JoinedUser {
     removedBy: null,
     removalReason: null,
     watchSyncPairId: null,
+    joinFailed: false,
     accounts: [{ serverId: "jf-1", serverName: "Living room Jellyfin", kind: "jellyfin", username: "alex_03", state: "active", error: null }],
     ...overrides
   };
@@ -54,8 +55,8 @@ function baseState(): InvitationsState {
   };
 }
 
-async function mockApi(page: Page, options: { features?: boolean } = {}) {
-  let state = baseState();
+async function mockApi(page: Page, options: { features?: boolean; state?: Partial<InvitationsState> } = {}) {
+  let state = { ...baseState(), ...options.state };
   const writes: Array<{ method: string; path: string; body: unknown }> = [];
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
@@ -157,6 +158,8 @@ test("removes a person's access after confirming, and saves the Get started text
   await people.getByRole("button", { name: "Remove access" }).click();
   const dialog = page.getByRole("dialog", { name: "Remove access for alex_03?" });
   await expect(dialog).toContainText("Disable alex_03 on Living room Jellyfin");
+  // With Jellyfin alone a new username would let them back in, so the link stops too, and the dialog says so.
+  await expect(dialog.getByRole("listitem").last()).toHaveText("Revoke Family");
   await dialog.getByRole("button", { name: "Remove access" }).click();
   await expect(dialog).toHaveCount(0);
   await expect(people.getByText("Removed", { exact: true })).toBeVisible();
@@ -168,6 +171,29 @@ test("removes a person's access after confirming, and saves the Get started text
   await page.getByRole("button", { name: "Save" }).click();
   await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
   expect(writes.map((write) => write.path)).toEqual(["/api/invites/users/7/remove-access", "/api/invites/get-started"]);
+});
+
+test("leaves a link with Plex running, and shows a join that did not finish", async ({ page }) => {
+  const plex = { serverId: "plex-1", serverName: "Main Plex", kind: "plex" as const, libraries: [{ id: "1", name: "Movies" }] };
+  await mockApi(page, {
+    state: {
+      invites: [invite({ grants: [plex] })],
+      users: [
+        joined({ accounts: [{ serverId: "plex-1", serverName: "Main Plex", kind: "plex", username: "alex_03", state: "active", error: null }] }),
+        joined({ id: 8, name: "casey_11", joinFailed: true, accounts: [{ serverId: "jf-1", serverName: "Living room Jellyfin", kind: "jellyfin", username: "casey_11", state: "remove_failed", error: "Jellyfin returned HTTP 500." }] })
+      ]
+    }
+  });
+  await page.goto(`${baseUrl}/invites`);
+  const people = page.getByRole("table", { name: "Joined people" });
+  await people.locator("tbody tr").filter({ hasText: "alex_03" }).getByRole("button", { name: "Remove access" }).click();
+  const dialog = page.getByRole("dialog", { name: "Remove access for alex_03?" });
+  await expect(dialog.getByRole("listitem")).toHaveCount(1);
+  await expect(dialog).not.toContainText("Revoke");
+  await page.keyboard.press("Escape");
+  const failed = people.locator("tbody tr").filter({ hasText: "casey_11" });
+  await expect(failed.getByText("Join failed", { exact: true })).toBeVisible();
+  await expect(failed.getByRole("button", { name: "Remove access" })).toBeVisible();
 });
 
 test("hides Invites from the menu while the feature is off", async ({ page }) => {

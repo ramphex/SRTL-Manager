@@ -5,10 +5,10 @@ import { WatchSyncError, normalizeServerUrl, watchSyncJson, watchSyncRequest } f
 
 const ticksPerMs = 10_000;
 
-export interface JellyfinUser { id: string; name: string; disabled: boolean }
+export interface JellyfinUser { id: string; name: string; disabled: boolean; administrator: boolean }
 export interface JellyfinItem { id: string; type: string; title: string; path: string | null; state: WatchSyncSideState }
 
-const userSchema = z.object({ Id: z.string().min(1), Name: z.string(), Policy: z.object({ IsDisabled: z.boolean().optional() }).loose().optional() }).loose();
+const userSchema = z.object({ Id: z.string().min(1), Name: z.string(), Policy: z.object({ IsDisabled: z.boolean().optional(), IsAdministrator: z.boolean().optional() }).loose().optional() }).loose();
 const itemSchema = z.object({
   Id: z.string().min(1),
   Type: z.string().optional(),
@@ -80,7 +80,7 @@ export class JellyfinClient {
   async users(): Promise<JellyfinUser[]> {
     const parsed = z.array(userSchema).max(10000).safeParse((await this.get("/Users")).data);
     if (!parsed.success) throw new WatchSyncError("Jellyfin returned an unsupported user list.");
-    return parsed.data.map((user) => ({ id: user.Id, name: user.Name, disabled: user.Policy?.IsDisabled === true }));
+    return parsed.data.map((user) => ({ id: user.Id, name: user.Name, disabled: user.Policy?.IsDisabled === true, administrator: user.Policy?.IsAdministrator === true }));
   }
 
   // One page of a user's movies and episodes with their watch state. minDateLastSavedForUser limits it to

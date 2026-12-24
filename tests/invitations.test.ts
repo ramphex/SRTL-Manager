@@ -2,12 +2,13 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp, redactJoinCode, type AppContext } from "../src/server/app";
 import * as schema from "../src/server/db/schema";
 import { JobRunner, JobWorker } from "../src/server/jobs/jobRunner";
 import { hashMatches, isCodeShaped, newInviteCode, secretHash } from "../src/server/lib/invitations/codes";
-import { joinedUsersDueForRemoval, removalRetryMs, startInviteExpiryIfDue } from "../src/server/lib/invitations/invitations";
+import { joiningRef, joinStaleMs, markInterruptedJoins } from "../src/server/lib/invitations/failedJoins";
+import { joinedUsersDueForRemoval, pendingSignInsPerInvite, removalRetryMs, startInviteExpiryIfDue } from "../src/server/lib/invitations/invitations";
 import { addMediaServer, testMediaServer } from "../src/server/lib/mediaServers";
 import { markOnboardingCompleteForExistingInstall } from "../src/server/lib/onboarding";
 import { plexEndpoints } from "../src/server/lib/plexClient";
@@ -485,6 +486,306 @@ describe("removing access", () => {
     expect(after.accounts.every((account) => account.state === "removed")).toBe(true);
     // Nothing was done to the Jellyfin account SRTL no longer knows the id of.
     expect(harness.fakes.jellyfinUser("casey_11")!.policy.IsDisabled).toBe(false);
+  });
+});
+
+describe("a join that fails part way", () => {
+  const noJobs = { startInviteExpiry: async () => 0 };
+  const worker = (harness: Harness, afterMs = 0) => startInviteExpiryIfDue(harness.app.database.db, noJobs, new Date(Date.now() + afterMs));
+  const plexShares = (harness: Harness) => `/plextv/api/servers/${harness.fakes.machine}/shared_servers`;
+  const joinPlex = async (harness: Harness, code: string) => pub(harness, "/api/join", { code, plexTicket: await plexSignIn(harness, code) });
+
+  it("removes a Jellyfin account whose creation was never confirmed", async () => {
+    const harness = await setup();
+    const created = await invite(harness);
+    harness.fakes.losingReply.add("POST /jf/Users/New");
+    expect((await joinJellyfin(harness, created.code)).statusCode).toBe(502);
+    expect(harness.fakes.jellyfinUsers.map((user) => user.name)).toEqual(["admin"]);
+    const state = await adminState(harness);
+    expect(state.users).toEqual([]);
+    expect(state.invites[0]!.uses).toBe(0);
+    harness.fakes.losingReply.clear();
+    expect((await joinJellyfin(harness, created.code)).statusCode).toBe(200);
+  });
+
+  it("lists an account it cannot delete, takes its access away, and deletes it later", async () => {
+    const harness = await setup();
+    const created = await invite(harness);
+    harness.fakes.failing.add("DELETE /jf/Users/jf-2").add("POST /jf/Users/jf-2/Policy");
+    expect((await joinJellyfin(harness, created.code)).statusCode).toBe(502);
+    expect(harness.fakes.jellyfinUser("casey_11")!.policy.EnableAllFolders).toBe(true);
+    const listed = await adminState(harness);
+    expect(listed.invites[0]!.uses).toBe(0);
+    expect(listed.users).toEqual([expect.objectContaining({ name: "casey_11", joinFailed: true, removedAt: null, accounts: [expect.objectContaining({ username: "casey_11", state: "remove_failed", error: expect.stringContaining("Jellyfin") })] })]);
+    // The person cannot start over on top of it, and the server cannot be forgotten with it still there.
+    expect((await joinJellyfin(harness, created.code)).json().error).toBe("Your last try is still being cleaned up. Try again in a few minutes.");
+    expect((await adminState(harness)).invites[0]!.uses).toBe(0);
+
+    harness.fakes.failing.delete("POST /jf/Users/jf-2/Policy");
+    await worker(harness, 10_000);
+    expect(harness.fakes.jellyfinUser("casey_11")!.policy.IsDisabled).not.toBe(true);
+    await worker(harness, 60_000);
+    expect(harness.fakes.jellyfinUser("casey_11")!.policy).toMatchObject({ IsDisabled: true, EnableAllFolders: false, EnabledFolders: [] });
+    expect((await adminState(harness)).users).toHaveLength(1);
+
+    harness.fakes.failing.clear();
+    await worker(harness, 120_000);
+    expect(harness.fakes.jellyfinUser("casey_11")).toBeUndefined();
+    expect((await adminState(harness)).users).toEqual([]);
+    expect((await joinJellyfin(harness, created.code)).statusCode).toBe(200);
+  });
+
+  it("can be finished off with Remove access", async () => {
+    const harness = await setup();
+    const created = await invite(harness);
+    harness.fakes.failing.add("DELETE /jf/Users/jf-2").add("POST /jf/Users/jf-2/Policy");
+    await joinJellyfin(harness, created.code);
+    const [user] = (await adminState(harness)).users;
+    const refused = await admin(harness, "POST", `/api/invites/users/${user!.id}/remove-access`, {});
+    expect(refused.json().outcome.failed).toHaveLength(1);
+    harness.fakes.failing.clear();
+    const removed = await admin(harness, "POST", `/api/invites/users/${user!.id}/remove-access`, {});
+    expect(removed.json()).toMatchObject({ outcome: { failed: [], removed: 1 }, state: { users: [] } });
+    expect(harness.fakes.jellyfinUser("casey_11")).toBeUndefined();
+    expect(removed.json<{ state: InvitationsState }>().state.invites[0]!.status).toBe("active");
+  });
+
+  it("takes back a Plex share whose creation was never confirmed", async () => {
+    const harness = await setup();
+    const created = await invite(harness, { grants: [{ serverId: harness.plexId, libraryIds: ["1"] }] });
+    harness.fakes.losingReply.add(`POST ${plexShares(harness)}`);
+    expect((await joinPlex(harness, created.code)).statusCode).toBe(502);
+    expect(harness.fakes.shares).toEqual([]);
+    const state = await adminState(harness);
+    expect(state.users).toEqual([]);
+    expect(state.invites[0]!.uses).toBe(0);
+  });
+
+  it("looks again for a Plex share that turns up after the join was given up on", async () => {
+    const harness = await setup();
+    const created = await invite(harness, { grants: [{ serverId: harness.plexId, libraryIds: ["1"] }] });
+    harness.fakes.losingReply.add(`POST ${plexShares(harness)}`);
+    const push = harness.fakes.shares.push.bind(harness.fakes.shares);
+    let late: (typeof harness.fakes.shares)[number] | undefined;
+    harness.fakes.shares.push = (share) => { late = share; return 0; };
+    expect((await joinPlex(harness, created.code)).statusCode).toBe(502);
+    harness.fakes.shares.push = push;
+    harness.fakes.shares.push(late!);
+    expect((await adminState(harness)).users).toEqual([expect.objectContaining({ joinFailed: true })]);
+    await worker(harness, 60_000);
+    expect(harness.fakes.shares).toEqual([]);
+    expect((await adminState(harness)).users).toEqual([]);
+  });
+
+  it("never deletes an account someone else made with the same name", async () => {
+    const harness = await setup();
+    const created = await invite(harness);
+    const db = harness.app.database.db;
+    // The name was free when it was checked and taken by the time Jellyfin was asked to create it.
+    const check = await import("../src/server/lib/invitations/providers");
+    const free = vi.spyOn(check.inviteProviders.jellyfin, "check").mockResolvedValue(undefined);
+    harness.fakes.jellyfinUsers.push({ id: "jf-owners", name: "Casey_11", password: "x", policy: { IsAdministrator: false, IsDisabled: false, AuthenticationProviderId: "Default", PasswordResetProviderId: "Default" } });
+    try {
+      expect((await joinJellyfin(harness, created.code)).json().error).toBe("That username is taken. Choose another.");
+    } finally {
+      free.mockRestore();
+    }
+    expect(harness.fakes.jellyfinUser("Casey_11")!.policy.IsDisabled).toBe(false);
+    expect(await db.select().from(schema.inviteUsers)).toEqual([]);
+
+    // An administrator, or an account another person joined with, is never the one a lost join made.
+    await db.insert(schema.inviteUsers).values({ inviteId: created.id, name: "admin", joinedAt: new Date(Date.now() - joinStaleMs - 1000).toISOString() });
+    const [interrupted] = await db.select().from(schema.inviteUsers);
+    await db.insert(schema.inviteUserAccounts).values({ userId: interrupted!.id, serverId: harness.jellyfinId, kind: "jellyfin", username: "admin", libraryIds: "[]", state: "pending", pendingRef: joiningRef });
+    await worker(harness);
+    await worker(harness, 60_000);
+    expect(harness.fakes.jellyfinUser("admin")!.policy.IsDisabled).toBe(false);
+    expect((await adminState(harness)).users).toEqual([]);
+  });
+
+  /** The state a crash leaves: the join is written down, and the servers may or may not have been asked. */
+  async function interruptedJoin(harness: Harness, inviteId: number, account: { serverId: string; kind: string; externalId?: string; username: string }, ageMs: number) {
+    const db = harness.app.database.db;
+    await db.update(schema.invites).set({ uses: 1 }).where(eq(schema.invites.id, inviteId));
+    const [user] = await db.insert(schema.inviteUsers).values({ inviteId, name: account.username, joinedAt: new Date(Date.now() - ageMs).toISOString() }).returning();
+    await db.insert(schema.inviteUserAccounts).values({ userId: user!.id, libraryIds: "[]", state: "pending", pendingRef: joiningRef, ...account });
+    return user!.id;
+  }
+
+  it("undoes a join that SRTL was stopped in the middle of", async () => {
+    const harness = await setup();
+    const created = await invite(harness);
+    harness.fakes.jellyfinUsers.push({ id: "jf-2", name: "casey_11", password: "x", policy: { EnableAllFolders: true, IsDisabled: false, AuthenticationProviderId: "Default", PasswordResetProviderId: "Default" } });
+    const userId = await interruptedJoin(harness, created.id, { serverId: harness.jellyfinId, kind: "jellyfin", externalId: "jf-2", username: "casey_11" }, 1000);
+    // While it could still be running it is left alone, is not listed, and cannot be removed.
+    await worker(harness);
+    expect(harness.fakes.jellyfinUser("casey_11")).toBeDefined();
+    expect((await adminState(harness)).users).toEqual([]);
+    expect((await admin(harness, "POST", `/api/invites/users/${userId}/remove-access`, {})).statusCode).toBe(409);
+    // Starting again says it is not.
+    expect(await markInterruptedJoins(harness.app.database.db)).toBe(1);
+    expect((await adminState(harness)).invites[0]!.uses).toBe(0);
+    await worker(harness);
+    expect(harness.fakes.jellyfinUser("casey_11")).toBeUndefined();
+    expect((await adminState(harness)).users).toEqual([]);
+    expect((await adminState(harness)).invites[0]!.uses).toBe(0);
+  });
+
+  it("turns off, rather than deletes, an account it only knows by name after an interruption", async () => {
+    const harness = await setup();
+    const created = await invite(harness);
+    harness.fakes.jellyfinUsers.push({ id: "jf-2", name: "casey_11", password: "x", policy: { EnableAllFolders: true, IsDisabled: false, AuthenticationProviderId: "Default", PasswordResetProviderId: "Default" } });
+    await interruptedJoin(harness, created.id, { serverId: harness.jellyfinId, kind: "jellyfin", username: "casey_11" }, joinStaleMs + 1000);
+    await worker(harness);
+    expect(harness.fakes.jellyfinUser("casey_11")!.policy).toMatchObject({ IsDisabled: true, EnableAllFolders: false });
+    const [user] = (await adminState(harness)).users;
+    expect(user).toMatchObject({ joinFailed: false, removedAt: expect.any(String), accounts: [{ state: "removed", error: "This join did not finish. SRTL found an account with this name afterwards and disabled it." }] });
+  });
+
+  it("undoes everything when the database refuses the finished join", async () => {
+    const harness = await setup();
+    const created = await invite(harness, { grants: [{ serverId: harness.plexId, libraryIds: ["1"] }, { serverId: harness.jellyfinId, libraryIds: ["lib-movies"] }] });
+    const ticket = await plexSignIn(harness, created.code);
+    await harness.app.database.pool.query(`create function refuse_active() returns trigger language plpgsql as $$ begin if new.state = 'active' then raise exception 'refused'; end if; return new; end $$`);
+    await harness.app.database.pool.query("create trigger refuse_active before insert or update on invite_user_accounts for each row execute function refuse_active()");
+    expect((await joinJellyfin(harness, created.code, "casey_11", { plexTicket: ticket })).statusCode).toBe(502);
+    expect(harness.fakes.jellyfinUser("casey_11")).toBeUndefined();
+    expect(harness.fakes.shares).toEqual([]);
+    expect(await adminState(harness)).toMatchObject({ users: [], invites: [{ uses: 0 }] });
+  });
+
+  it("does not take a plex.tv web page for proof that a share is gone", async () => {
+    const harness = await setup();
+    const created = await invite(harness, { grants: [{ serverId: harness.plexId, libraryIds: ["1"] }] });
+    expect((await joinPlex(harness, created.code)).statusCode).toBe(200);
+    const [user] = (await adminState(harness)).users;
+    harness.fakes.maintenance.add(`GET ${plexShares(harness)}`);
+    const response = await admin(harness, "POST", `/api/invites/users/${user!.id}/remove-access`, {});
+    expect(response.json().outcome.failed).toHaveLength(1);
+    expect(response.json<{ state: InvitationsState }>().state.users[0]!.removedAt).toBeNull();
+    expect(harness.fakes.shares).toHaveLength(1);
+  });
+
+  it("lets one of two people joining at once have a username", async () => {
+    const harness = await setup();
+    const first = await invite(harness);
+    const second = await invite(harness);
+    const results = await Promise.all([joinJellyfin(harness, first.code, "casey_11"), joinJellyfin(harness, second.code, "Casey_11")]);
+    expect(results.map((result) => result.statusCode).sort()).toEqual([200, 409]);
+    expect(harness.fakes.jellyfinUsers).toHaveLength(2);
+    expect((await adminState(harness)).users).toHaveLength(1);
+  });
+});
+
+describe("coming back after access ended", () => {
+  const plexGrant = (harness: Harness) => ({ grants: [{ serverId: harness.plexId, libraryIds: ["1"] }] });
+
+  it.each(["removed", "expired"] as const)("refuses a Plex account that was %s on the same link, and takes it on a new one", async (how) => {
+    const harness = await setup();
+    const db = harness.app.database.db;
+    const created = await invite(harness, { ...plexGrant(harness), accountDays: 1 });
+    const join = async (code: string) => pub(harness, "/api/join", { code, plexTicket: await plexSignIn(harness, code) });
+    expect((await join(created.code)).statusCode).toBe(200);
+    const [user] = (await adminState(harness)).users;
+    if (how === "removed") await admin(harness, "POST", `/api/invites/users/${user!.id}/remove-access`, {});
+    else {
+      await db.update(schema.inviteUsers).set({ expiresAt: new Date(Date.now() - 1000).toISOString() });
+      await startInviteExpiryIfDue(db, new JobRunner(db));
+      expect(await new JobWorker(db, { workerId: "invite-test", logger: quietLogger }).runOnce()).toBe(true);
+    }
+    expect(harness.fakes.shares).toEqual([]);
+    const again = await join(created.code);
+    expect(again.statusCode).toBe(409);
+    expect(again.json().error).toBe("Your access through this link has ended. Ask for a new invite.");
+    expect(harness.fakes.shares).toEqual([]);
+    // Someone else can still use the link, and a new one lets the same person in.
+    expect((await adminState(harness)).invites[0]).toMatchObject({ status: "active", uses: 1 });
+    expect((await join((await invite(harness, plexGrant(harness))).code)).statusCode).toBe(200);
+  });
+
+  it("stops a link for Jellyfin alone, where a new username would let them back in", async () => {
+    const harness = await setup();
+    const created = await invite(harness);
+    const other = await invite(harness);
+    expect((await joinJellyfin(harness, created.code)).statusCode).toBe(200);
+    const [user] = (await adminState(harness)).users;
+    await admin(harness, "POST", `/api/invites/users/${user!.id}/remove-access`, {});
+    const state = await adminState(harness);
+    expect(state.invites.find((entry) => entry.id === created.id)).toMatchObject({ status: "revoked" });
+    expect(state.invites.find((entry) => entry.id === other.id)).toMatchObject({ status: "active" });
+    expect((await joinJellyfin(harness, created.code, "somebody_else")).statusCode).toBe(404);
+    expect((await joinJellyfin(harness, other.code, "somebody_else")).statusCode).toBe(200);
+  });
+});
+
+describe("accounts that made invites", () => {
+  async function moderator(harness: Harness, username = "helper_01") {
+    const temporary = "temporary-password-1";
+    const id = (await admin(harness, "POST", "/api/accounts", { username, role: "moderator", temporaryPassword: temporary })).json<{ id: number }>().id;
+    await harness.app.database.db.update(schema.adminUsers).set({ mustChangePassword: false }).where(eq(schema.adminUsers.id, id));
+    const login = await pub(harness, "/api/auth/login", { username, password: temporary });
+    return { id, temporary, harness: { ...harness, cookie: String(login.headers["set-cookie"]).split(";")[0]! } };
+  }
+
+  it.each(["disable", "delete"] as const)("stops the links of an account on %s, and no others", async (action) => {
+    const harness = await setup();
+    const helper = await moderator(harness);
+    const owners = await invite(harness);
+    const helpers = await invite(helper.harness, { grants: [{ serverId: harness.plexId, libraryIds: ["1"] }] });
+    expect((await pub(harness, "/api/join/plex", { code: helpers.code })).statusCode).toBe(200);
+    const done = action === "disable" ? await admin(harness, "POST", `/api/accounts/${helper.id}/disable`, {}) : await admin(harness, "DELETE", `/api/accounts/${helper.id}`);
+    expect(done.statusCode).toBe(200);
+    expect((await pub(harness, "/api/join/invite", { code: helpers.code })).statusCode).toBe(404);
+    expect((await pub(harness, "/api/join/invite", { code: owners.code })).statusCode).toBe(200);
+    expect((await adminState(harness)).invites.find((entry) => entry.id === helpers.id)).toMatchObject({ status: "revoked" });
+    expect(await harness.app.database.db.select().from(schema.invitePlexSignIns)).toEqual([]);
+    if (action === "disable") {
+      await admin(harness, "POST", `/api/accounts/${helper.id}/enable`, {});
+      expect((await pub(harness, "/api/join/invite", { code: helpers.code })).statusCode).toBe(404);
+    }
+  });
+
+  it("follows an account that changes its username", async () => {
+    const harness = await setup();
+    const helper = await moderator(harness);
+    const helpers = await invite(helper.harness);
+    expect((await admin(helper.harness, "PUT", "/api/auth/user", { username: "renamed_02", currentPassword: helper.temporary })).statusCode).toBe(200);
+    await admin(harness, "POST", `/api/accounts/${helper.id}/disable`, {});
+    expect((await pub(harness, "/api/join/invite", { code: helpers.code })).statusCode).toBe(404);
+  });
+
+});
+
+describe("Plex sign-ins nobody finishes", () => {
+  it("are forgotten by the worker, with the token and email they hold", async () => {
+    const harness = await setup();
+    const db = harness.app.database.db;
+    const created = await invite(harness, { grants: [{ serverId: harness.plexId, libraryIds: ["1"] }] });
+    await plexSignIn(harness, created.code);
+    const [approved] = await db.select().from(schema.invitePlexSignIns);
+    expect(approved!.accountToken).toMatch(/^enc:/);
+    expect(Date.parse(approved!.expiresAt) - Date.now()).toBeLessThanOrEqual(15 * 60_000);
+    await startInviteExpiryIfDue(db, { startInviteExpiry: async () => 0 });
+    expect(await db.select().from(schema.invitePlexSignIns)).toHaveLength(1);
+    await startInviteExpiryIfDue(db, { startInviteExpiry: async () => 0 }, new Date(Date.now() + 16 * 60_000));
+    expect(await db.select().from(schema.invitePlexSignIns)).toEqual([]);
+  });
+
+  it("make room for the next person instead of blocking the link", async () => {
+    const harness = await setup();
+    const db = harness.app.database.db;
+    const created = await invite(harness, { grants: [{ serverId: harness.plexId, libraryIds: ["1"] }] });
+    const ticket = await plexSignIn(harness, created.code);
+    const later = new Date(Date.now() + 20 * 60_000).toISOString();
+    await db.insert(schema.invitePlexSignIns).values(Array.from({ length: pendingSignInsPerInvite }, (_entry, index) => ({
+      ticketHash: `abandoned-${index}`, inviteId: created.id, pinId: 10_000 + index, expiresAt: later, createdAt: new Date(Date.now() - (pendingSignInsPerInvite - index) * 1000).toISOString()
+    })));
+    expect((await pub(harness, "/api/join/plex", { code: created.code })).statusCode).toBe(200);
+    const kept = await db.select().from(schema.invitePlexSignIns);
+    expect(kept).toHaveLength(pendingSignInsPerInvite + 1);
+    expect(kept.some((row) => row.ticketHash === "abandoned-0")).toBe(false);
+    // The one that was approved is still good.
+    expect((await pub(harness, "/api/join", { code: created.code, plexTicket: ticket })).statusCode).toBe(200);
   });
 });
 

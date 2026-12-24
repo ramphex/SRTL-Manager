@@ -72,7 +72,7 @@ export function registerAccountRoutes(app: FastifyInstance, db: Db, options: Acc
         await recordActionAudit(db, request, {
           action: disabled ? "account.disable" : "account.enable",
           summary: `${disabled ? "Disabled" : "Enabled"} "${change.username}"`,
-          targets: { targetId: id, target: change.username, sessionsEnded: change.sessionsEnded }
+          targets: { targetId: id, target: change.username, sessionsEnded: change.sessionsEnded, ...(change.invitesRevoked ? { invitesRevoked: change.invitesRevoked } : {}) }
         });
       }
       return { ok: true };
@@ -85,7 +85,7 @@ export function registerAccountRoutes(app: FastifyInstance, db: Db, options: Acc
     await recordActionAudit(db, request, {
       action: "account.delete",
       summary: `Deleted ${change.from} account "${change.username}"`,
-      targets: { targetId: id, target: change.username, role: change.from, sessionsEnded: change.sessionsEnded }
+      targets: { targetId: id, target: change.username, role: change.from, sessionsEnded: change.sessionsEnded, ...(change.invitesRevoked ? { invitesRevoked: change.invitesRevoked } : {}) }
     });
     return { ok: true };
   });

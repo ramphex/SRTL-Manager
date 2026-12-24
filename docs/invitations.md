@@ -37,6 +37,8 @@ Open **Invites > New invite** and choose:
 
 SRTL shows the link once the invite is created, and **Copy link** in the Invites list copies it again. **Revoke** stops a link at once; people who already joined keep their access.
 
+Disabling or deleting an SRTL account revokes the links it made. Enabling the account again does not bring them back. People who joined with them keep their access.
+
 A link that is wrong, expired, used up or revoked gets the same "This invite link is not valid." answer, so the page never tells a visitor which links exist.
 
 ## What the person sees
@@ -51,6 +53,8 @@ When they join, SRTL:
 1. Creates the Jellyfin user with access to only the invited libraries. The user is not an administrator and is hidden from the Jellyfin sign-in screen, so they type their username.
 2. Shares the invited Plex libraries with their Plex account and accepts the share for them. If accepting does not work, the page asks them to accept the invite in Plex.
 3. If either step fails, undoes what it already did and gives the use back to the link.
+
+If a server cannot be reached to undo its part, or SRTL is stopped in the middle of a join, the person is listed under **Joined people** as **Join failed** and SRTL keeps trying: every minute for the first hour, then every 10 minutes. The entry goes away once nothing is left. **Remove access** tries at once. A Jellyfin account SRTL can only recognise by its name afterwards is disabled, not deleted.
 
 The page then shows **You're in** and your Get started text.
 
@@ -81,6 +85,8 @@ Install the app on your TV or phone, then sign in with the account you just made
 - **Plex:** removes this server's share from their account. Your Plex friendship with them and any other server you share are left alone.
 
 When an account lifetime runs out, the worker removes access the same way. It looks every minute, and when someone is due it starts an **Invite access check** job, listed in Jobs. The check keeps running even with `SRTL_INVITES` off, so turning the feature off never lengthens anyone's access. If removal fails on a server (it was offline, for example), the person is shown with **Removal failed** and SRTL tries again an hour later.
+
+Someone whose access was removed or ran out cannot join again through the same link. A new invite lets them back in. SRTL recognises a returning Plex account, but anyone can pick a new Jellyfin username. So when a link gives access to Jellyfin alone, removing someone who joined with it, or their access running out, also revokes that link.
 
 A media server that invites or joined accounts still use cannot be removed from Settings > Media servers. Revoke those invites and remove that access first.
 
@@ -114,7 +120,8 @@ Each server type an invite can grant is a provider in `src/server/lib/invitation
 
 - `libraries`: what the invite form lists.
 - `check`: refuses a join early, before anything is created anywhere.
-- `grant`: gives access, and `rollback` takes it back when a later server in the same join fails.
+- `grant`: gives access. It reports when it is about to send the request that creates something, and what was created, so SRTL knows what a failed join may have left.
+- `undo`: takes back what a failed join made, or may have made. It can run long after the join, so it must never touch an account the join did not make.
 - `remove`: ends access, or withdraws a sign-up invite nobody used.
 - `resolvePending` (optional, not used by Plex or Jellyfin): for a server where people create their own account. `grant` then returns no account id, a reference to the server's own sign-up invite and a link, and the join page shows **Finish signing up**. SRTL keeps that account as pending, with no id. Calling `resolvePending` from the invite access check, to fill in who signed up, comes with the first provider that needs it.
 

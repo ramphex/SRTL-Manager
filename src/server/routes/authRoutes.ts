@@ -26,6 +26,7 @@ import { AppError } from "../errors";
 import * as schema from "../db/schema";
 import { markOnboardingAccountCreated } from "../lib/onboarding";
 import { ConcurrencyGate, LoginThrottle } from "../loginThrottle";
+import { renameInviteCreator } from "../lib/invitations/ownInvites";
 import type { PasswordPrompt } from "../passwordPrompt";
 import { listSecurityEvents, recordSecurityEvent } from "../securityEvents";
 import { sessionClient, type SessionAccess } from "../sessionAccess";
@@ -255,6 +256,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: Db, options: AuthRo
       const current = await first(transaction.select().from(schema.adminUsers).where(eq(schema.adminUsers.id, user.id)).for("update").limit(1));
       if (!current || current.disabledAt || current.mustChangePassword !== user.mustChangePassword || (body.newPassword && current.passwordHash !== user.passwordHash)) return null;
       await transaction.update(schema.adminUsers).set(values).where(eq(schema.adminUsers.id, user.id));
+      await renameInviteCreator(transaction, user.username, username);
       if (body.newPassword) {
         // A new password signs out every session, including other devices.
         const revoked = await revokeAllUserSessions(transaction, user.id);

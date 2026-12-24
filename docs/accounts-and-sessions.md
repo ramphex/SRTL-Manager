@@ -65,7 +65,7 @@ The server enforces this on every request. Controls a role cannot use are also h
 
 - **Adding an account** sets a temporary password, typed or generated, which you share with the person privately. The usual password rule applies. The temporary password opens nothing except the screen that replaces it, at first sign-in.
 - **Who you can manage.** The owner manages admins and moderators. Admins manage moderators. Nobody can change their own role or manage an account at or above their own level, apart from the owner managing admins.
-- **Disable** blocks sign-in and ends the person's sessions, and **Enable** lets them back in. **Delete** removes the account for good; what it did stays in the logs.
+- **Disable** blocks sign-in, ends the person's sessions and revokes the [invite links](invitations.md) they made. **Enable** lets them back in, but does not bring the links back. **Delete** does the same and removes the account for good; what it did stays in the logs.
 - **Reset password** sets a new temporary password and ends the person's sessions.
 - **Changing a role** applies to the person's next request, with no need to sign in again. A Now Playing stream they have open closes and reconnects with the new role.
 - **Your own password** is under **Settings > User settings**, on every role. Display preferences there are your own too.

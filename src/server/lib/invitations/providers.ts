@@ -44,6 +44,30 @@ export interface StoredAccount {
   pendingRef: string | null;
 }
 
+/** What `grant` reports as it goes, so a join that stops half way is undone knowing what it had asked for. */
+export interface GrantProgress {
+  /** Called right before the request that gives access. Nothing before it leaves anything on the server. */
+  sending(): void;
+  /** Called as soon as the server has said it made the account or share, before anything else is set on it. */
+  created(externalId: string): Promise<void>;
+}
+
+/** What a failed join asked for. Without an id, SRTL never heard whether the server made it. */
+export interface UnfinishedAccount {
+  externalId: string | null;
+  username: string | null;
+}
+
+export interface UndoOptions {
+  /** The join failed a moment ago, so an account with its name is the one it asked for. */
+  justFailed: boolean;
+  /** Ids on this server that belong to other people who joined. */
+  others: ReadonlySet<string>;
+}
+
+/** "absent": nothing was there. "disabled": the id of an account kept, without access, because it may be someone else's. */
+export type UndoOutcome = "undone" | "absent" | { disabled: string };
+
 export interface ProviderContext {
   server: MediaServerRecord;
   clientIdentifier: string;
@@ -57,9 +81,9 @@ export interface InviteProvider {
   libraries(context: ProviderContext): Promise<InviteLibrary[]>;
   /** Refuses early, before anything is created anywhere. */
   check(context: ProviderContext, identity: JoinIdentity): Promise<void>;
-  grant(context: ProviderContext, libraryIds: string[], identity: JoinIdentity): Promise<GrantedAccount>;
-  /** Takes back a grant made earlier in the same join, after a later step failed. */
-  rollback(context: ProviderContext, account: GrantedAccount): Promise<void>;
+  grant(context: ProviderContext, libraryIds: string[], identity: JoinIdentity, progress: GrantProgress): Promise<GrantedAccount>;
+  /** Takes back whatever a join that did not finish left on this server. Throws when it cannot tell or cannot do it. */
+  undo(context: ProviderContext, account: UnfinishedAccount, options: UndoOptions): Promise<UndoOutcome>;
   /**
    * Ends the account's access, or withdraws a sign-up invite nobody used yet. "gone" when the server no longer has
    * the account, share or invite at all.
@@ -78,6 +102,13 @@ function jellyfin(context: ProviderContext): JellyfinClient {
   return new JellyfinClient(context.server.url, context.server.token, context.clientIdentifier);
 }
 
+/** Turns an account off and takes every library from it. Its policy is changed, never replaced, as Jellyfin needs it whole. */
+async function restrictJellyfinUser(client: JellyfinClient, id: string): Promise<void> {
+  await client.setUserPolicy(id, { ...await client.userPolicy(id), IsDisabled: true, EnableAllFolders: false, EnabledFolders: [] });
+}
+
+const isGone = (error: unknown) => error instanceof WatchSyncError && error.httpStatus === 404;
+
 const jellyfinProvider: InviteProvider = {
   async libraries(context) {
     return jellyfin(context).libraries();
@@ -87,11 +118,12 @@ const jellyfinProvider: InviteProvider = {
     const wanted = identity.jellyfin.username.toLowerCase();
     if ((await jellyfin(context).users()).some((user) => user.name.toLowerCase() === wanted)) throw new JoinRefused("That username is taken. Choose another.", 409);
   },
-  async grant(context, libraryIds, identity) {
+  async grant(context, libraryIds, identity, progress) {
     const input = identity.jellyfin;
     if (!input) throw new JoinRefused("Choose a username and password.");
     const client = jellyfin(context);
     let created: { id: string; policy: Record<string, unknown> | null };
+    progress.sending();
     try {
       created = await client.createUser(input.username, input.password);
     } catch (error) {
@@ -99,18 +131,35 @@ const jellyfinProvider: InviteProvider = {
       if (error instanceof WatchSyncError && error.httpStatus === 400) throw new JoinRefused("That username is taken. Choose another.", 409);
       throw error;
     }
-    try {
-      const policy = created.policy ?? await client.userPolicy(created.id);
-      await client.setUserPolicy(created.id, { ...policy, IsAdministrator: false, IsDisabled: false, IsHidden: true, EnableAllFolders: false, EnabledFolders: libraryIds });
-    } catch (error) {
-      // An account without its library limits must not stay behind.
-      await client.deleteUser(created.id).catch(() => undefined);
-      throw error;
-    }
+    // Until its library limits are set, the account can open everything. If that fails, the join does, and undoes it.
+    await progress.created(created.id);
+    const policy = created.policy ?? await client.userPolicy(created.id);
+    await client.setUserPolicy(created.id, { ...policy, IsAdministrator: false, IsDisabled: false, IsHidden: true, EnableAllFolders: false, EnabledFolders: libraryIds });
     return { externalId: created.id, username: input.username, pending: false };
   },
-  async rollback(context, account) {
-    if (account.externalId) await jellyfin(context).deleteUser(account.externalId);
+  async undo(context, { externalId, username }, { justFailed, others }) {
+    const client = jellyfin(context);
+    let id = externalId;
+    if (!id) {
+      const wanted = username?.toLowerCase();
+      const found = (await client.users()).find((user) => user.name.toLowerCase() === wanted);
+      if (!found || found.administrator || others.has(found.id)) return "absent";
+      if (!justFailed) {
+        // Someone may have made an account with this name since, so this one is turned off rather than deleted.
+        await restrictJellyfinUser(client, found.id);
+        return { disabled: found.id };
+      }
+      id = found.id;
+    }
+    try {
+      await client.deleteUser(id);
+    } catch (error) {
+      if (isGone(error)) return "undone";
+      // It cannot be deleted now, but it need not keep access until it can.
+      await restrictJellyfinUser(client, id).catch(() => undefined);
+      throw error;
+    }
+    return "undone";
   },
   async remove(context, { externalId }) {
     if (!externalId) return "gone";
@@ -119,7 +168,7 @@ const jellyfinProvider: InviteProvider = {
     try {
       policy = await client.userPolicy(externalId);
     } catch (error) {
-      if (error instanceof WatchSyncError && error.httpStatus === 404) return "gone";
+      if (isGone(error)) return "gone";
       throw error;
     }
     if (policy.IsDisabled !== true) await client.setUserPolicy(externalId, { ...policy, IsDisabled: true });
@@ -154,7 +203,7 @@ const plexProvider: InviteProvider = {
     if (context.server.accountId && plex.accountId === context.server.accountId) throw new JoinRefused("This Plex account owns the server already.", 409);
     if ((await sharesOf(context, plex.accountId)).length > 0) throw new JoinRefused("This Plex account already has access.", 409);
   },
-  async grant(context, libraryIds, identity) {
+  async grant(context, libraryIds, identity, progress) {
     const plex = identity.plex;
     if (!plex) throw new JoinRefused("Sign in with Plex first.");
     const owner = plexOwnerToken(context);
@@ -164,7 +213,9 @@ const plexProvider: InviteProvider = {
     const sections = await plexTv.serverSections(owner, machine);
     const sectionIds = libraryIds.map((key) => sections.find((section) => section.key === key)?.id);
     if (sectionIds.some((id) => !id)) throw new WatchSyncError("A library this invite shares is no longer on the Plex server.");
+    progress.sending();
     await plexTv.shareServer(owner, machine, plex.email || plex.username, sectionIds as string[]);
+    await progress.created(plex.accountId);
     // Accepting with the person's own sign-in saves them a trip to their email. If it fails, the invite waits in Plex.
     let pending: boolean;
     try {
@@ -177,13 +228,15 @@ const plexProvider: InviteProvider = {
     const serverAccessToken = await sharesOf(context, plex.accountId).then((shares) => shares.find((share) => share.accessToken)?.accessToken ?? null).catch(() => null);
     return { externalId: plex.accountId, username: plex.username, pending, serverAccessToken };
   },
-  async rollback(context, account) {
-    await plexProvider.remove(context, { externalId: account.externalId, pendingRef: null });
+  // The person had no share before the join, which refuses anyone who does, so any share there now is the join's.
+  async undo(context, { externalId }) {
+    return await plexProvider.remove(context, { externalId, pendingRef: null }) === "gone" ? "absent" : "undone";
   },
   async remove(context, { externalId }) {
     if (!externalId) return "gone";
-    const shares = (await sharesOf(context, externalId)).filter((share) => share.id);
+    const shares = await sharesOf(context, externalId);
     if (shares.length === 0) return "gone";
+    if (shares.some((share) => !share.id)) throw new WatchSyncError("plex.tv did not say which share to remove.");
     const plexTv = new PlexTvClient(context.clientIdentifier);
     const machine = await machineIdentifier(context);
     for (const share of shares) await plexTv.removeSharedServer(plexOwnerToken(context), machine, share.id!);
