@@ -148,15 +148,7 @@ export function validateManagedPaths(paths: PathsSettings): string[] {
   const configured = roots.filter(([, value]) => Boolean(value));
   for (let left = 0; left < configured.length; left += 1) {
     for (let right = left + 1; right < configured.length; right += 1) {
-      const leftPath = path.resolve(configured[left][1]);
-      const rightPath = path.resolve(configured[right][1]);
-      const leftRelative = path.relative(leftPath, rightPath);
-      const rightRelative = path.relative(rightPath, leftPath);
-      const overlaps =
-        leftRelative === "" ||
-        (!leftRelative.startsWith("..") && !path.isAbsolute(leftRelative)) ||
-        (!rightRelative.startsWith("..") && !path.isAbsolute(rightRelative));
-      if (overlaps) {
+      if (physicalPathOverlap(configured[left][1], configured[right][1])) {
         errors.push(`${configured[left][0]} and ${configured[right][0]} cannot use the same or overlapping path.`);
       }
     }
@@ -295,13 +287,7 @@ async function readTargetIdentity(targetPath: string): Promise<PathMigrationTarg
 }
 
 function physicalPathOverlap(left: string, right: string): boolean {
-  const leftRelative = path.relative(path.resolve(left), path.resolve(right));
-  const rightRelative = path.relative(path.resolve(right), path.resolve(left));
-  return (
-    leftRelative === "" ||
-    (!leftRelative.startsWith("..") && !path.isAbsolute(leftRelative)) ||
-    (!rightRelative.startsWith("..") && !path.isAbsolute(rightRelative))
-  );
+  return isPathInside(left, right) || isPathInside(right, left);
 }
 
 function inspectedPathErrors(identities: InspectedPaths): string[] {
@@ -866,7 +852,7 @@ export async function getPathConfigurationState(db: Db, environmentPaths: PathsS
 function isPathInside(root: string, candidate: string): boolean {
   if (!root || !candidate) return false;
   const relative = path.relative(path.resolve(root), path.resolve(candidate));
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
 function rebasePath(value: string, oldRoot: string, newRoot: string): string {
