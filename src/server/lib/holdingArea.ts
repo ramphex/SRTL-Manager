@@ -1,6 +1,7 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { assertExistingPathInside, withFilesystemTimeout } from "./filesystemSafety";
+import { assertExistingPathInside, sameEntry, withFilesystemTimeout } from "./filesystemSafety";
 import { holdingFolderName, isPathInside } from "./media";
 
 type Stats = import("node:fs").Stats;
@@ -120,11 +121,27 @@ export async function inspectHoldingEntry(root: string, target: string, label = 
   return lstatOrNull(target);
 }
 
+/**
+ * Renames an entry and confirms afterwards that the entry which was checked is the one that moved, and that it is
+ * where it should be. If not, a folder on the way was replaced meanwhile, and the move is undone.
+ */
+async function renameChecked(from: string, to: string, expected: Stats, description: string, confirmPlace: () => Promise<void>): Promise<void> {
+  await withFilesystemTimeout(fs.rename(from, to), description);
+  let problem: unknown = null;
+  const moved = await lstatOrNull(to).catch(() => null);
+  if (!moved || !sameEntry(expected, moved)) problem = refusal(`${from} was replaced while it was being moved; the move was undone`);
+  else await confirmPlace().catch((error: unknown) => { problem = error; });
+  if (problem === null) return;
+  if (!(await lstatOrNull(from).catch(() => expected))) await fs.rename(to, from).catch(() => undefined);
+  throw problem;
+}
+
 /** Moves a file or folder into the holding area. Refuses to replace anything already there. */
-export async function moveIntoHoldingArea(root: string, from: string, to: string): Promise<void> {
+export async function moveIntoHoldingArea(root: string, from: string, to: string, expected?: Stats): Promise<void> {
+  const before = expected ?? (await withFilesystemTimeout(fs.lstat(from), `Inspection of ${from}`));
   await prepareHoldingFolder(root, path.dirname(to));
   if (await lstatOrNull(to)) throw refusal(`Holding area: ${to} already exists; nothing was moved`, "EEXIST");
-  await withFilesystemTimeout(fs.rename(from, to), `Moving ${from} to the holding area`);
+  await renameChecked(from, to, before, `Moving ${from} to the holding area`, () => assertRealFolderChain(root, path.dirname(to), { ownedDepth: 2, label: "Holding area" }));
 }
 
 /** Removes empty folders in the holding area from `directory` up to the holding root, checking each before removing it. */
@@ -150,19 +167,55 @@ export async function removeEmptyHoldingFolders(root: string, directory: string)
   }
 }
 
+const deletingPrefix = ".srtl-deleting-";
+
 /**
- * Permanently deletes an entry in the holding area after checking the whole
- * path right before the delete. A symlink in the entry's own place is removed
- * as a link; nothing it points to is touched.
+ * Permanently deletes an entry in the holding area. It is first renamed to a name nothing else can know, and checked
+ * again there: had a folder on the way been replaced by a symlink, that name would not exist where it leads. A symlink
+ * in the entry's own place is removed as a link; nothing it points to is touched.
  */
 export async function deleteHoldingEntry(root: string, target: string, recursive: boolean): Promise<void> {
+  const parent = path.dirname(target);
   const stat = await inspectHoldingEntry(root, target);
-  if (!stat) return;
-  if (stat.isDirectory() && recursive) {
-    await fs.rm(target, { recursive: true, force: true });
-    return;
+  if (stat) {
+    if (stat.isDirectory() && !recursive) throw refusal(`Holding area: ${target} is a folder; nothing was deleted`);
+    const doomed = path.join(parent, `${deletingPrefix}${randomBytes(8).toString("hex")}`);
+    await renameChecked(target, doomed, stat, `Preparing to delete ${target}`, () => assertRealFolderChain(root, parent, { ownedDepth: 2, label: "Holding area" }));
+    try {
+      await deleteTree(root, doomed, stat);
+    } catch (error) {
+      // Under its own name again, it is found and tried next time, or can be restored.
+      if (!(await lstatOrNull(target).catch(() => stat))) await fs.rename(doomed, target).catch(() => undefined);
+      throw error;
+    }
   }
-  await fs.unlink(target).catch((error: unknown) => {
+  // What a worker that stopped halfway through a delete left behind.
+  const leftBehind = (await fs.readdir(parent).catch(() => [])).filter((name) => name.startsWith(deletingPrefix));
+  for (const name of leftBehind) {
+    const doomed = path.join(parent, name);
+    const left = await inspectHoldingEntry(root, doomed);
+    if (left) await deleteTree(root, doomed, left);
+  }
+}
+
+/** Deletes an entry one file at a time, checking the way to it and the entry itself right before each delete. */
+async function deleteTree(root: string, target: string, expected: Stats): Promise<void> {
+  if (expected.isDirectory()) {
+    const names = await withFilesystemTimeout(fs.readdir(target), `Reading ${target}`);
+    for (const name of names) {
+      const entry = path.join(target, name);
+      const stat = await lstatOrNull(entry);
+      if (stat) await deleteTree(root, entry, stat);
+    }
+  }
+  await assertRealFolderChain(root, path.dirname(target), { ownedDepth: 2, label: "Holding area" });
+  const current = await lstatOrNull(target);
+  if (!current) return;
+  // Emptying a folder changes its time and size, so only its kind and inode count.
+  if (expected.isDirectory() ? !current.isDirectory() || current.dev !== expected.dev : !sameEntry(expected, current)) {
+    throw refusal(`Holding area: ${target} was replaced while it was being deleted; it was left in place`);
+  }
+  await withFilesystemTimeout(expected.isDirectory() ? fs.rmdir(target) : fs.unlink(target), `Deleting ${target}`).catch((error: unknown) => {
     if (errorCode(error) !== "ENOENT") throw error;
   });
 }
@@ -178,6 +231,8 @@ export async function assertStillInside(root: string, target: string, kind: "fil
     throw new Error(kind === "file" ? `${label} is no longer a regular file; nothing was changed` : `${label} is no longer a folder; nothing was changed`);
   }
   await assertExistingPathInside(root, target, label);
+  // Resolving the path takes a moment on slow storage, so the entry is looked at once more.
+  if (!sameEntry(stat, await withFilesystemTimeout(fs.lstat(target), `Inspection of ${target}`))) throw new Error(`${label} was replaced while it was being checked; nothing was changed`);
   return stat;
 }
 
@@ -206,7 +261,7 @@ export async function moveOutOfHoldingArea(root: string, from: string, to: strin
     }
     if (await lstatOrNull(to)) throw refusal(`Something now exists at ${to}; nothing was restored`, "EEXIST");
   }
-  await withFilesystemTimeout(fs.rename(from, to), `Restoring ${to}`);
+  await renameChecked(from, to, held, `Restoring ${to}`, async () => void (await assertExistingPathInside(root, to, label)));
 }
 
 /**

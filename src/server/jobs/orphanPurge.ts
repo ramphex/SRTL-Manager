@@ -10,13 +10,14 @@ import { parseEpisodeNumbers } from "../lib/episodeNumbers";
 import { addIndirectLibraryLinks, extraLinkCovering, extraLinkTouchingFolder, extraSymlinkFolders, extraSymlinkRefusal, isLibraryLink, readExtraSymlinks, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
 import { assertExistingPathInside, assertPathParentInside, withFilesystemTimeout } from "../lib/filesystemSafety";
 import { openAndClose, openErrorCode, type OpenCheck } from "../lib/openCheck";
-import { assertStillInside, deleteHoldingEntry, inspectHoldingEntry, moveIntoHoldingArea, moveOutOfHoldingArea, removeEmptyHoldingFolders } from "../lib/holdingArea";
+import { assertStillInside, deleteHoldingEntry, ensureFolderInside, inspectHoldingEntry, moveIntoHoldingArea, moveOutOfHoldingArea, removeEmptyHoldingFolders } from "../lib/holdingArea";
 import { removeExpectedSymlink } from "./symlinkCleanup";
 import { holdingFolderName, isCoveredByPath, isMediaFile, isPathInside, pathAndAncestors } from "../lib/media";
 import { effectiveIntegrity } from "../lib/mediaIntegrity";
 import { buildTitleIndex, matchReleaseTitles, releaseKeyOf, releaseNameOf, type IndexedTitle, type TitleIndex } from "../lib/releaseTitles";
+import { jobErrorMessage } from "./jobErrors";
 import { linkDropWarning, openLinkDrops } from "../lib/linkDrops";
-import { assertStorageMounted } from "../lib/storageMounts";
+import { assertStorageMounted, StorageNotMountedError } from "../lib/storageMounts";
 import { completeSymlinkScanTimes, getInventoryScanTimestamps } from "../lib/scanner";
 import { unresolvedCopyReconciliation } from "./copyReconciliation";
 import { withResourceMutationGuard } from "./resourceMutationGuard";
@@ -779,7 +780,7 @@ async function confirmFileDeleteRounds(filePath: string, before: Pick<Stat, "siz
 async function moveOrRemove(root: string, from: string, to: string | null, expect?: (stat: Stat) => void): Promise<Stat> {
   const stat = await assertStillInside(root, from, "file", from);
   expect?.(stat);
-  if (to) await moveIntoHoldingArea(root, from, to);
+  if (to) await moveIntoHoldingArea(root, from, to, stat);
   else await withFilesystemTimeout(fs.unlink(from), `Deleting ${from}`);
   return stat;
 }
@@ -1080,9 +1081,9 @@ async function executeLeftoverFolderPurge(db: DbExecutor, operation: PurgeOperat
   let unreadable = 0;
   try {
     // The walks above take time, so the folder is checked again right before it is moved or deleted.
-    await assertStillInside(root, directory, "folder", "Leftover folder");
+    const folderStat = await assertStillInside(root, directory, "folder", "Leftover folder");
     if (heldPath) {
-      await moveIntoHoldingArea(root, directory, heldPath);
+      await moveIntoHoldingArea(root, directory, heldPath, folderStat);
     } else {
       for (;;) {
         const result = await deleteFolderFileByFile(directory, contents, fs, async (target, kind) => {
@@ -1185,7 +1186,7 @@ export async function executeOrphanPurgeOperation(db: DbExecutor, operation: Pur
       extras.push(...(await cleanFolderAfterPurge(root, stopAt, path.dirname(operation.filePath), null, extra).catch(() => [])));
       return stat;
     } catch (error) {
-      throw new Error(`Another copy appeared at this path after the delete, and ${again}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+      throw new Error(`Another copy appeared at this path after the delete, and ${again}: ${jobErrorMessage(error)}`, { cause: error });
     }
   });
   await db.update(schema.storageFiles).set({ missingSince: nowIso(), updatedAt: nowIso() }).where(eq(schema.storageFiles.id, operation.storageFileId));
@@ -1354,8 +1355,9 @@ async function restoreRemovedLinks(db: DbExecutor, symlinkDir: string, links: Re
     if (!symlinkDir || !isPathInside(symlinkDir, link.linkPath)) continue;
     const occupied = await fs.lstat(link.linkPath).then(() => true, () => false);
     if (occupied) continue;
-    await fs.mkdir(path.dirname(link.linkPath), { recursive: true });
+    // Checked before any folder is created, and again for each one that is.
     await assertPathParentInside(symlinkDir, link.linkPath, "Restored symlink");
+    await ensureFolderInside(symlinkDir, path.dirname(link.linkPath), "Restored symlink");
     await fs.symlink(link.targetPath, link.linkPath);
     await db.update(schema.mediaLinks).set({ missingSince: null, updatedAt: nowIso() }).where(eq(schema.mediaLinks.linkPath, link.linkPath));
   }
@@ -1373,12 +1375,23 @@ export async function restoreHeldOrphan(transaction: DbExecutor, paths: PathsSet
   if (!root || !isPathInside(holdRoot, operation.heldPath!) || !isPathInside(root, operation.filePath) || isPathInside(holdRoot, operation.filePath)) {
     throw new ConflictError(`Held file #${operationId} is outside its storage root.`);
   }
+  const removedLinks = parseRemovedLinks(operation.removedLinks).filter((link) => paths.symlinkDir && isPathInside(paths.symlinkDir, link.linkPath));
+  if (removedLinks.length > 0) {
+    // Before the file moves: its symlinks must be able to go back too.
+    const library = await withFilesystemTimeout(fs.readdir(paths.symlinkDir), "Library folder check").catch(() => []);
+    if (library.length === 0) throw new StorageNotMountedError("The library folder is empty or cannot be read; it may not be mounted. Nothing was changed.");
+    for (const link of removedLinks) {
+      await assertPathParentInside(paths.symlinkDir, link.linkPath, "Restored symlink").catch((error: unknown) => {
+        throw new ConflictError(`Held file #${operationId} could not be restored safely.`, { detail: jobErrorMessage(error) });
+      });
+    }
+  }
   try {
     // Checks the holding area folder by folder, creates the way back inside the root, and never replaces anything.
     await moveOutOfHoldingArea(root, operation.heldPath!, operation.filePath, `Held file #${operationId}`);
   } catch (error) {
     if (errorCode(error) === "EEXIST") throw new ConflictError(`A file now exists where held file #${operationId} came from; restore it manually.`, { detail: operation.filePath });
-    if (errorCode(error) === "EUNSAFEPATH") throw new ConflictError(`Held file #${operationId} could not be restored safely: ${error instanceof Error ? error.message : String(error)}`);
+    if (errorCode(error) === "EUNSAFEPATH") throw new ConflictError(`Held file #${operationId} could not be restored safely.`, { detail: jobErrorMessage(error) });
     throw error;
   }
   for (const extra of parseExtras(operation.extras)) {
@@ -1387,7 +1400,7 @@ export async function restoreHeldOrphan(transaction: DbExecutor, paths: PathsSet
     await moveOutOfHoldingArea(root, extra.to, extra.from, "Sidecar").catch(() => undefined);
   }
   await removeEmptyHoldingFolders(root, path.dirname(operation.heldPath!));
-  await restoreRemovedLinks(transaction, paths.symlinkDir, parseRemovedLinks(operation.removedLinks));
+  await restoreRemovedLinks(transaction, paths.symlinkDir, removedLinks);
   const timestamp = nowIso();
   // A restored folder is found again by the next storage scan.
   if (operation.targetKind !== "folder") {
