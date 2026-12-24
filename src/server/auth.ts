@@ -176,7 +176,13 @@ export async function authenticate(db: Db, username: string, password: string): 
     await passwordHashing.verify(password, await dummyPasswordHash());
     return null;
   }
-  if (!(await passwordHashing.verify(password, user.passwordHash))) return null;
+  // A password stored in an older format checks faster, or not at all if it cannot be read, which would tell an
+  // existing account from an unknown name. The same dummy check runs beside it, so the slower of the two sets the time.
+  const [matches] = await Promise.all([
+    passwordHashing.verify(password, user.passwordHash),
+    parsePasswordHash(user.passwordHash) === null || passwordNeedsRehash(user.passwordHash) ? dummyPasswordHash().then((dummy) => passwordHashing.verify(password, dummy)) : null
+  ]);
+  if (!matches) return null;
   if (user.disabledAt) return null;
   const rehashed = await rehashIfNeeded(db, user, password);
   if (!rehashed) return { user, rehashed };
