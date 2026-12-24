@@ -40,6 +40,8 @@ def main(argv):
         with open(CALLS, "a", encoding="utf-8") as handle:
             handle.write(json.dumps({"args": argv, "cwd": cwd}) + "\n")
     with open(STATE, encoding="utf-8") as handle:
+        # Another stack's start may be writing the file right now.
+        fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
         state = json.load(handle)
     if not state.get("daemon", True):
         print("Cannot connect to the Docker daemon", file=sys.stderr)
