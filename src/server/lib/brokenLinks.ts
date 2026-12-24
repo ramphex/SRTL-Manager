@@ -29,7 +29,7 @@ export const brokenLinkJump = { factor: 3, minimum: 50 } as const;
 export const brokenLinkRule =
   `Deleting is blocked while a storage location the links point into looks down or empty, and when the broken count is at least ${brokenLinkJump.factor} times ` +
   `the full scan before it and at least ${brokenLinkJump.minimum} higher. A mount that restarts during a scan makes every link into it look broken. ` +
-  "A full symlink scan with the mount up clears the jump: either the links work again, or the scan finds the same number and confirms them.";
+  "The jump clears when a full symlink scan with the mount up finds the links working again, or when you confirm that the files really are gone.";
 
 export function isBrokenLinkJump(current: number, previous: number): boolean {
   return current >= previous * brokenLinkJump.factor && current - previous >= brokenLinkJump.minimum;
@@ -115,17 +115,32 @@ export async function currentBrokenLinkCount(db: Db): Promise<number> {
   return Number(row?.value ?? 0);
 }
 
-/** A jump in broken links that a mount restart would explain, or null. */
+// How far back the count from before a jump is looked for.
+const spikeHistoryScans = 500;
+
+/**
+ * A jump in broken links that a mount restart would explain, or null. The count is compared with the last full scan
+ * before the jump, however many scans found the same high number since: half-mounted storage gives the same wrong
+ * answer every time. Only a lower count or a person's confirmation ends it.
+ */
 export async function brokenLinkSpike(db: Db, currentCount: number): Promise<BrokenLinkSafety["spike"]> {
   const sections = (await getSectionSettings(db)).sections;
   if (sections.length === 0) return null;
-  const [latest, previous] = await wholeLibrarySymlinkScans(db, sections, 2);
-  if (!latest) return null;
-  if (previous && isBrokenLinkJump(latest.brokenLinks, previous.brokenLinks)) {
+  const scans = await wholeLibrarySymlinkScans(db, sections, spikeHistoryScans);
+  if (scans.length === 0) return null;
+  let baseline: number | null = null;
+  let jumped = false;
+  for (const scan of scans.reverse()) {
+    const accepted = scan.confirmedBrokenLinks !== null && !isBrokenLinkJump(scan.brokenLinks, scan.confirmedBrokenLinks);
+    jumped = baseline !== null && !accepted && isBrokenLinkJump(scan.brokenLinks, baseline);
+    if (!jumped) baseline = scan.brokenLinks;
+  }
+  const latest = scans[scans.length - 1]!;
+  if (jumped) {
     return {
-      current: latest.brokenLinks,
-      previous: previous.brokenLinks,
-      message: `The last full symlink scan found ${latest.brokenLinks.toLocaleString()} broken links, up from ${previous.brokenLinks.toLocaleString()} in the full scan before it. That looks like a storage mount that dropped during the scan. Run a full symlink scan with the mount up before deleting.`
+      current: Math.max(latest.brokenLinks, currentCount),
+      previous: baseline!,
+      message: `The last full symlink scan found ${latest.brokenLinks.toLocaleString()} broken links, up from ${baseline!.toLocaleString()} before. That looks like a storage mount that is down or half mounted. Run a full symlink scan with the mount up, or confirm that these files are gone.`
     };
   }
   if (isBrokenLinkJump(currentCount, latest.brokenLinks)) {

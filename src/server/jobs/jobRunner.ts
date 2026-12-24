@@ -46,6 +46,7 @@ import { currentLinkRow, removeExpectedSymlink, resolveCopyFailures } from "./sy
 import { arrDiskCheckConfigured, runArrDiskCheck } from "../lib/arrDiskCheck";
 import { brokenLinkMountChecks, brokenLinkRows, brokenLinkSafety, brokenLinkTargetRoot, brokenTargetState, linkFileName, mountWarning } from "../lib/brokenLinks";
 import { extraLinkCovering, type ExtraSymlinks } from "../lib/extraSymlinkFolders";
+import { currentLinkCounts, EmptiedSectionsError, recordLinkDrops } from "../lib/linkDrops";
 import { assertStorageMounted } from "../lib/storageMounts";
 import { runWatchSyncJob, type WatchSyncJobOptions } from "../lib/watchSyncEngine";
 import { runBackup, type BackupRuntime } from "../lib/backups";
@@ -420,7 +421,9 @@ async function normalizeScanOptions(db: Db, options: ScanOptions = defaultScanOp
     symlinkSections,
     localSections,
     ...(titleScopes ? { titleScopes } : {}),
-    ...(legacySections ? { sections: legacySections } : {})
+    ...(legacySections ? { sections: legacySections } : {}),
+    ...(options.scanSymlinks && !titleScopes && options.confirmFewerLinks && Object.keys(options.confirmFewerLinks).length > 0 ? { confirmFewerLinks: options.confirmFewerLinks } : {}),
+    ...(options.scanSymlinks && !titleScopes && options.confirmBrokenLinks !== undefined ? { confirmBrokenLinks: options.confirmBrokenLinks } : {})
   };
 }
 
@@ -2944,7 +2947,9 @@ export class JobRunner {
       !requestedOptions.titleScopes?.length &&
       normalizeAdvancedSettings(await getJsonSetting<unknown>(this.db, "advancedSettings", {})).scan.includeRemoteWithSymlinkScans &&
       !(await this.storageScanActive([{ resourceType: "inventory_scope", resourceKey: JSON.stringify(["remote", "*"]), access: "exclusive" }]));
-    if (includeRemote && scheduling !== "per_folder") {
+    // The broken link count is only compared between scans of the whole library, so its confirmation needs one job.
+    const perFolder = scheduling === "per_folder" && requestedOptions.confirmBrokenLinks === undefined;
+    if (includeRemote && !perFolder) {
       // A separate remote job keeps a symlink scan from becoming one exclusive combined scan.
       const jobIds = [await this.startScan(requestedOptions)];
       try {
@@ -2955,7 +2960,7 @@ export class JobRunner {
       return jobIds;
     }
     const normalizedOptions = includeRemote ? { ...requestedOptions, scanRemote: true } : requestedOptions;
-    if (scheduling !== "per_folder" || normalizedOptions.titleScopes?.length) return [await this.startScan(normalizedOptions)];
+    if (!perFolder || normalizedOptions.titleScopes?.length) return [await this.startScan(normalizedOptions)];
 
     const selectedSymlinkSections = normalizedOptions.scanSymlinks ? normalizedOptions.symlinkSections ?? [] : [];
     const selectedLocalSections = normalizedOptions.scanLocal ? normalizedOptions.localSections ?? [] : [];
@@ -2964,7 +2969,8 @@ export class JobRunner {
     const splitJobs: ScanOptions[] = requestedOptions.scanRemote ? [remoteJob] : [];
     for (const section of orderedSections) {
       if (selectedSymlinkSections.includes(section)) {
-        splitJobs.push({ scanSymlinks: true, scanLocal: false, scanRemote: false, symlinkSections: [section], localSections: [] });
+        const seen = normalizedOptions.confirmFewerLinks?.[section];
+        splitJobs.push({ scanSymlinks: true, scanLocal: false, scanRemote: false, symlinkSections: [section], localSections: [], ...(seen === undefined ? {} : { confirmFewerLinks: { [section]: seen } }) });
       }
       if (selectedLocalSections.includes(section)) {
         splitJobs.push({ scanSymlinks: false, scanLocal: true, scanRemote: false, symlinkSections: [], localSections: [section] });
@@ -4520,7 +4526,8 @@ export class JobWorker {
           liveTotals.totalLinks = activity.checkedLinks;
           await ctx.setProgress(scanProgressPayload(normalizedOptions, "scanning", activity.message, liveTotals, activity));
         },
-        await requiredStorageRootsForScan(this.db, normalizedOptions)
+        await requiredStorageRootsForScan(this.db, normalizedOptions),
+        normalizedOptions.scanSymlinks ? await currentLinkCounts(this.db) : undefined
       );
       await ctx.setProgress(scanProgressPayload(normalizedOptions, "indexing", "Writing scan results to the inventory database", result.inventory));
       for (const issue of result.storageScanIssues) {
@@ -4591,9 +4598,11 @@ export class JobWorker {
       await ctx.confirmStorageUp?.();
       const finalized = await ctx.finishCompleted(async (leaseDb) => {
         if (ctx.signal.aborted) throw (ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error("Scan indexing was cancelled"));
+        const linksBefore = await currentLinkCounts(leaseDb);
         const inventory = await persistScanResult(leaseDb, result, jobId, async () => ctx.signal.aborted, {
           headerChecks: { enabled: headerChecksEnabled, results: headerRun?.results }
         });
+        await recordLinkDrops(leaseDb, normalizedOptions, normalizedOptions.symlinkSections ?? configuredSections.sections, linksBefore);
         if (ctx.signal.aborted) throw (ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error("Scan indexing was cancelled"));
         await leaseDb.update(schema.scanRuns).set({ status: "completed", finishedAt: nowIso(), errorMessage: null, ...inventory }).where(eq(schema.scanRuns.id, scanRun.id));
         await completeOnboardingScan(leaseDb, jobId);
@@ -4645,7 +4654,10 @@ export class JobWorker {
       await ctx.withLeaseDb(async (leaseDb) => {
         await leaseDb.update(schema.scanRuns).set({ status: "failed", finishedAt: nowIso(), errorMessage: errorMessage(error) }).where(eq(schema.scanRuns.id, scanRun.id));
       });
-      await ctx.setProgress(scanProgressPayload(normalizedOptions, "failed", errorMessage(error)));
+      await ctx.setProgress({
+        ...(scanProgressPayload(normalizedOptions, "failed", errorMessage(error)) as Record<string, unknown>),
+        ...(error instanceof EmptiedSectionsError && !normalizedOptions.titleScopes?.length ? { emptiedSections: error.sections } : {})
+      });
       throw error;
     }
   }

@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import { linkedFileCondition } from "../lib/headerChecks";
 import path from "node:path";
 import { and, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
-import type { HeldOrphanFile, OrphanCameBackAfterPurge, OrphanCategory, OrphanPurgeItem, OrphanPurgeItemOutcome, OrphanPurgeItemPage, OrphanInUseReason, OrphanSkippedInUse, OrphanLeftoverFolder, OrphanProtectedKind, OrphanPurgeMode, OrphanReview, OrphanReviewItem, OrphanReviewLabel, OrphanSizeComparison, PathsSettings, SectionSettings, StorageRootType } from "../../shared/types";
+import type { HeldOrphanFile, LinkDrop, OrphanCameBackAfterPurge, OrphanCategory, OrphanPurgeItem, OrphanPurgeItemOutcome, OrphanPurgeItemPage, OrphanInUseReason, OrphanSkippedInUse, OrphanLeftoverFolder, OrphanProtectedKind, OrphanPurgeMode, OrphanReview, OrphanReviewItem, OrphanReviewLabel, OrphanSizeComparison, PathsSettings, SectionSettings, StorageRootType } from "../../shared/types";
 import { getJsonSetting, getSectionSettings, nowIso, type Db, type DbExecutor } from "../db/database";
 import * as schema from "../db/schema";
 import { ConflictError, publicErrorMessage } from "../errors";
@@ -15,6 +15,7 @@ import { removeExpectedSymlink } from "./symlinkCleanup";
 import { holdingFolderName, isCoveredByPath, isMediaFile, isPathInside, pathAndAncestors } from "../lib/media";
 import { effectiveIntegrity } from "../lib/mediaIntegrity";
 import { buildTitleIndex, matchReleaseTitles, releaseKeyOf, releaseNameOf, type IndexedTitle, type TitleIndex } from "../lib/releaseTitles";
+import { linkDropWarning, openLinkDrops } from "../lib/linkDrops";
 import { assertStorageMounted } from "../lib/storageMounts";
 import { completeSymlinkScanTimes, getInventoryScanTimestamps } from "../lib/scanner";
 import { unresolvedCopyReconciliation } from "./copyReconciliation";
@@ -255,7 +256,7 @@ async function sectionFolderMayHoldLinks(symlinkDir: string, section: string): P
   }
 }
 
-export async function symlinkInventoryStaleness(db: DbExecutor, now = Date.now()): Promise<{ at: string | null; warning: string | null }> {
+export async function symlinkInventoryStaleness(db: DbExecutor, now = Date.now()): Promise<{ at: string | null; warning: string | null; linkDrops?: LinkDrop[] }> {
   const settings = await getSectionSettings(db);
   const sectionsWithLinks = new Set(
     (await db.execute<{ section: string }>(sql`select distinct section from media_links where missing_since is null`)).rows.map((row) => row.section)
@@ -278,8 +279,9 @@ export async function symlinkInventoryStaleness(db: DbExecutor, now = Date.now()
   if (settings.sections.length === 0) return { at, warning: "No library folders are set up yet, so there is nothing to compare files against." };
   const rescan = "Run a full symlink scan of those folders before purging, so linked files are not treated as orphans. A rescan of a single title does not count.";
   if (never.length > 0) return { at, warning: `No complete symlink scan has finished for ${never.join(", ")}. ${rescan}` };
-  if (stale.length > 0) return { at, warning: `The last complete symlink scan of ${stale.join(", ")} started more than 24 hours ago. ${rescan}` };
-  return { at, warning: null };
+  const linkDrops = await openLinkDrops(db, settings);
+  if (stale.length > 0) return { at, linkDrops, warning: `The last complete symlink scan of ${stale.join(", ")} started more than 24 hours ago. ${rescan}` };
+  return { at, linkDrops, warning: linkDrops.length > 0 ? linkDropWarning(linkDrops) : null };
 }
 
 function ancestorDirectories(paths: Iterable<string>): Set<string> {
@@ -504,6 +506,7 @@ export async function listOrphanReview(db: Db, rootType: StorageRootType, holdDa
     symlinkInventoryAt: staleness.at,
     storageInventoryAt: storageInventory,
     staleWarning: staleness.warning,
+    linkDrops: staleness.linkDrops ?? [],
     storageStaleWarning: storageStaleness(storageInventory, now),
     extraSymlinks: { folders: extra.folders, linkCount: extra.linkCount, unmatchedCount: extra.unmatchedCount, problems: extra.problems },
     skippedInUse: skippedInUseSummary(rows.length - shownRows.length, folders),

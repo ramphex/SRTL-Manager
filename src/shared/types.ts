@@ -199,6 +199,18 @@ export interface ScanOptions {
   titleScopes?: ScanTitleScope[];
   /** Legacy scan folder scope; accepted as a fallback for older clients. */
   sections?: string[];
+  /** Library folders whose symlinks really are gone, each with the number the person saw left. */
+  confirmFewerLinks?: Record<string, number>;
+  /** The number of broken links the person confirmed as real. */
+  confirmBrokenLinks?: number;
+}
+
+/** A library folder that lost many symlinks at once. */
+export interface LinkDrop {
+  section: string;
+  title: string;
+  previous: number;
+  current: number;
 }
 
 export interface AuditSettings {
@@ -480,7 +492,7 @@ export interface BrokenLinkSafety {
   // Deleting and rescanning are refused while this is true.
   blocked: boolean;
   mounts: BrokenLinkMountCheck[];
-  // Set when the broken count jumped far above the full scan before; cleared by the next full scan that agrees.
+  // Set when the broken count jumped far above the full scan before; cleared when the count drops or someone confirms it.
   spike: { current: number; previous: number; message: string } | null;
   // One sentence per reason the page is blocked, ready to show.
   warnings: string[];
@@ -856,6 +868,8 @@ export interface OrphanReview {
   symlinkInventoryAt: string | null;
   storageInventoryAt: string | null;
   staleWarning: string | null;
+  // Library folders that lost many symlinks at once; purging is blocked until that is confirmed. Absent from older servers.
+  linkDrops?: LinkDrop[];
   // Informational only: purges re-check every file on disk.
   storageStaleWarning: string | null;
   // Symlink folders kept by other tools. Any problem here blocks purging.

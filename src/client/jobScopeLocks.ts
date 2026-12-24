@@ -69,7 +69,9 @@ export function scanOptionsFromJob(job: JobRecord): Partial<ScanOptions> | null 
   const progress = recordFromUnknown(job.progress);
   const options = recordFromUnknown(job.options) ?? recordFromUnknown(progress?.options) ?? progress;
   if (!options) return null;
+  const confirmed = recordFromUnknown(options.confirmFewerLinks);
   return {
+    ...(confirmed ? { confirmFewerLinks: Object.fromEntries(Object.entries(confirmed).filter((entry): entry is [string, number] => typeof entry[1] === "number")) } : {}),
     scanSymlinks: options.scanSymlinks === true,
     scanLocal: options.scanLocal === true,
     scanRemote: options.scanRemote === true,

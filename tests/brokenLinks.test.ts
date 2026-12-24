@@ -78,11 +78,11 @@ async function insertBrokenLink(itemName: string, fileName: string, options: { s
   return { id: row!.id, linkPath, targetPath };
 }
 
-async function insertFullScan(brokenLinks: number, startedAt: string): Promise<void> {
+async function insertFullScan(brokenLinks: number, startedAt: string, options: Record<string, unknown> = {}): Promise<void> {
   const job = await first(ctx.database.db.insert(schema.jobs).values({ type: "scan", status: "completed", createdAt: startedAt, startedAt, finishedAt: startedAt, progress: "{}" }).returning({ id: schema.jobs.id }));
   await ctx.database.db.execute(sql`
     insert into scan_runs (job_id, status, options, started_at, finished_at, total_links, remote_links, local_links, broken_links, other_links, non_media_links, actionable_remote_links, assigned_remote_links)
-    values (${job!.id}, 'completed', ${JSON.stringify({ scanSymlinks: true, scanLocal: false, scanRemote: false })}, ${startedAt}, ${startedAt}, 0, 0, 0, ${brokenLinks}, 0, 0, 0, 0)
+    values (${job!.id}, 'completed', ${JSON.stringify({ scanSymlinks: true, scanLocal: false, scanRemote: false, ...options })}, ${startedAt}, ${startedAt}, 0, 0, 0, ${brokenLinks}, 0, 0, 0, 0)
   `);
 }
 
@@ -240,7 +240,7 @@ describe("broken link review", () => {
     await expect(fs.readlink(link.linkPath)).resolves.toBe(link.targetPath);
   });
 
-  it("blocks deletes after a jump in broken links until a full scan agrees", async () => {
+  it("blocks deletes after a jump in broken links until the count drops or someone confirms it", async () => {
     const cookie = await createAdminSession();
     const link = await insertBrokenLink("Quiet Harbor (2011)", "quiet.harbor.mkv");
     await insertFullScan(2, "2026-11-20T03:00:00.000Z");
@@ -250,8 +250,26 @@ describe("broken link review", () => {
     const refused = await ctx.app.inject({ method: "POST", url: "/api/broken-links/delete", headers: { cookie }, payload: { mediaLinkIds: [link.id] } });
     expect(refused.statusCode).toBe(409);
 
-    // A second full scan finds the same number, so the links are really broken.
+    // Half-mounted storage gives the same wrong number every time, so scanning again does not settle it.
     await insertFullScan(398, "2026-11-22T03:00:00.000Z");
+    await insertFullScan(401, "2026-11-23T03:00:00.000Z");
+    expect((await review(cookie)).safety).toMatchObject({ blocked: true, spike: { current: 401, previous: 2 } });
+
+    // The confirmation covers what the person saw, and later scans that find about the same.
+    const confirm = await ctx.app.inject({ method: "POST", url: "/api/scans", headers: { cookie }, payload: { scanSymlinks: true, confirmBrokenLinks: 401 } });
+    expect(confirm.statusCode).toBe(200);
+    expect((await ctx.jobs.getJob(confirm.json<{ jobId: number }>().jobId))?.options).toMatchObject({ confirmBrokenLinks: 401 });
+    await insertFullScan(401, "2026-11-24T03:00:00.000Z", { confirmBrokenLinks: 401 });
+    expect((await review(cookie)).safety).toMatchObject({ blocked: false, spike: null });
+    await insertFullScan(420, "2026-11-25T03:00:00.000Z");
+    expect((await review(cookie)).safety).toMatchObject({ blocked: false, spike: null });
+  });
+
+  it("clears a jump when the links work again", async () => {
+    const cookie = await createAdminSession();
+    await insertFullScan(2, "2026-11-20T03:00:00.000Z");
+    await insertFullScan(400, "2026-11-21T03:00:00.000Z");
+    await insertFullScan(3, "2026-11-22T03:00:00.000Z");
     expect((await review(cookie)).safety).toMatchObject({ blocked: false, spike: null });
   });
 

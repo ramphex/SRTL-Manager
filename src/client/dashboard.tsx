@@ -7,6 +7,7 @@ import type { AuditOptions, AuditSettings, JobRecord, ScanOptions, StorageRootTy
 import type { NowPlayingStream } from "../shared/nowPlaying";
 import type { WatchSyncState } from "../shared/watchSync";
 import { api, request } from "./api";
+import { EmptiedSectionsAction } from "./confirmScan";
 import { useAccess } from "./access";
 import { TerminateJobDialog } from "./App";
 import {
@@ -304,6 +305,7 @@ function JobsBox() {
               </span>
               <span className="dash-muted">{agoLabel(job.finishedAt ?? job.createdAt)}</span>
               <CopyRetryAction job={job} compact />
+              <EmptiedSectionsAction job={job} compact />
               <Link to="/logs" search={{ job: job.id }} className="dash-link">Details</Link>
             </li>
           ))}
