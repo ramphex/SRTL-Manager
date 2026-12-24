@@ -1,3 +1,10 @@
+# Container logs are rotated: at most 5 files of 10 MB for each service.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "5"
+
 services:
   postgres:
     image: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
@@ -13,8 +20,27 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    # The image starts as root only to give the data folder to its postgres user,
+    # then runs as that user. These are the only privileges that step needs.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
     security_opt:
       - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /var/run/postgresql:size=1m,mode=1777
+    # The process limits are far above what SRTL uses and only stop a runaway.
+    # Memory is unlimited unless set in .env: a safe number depends on the host.
+    pids_limit: 1024
+    mem_limit: ${SRTL_POSTGRES_MEMORY_LIMIT:-0}
+    logging: *logging
 
   # Applies database schema updates once, then exits before the API starts.
   migrate:
@@ -35,6 +61,7 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    logging: *logging
     depends_on:
       postgres:
         condition: service_healthy
@@ -97,6 +124,9 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    pids_limit: 1024
+    mem_limit: ${SRTL_API_MEMORY_LIMIT:-0}
+    logging: *logging
     depends_on:
       postgres:
         condition: service_healthy
@@ -142,11 +172,20 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    pids_limit: 4096
+    mem_limit: ${SRTL_WORKER_MEMORY_LIMIT:-0}
+    logging: *logging
     depends_on:
       postgres:
         condition: service_healthy
       api:
         condition: service_healthy
+
+# To keep the secret key out of the containers' environment, see "Secret key" in
+# the README.
+# secrets:
+#   srtl_secret_key:
+#     file: ./secrets/srtl_secret_key
 
 # Shared network for a reverse proxy container (see the api service).
 # networks:

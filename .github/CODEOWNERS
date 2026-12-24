@@ -1,0 +1,9 @@
+# Changes to what is built, published and installed ask the maintainer for a review.
+/.github/               @ramphex
+/Dockerfile             @ramphex
+/docker/                @ramphex
+/docker-compose.yml     @ramphex
+/package.json           @ramphex
+/package-lock.json      @ramphex
+/scripts/               @ramphex
+/host/                  @ramphex

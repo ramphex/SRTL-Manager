@@ -21,9 +21,10 @@ on:
 permissions:
   contents: read
 
-# A run started by hand gets its own group, so it neither cancels nor is cancelled by the checks of a push.
+# A newer push cancels the checks of an older one. Every run started by hand gets a group of its own, so it cancels
+# nothing and nothing cancels it.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && '-dispatch' || '' }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -56,7 +57,7 @@ jobs:
           node-version: 26
           cache: npm
       - run: npm ci
-      - run: npm audit --audit-level=high
+      - run: npm audit --audit-level=moderate
       - run: npm run typecheck
       - run: npm run lint
 
@@ -274,94 +275,19 @@ jobs:
       MAXMIND_ACCOUNT_ID: ${{ secrets.MAXMIND_ACCOUNT_ID }}
       MAXMIND_LICENSE_KEY: ${{ secrets.MAXMIND_LICENSE_KEY }}
 
+  # Two publications never overlap; a second one waits for the first.
   publish-beta:
     if: github.event_name == 'workflow_dispatch' && inputs.publish_beta == true
     needs: verify
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    concurrency:
+      group: publish-image-beta
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: version
-        name: Validate beta publication
-        run: |
-          if [[ "$GITHUB_REF_NAME" != "beta" ]]; then
-            echo "Beta images may only be published from the beta branch."
-            exit 1
-          fi
-          version="$(node -p 'require("./package.json").version')"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[1-9][0-9]*$ ]]; then
-            echo "Beta versions must use the form 0.1.2-beta.1."
-            exit 1
-          fi
-          echo "value=$version" >> "$GITHUB_OUTPUT"
-      - name: Validate container definition
-        run: docker build --check .
-      # The scan build and the publish build share this value, so the published image
-      # carries the packages that were scanned. It changes daily to refresh them.
-      - id: apt-refresh
-        name: Record the package refresh date
-        run: echo "value=$(date -u +%F)" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      # Scanned before anything is pushed, so a public version tag never points at an image that failed the scan.
-      - name: Build the image for scanning
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          platforms: linux/amd64
-          load: true
-          push: false
-          tags: srtl-manager:beta-scan
-          build-args: APT_REFRESH=${{ steps.apt-refresh.outputs.value }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Scan the beta image before publishing
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: srtl-manager:beta-scan
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
-          severity: CRITICAL,HIGH
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: metadata
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/srtl-manager
-          tags: |
-            type=raw,value=${{ steps.version.outputs.value }}
-      # Provenance and SBOM attestations are attached by BuildKit and need no OIDC token.
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.metadata.outputs.tags }}
-          labels: ${{ steps.metadata.outputs.labels }}
-          build-args: APT_REFRESH=${{ steps.apt-refresh.outputs.value }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          provenance: mode=max
-          sbom: true
-      - name: Scan the published beta image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ghcr.io/${{ github.repository_owner }}/srtl-manager:${{ steps.version.outputs.value }}
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
-          severity: CRITICAL,HIGH
-      - name: Promote the verified image to beta
-        env:
-          IMAGE_REF: ghcr.io/${{ github.repository_owner }}/srtl-manager
-          VERSION: ${{ steps.version.outputs.value }}
-        run: docker buildx imagetools create --tag "$IMAGE_REF:beta" "$IMAGE_REF:$VERSION"
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/publish-image.yml
+    with:
+      channel: beta
+      ref: ${{ github.sha }}

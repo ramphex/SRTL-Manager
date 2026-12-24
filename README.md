@@ -85,15 +85,31 @@ docker compose logs api | grep "Setup token"
 
 It is also saved in the API container as `/tmp/srtl-data/setup-token` (`docker compose exec api cat /tmp/srtl-data/setup-token`). Without Compose, use `docker logs <api container name>`. The token works once; until setup is done, a new one is printed each time the API container starts. See [Accounts, sessions and security activity](docs/accounts-and-sessions.md).
 
-The default configuration follows the current stable `latest` image. Pin `SRTL_IMAGE` to a numbered image tag when repeatable deployments are more important than automatically following stable updates.
+The default configuration follows the current stable `latest` image. Pin `SRTL_IMAGE` to a numbered image tag when repeatable deployments are more important than automatically following stable updates, or to a digest (`ghcr.io/ramphex/srtl-manager@sha256:...`) to always run exactly the image you checked. See [Verifying the image](#verifying-the-image).
 
 > **Beta builds:** When a beta image is available, set `SRTL_IMAGE=ghcr.io/ramphex/srtl-manager:beta` in `.env`. Beta builds contain newer work that has not yet been promoted to a stable release.
+
+### Verifying the image
+
+Releases after 0.1.6-beta.7 carry a signed build provenance statement: proof that GitHub Actions built the image from this repository. Check it with the [GitHub CLI](https://cli.github.com/), after `gh auth login`:
+
+```bash
+gh attestation verify oci://ghcr.io/ramphex/srtl-manager:latest --repo ramphex/SRTL-Manager --signer-workflow ramphex/SRTL-Manager/.github/workflows/publish-image.yml
+```
+
+It prints the image's digest and the commit and workflow that built it, and fails for an image that was not built that way. Put that digest in `SRTL_IMAGE` to run exactly the image you verified. If it finds no attestation for a release, look at that release's notes: a problem at GitHub's signing service does not hold up a release.
 
 ## Deployment Model
 
 `.env` is the single source of truth for deployment-owned paths, credentials, host binding, and ports. Persistent database files stay in `./data` beside `docker-compose.yml`; that path does not need configuration. Numbered storage-location variables keep deployment identity separate from friendly names managed in Settings > Library. Friendly names, section names, display order, policies, and user preferences live in Postgres.
 
-The API receives read-only root mounts. The worker alone receives writable roots for copy and path-migration jobs. Postgres is reachable only inside the Compose network.
+The API receives read-only root mounts. The worker alone receives writable roots for copy and path-migration jobs. Postgres is reachable only inside the Compose network. Every service runs with a read-only root filesystem and without Linux capabilities, except the few the Postgres image needs at startup to take ownership of its data folder.
+
+### Logs and limits
+
+Each service keeps at most 5 log files of 10 MB. To use another logging driver, override `logging` in a `docker-compose.override.yml`.
+
+Process limits are set far above normal use. Memory is not limited by default, because a safe number depends on your library and host. To set limits, add `SRTL_API_MEMORY_LIMIT`, `SRTL_WORKER_MEMORY_LIMIT` or `SRTL_POSTGRES_MEMORY_LIMIT` to `.env`, for example `4g`, and run `docker compose up -d`. Leave plenty of room over what `docker stats` shows during your largest scan, audit and backup: a container that reaches its limit is stopped and restarted, which interrupts its jobs, and Node.js sizes its own memory from the limit.
 
 ### Worker concurrency
 
@@ -174,9 +190,32 @@ Keep `.env`, `.env.backup.*`, and database dump files private. Dumps contain acc
 Saved media server tokens and keys and Radarr and Sonarr API keys are encrypted with AES-256-GCM using `SRTL_SECRET_KEY`, so a database dump alone does not reveal them. Back up the key with every database backup, but store it separately from the dumps, for example in a password manager. Restoring a dump needs the same key.
 
 - **Without the key, the saved credentials cannot be recovered.** SRTL refuses to start with a different key and names the key the credentials need. If the original key is lost, start once with `SRTL_DISCARD_UNREADABLE_CREDENTIALS=true`: SRTL removes only the credentials it cannot read, then you sign in with Plex and enter the API keys again in Settings, and remove the setting.
-- `SRTL_SECRET_KEY_FILE` can name a file holding the key instead, such as a Docker secret.
+- `SRTL_SECRET_KEY_FILE` can name a file holding the key instead, such as a Docker secret. This keeps the key out of the containers' environment, where `docker inspect` shows it. See [Reading the key from a file](#reading-the-key-from-a-file).
 - Outside Docker, when neither setting is given, SRTL creates `secret.key` in its data directory (`SRTL_DATA_DIR`, by default `data/` in the working directory) with mode 0600 on first start and logs where it is. Back that file up. SRTL never creates a key in a temporary directory, where it would be lost on restart.
 - **Upgrading:** the first start after the upgrade encrypts the existing saved credentials in place (database migration 26). Set `SRTL_SECRET_KEY` in `.env` before upgrading Docker installs, and take a database backup first as usual.
+
+#### Reading the key from a file
+
+1. Write the existing key to a file that only `SRTL_UID` can read, next to `docker-compose.yml`:
+
+   ```bash
+   mkdir -p secrets
+   (umask 077 && sed -n 's/^SRTL_SECRET_KEY=//p' .env > secrets/srtl_secret_key)
+   sudo chown "$(sed -n 's/^SRTL_UID=//p' .env)" secrets/srtl_secret_key
+   ```
+
+2. In `docker-compose.yml`, uncomment the `secrets` block at the end. In `migrate`, `api` and `worker`, replace the `SRTL_SECRET_KEY` line with the file setting and give the service the secret:
+
+   ```yaml
+       environment:
+         SRTL_SECRET_KEY_FILE: /run/secrets/srtl_secret_key
+       secrets:
+         - srtl_secret_key
+   ```
+
+3. Check that the file holds the key, remove `SRTL_SECRET_KEY` from `.env`, and run `docker compose up -d`. Keep your separate copy of the key.
+
+The database password has no file setting yet. Postgres is not published outside the Compose network.
 
 ## Development
 
@@ -193,7 +232,7 @@ npm ci
 npm run dev
 ```
 
-Development defaults are `http://localhost:5178` for the UI and port `3009` for the API. Run the complete local verification set with:
+Development defaults are `http://localhost:5178` for the UI and port `3009` for the API. The UI also answers on the machine's network address, so other devices can test it; it hands out only the files the pages load, never `data/`, backups or `.env`. Run the complete local verification set with:
 
 ```bash
 npm run check
@@ -205,7 +244,7 @@ Stop the disposable database with `docker stop srtl-manager-dev-postgres`. To us
 
 Scheduled backups need `pg_dump` and `pg_restore` version 17 or newer on the machine running the worker; set `SRTL_PG_BIN_DIR` if they are not first on `PATH`. Without them, Settings > Backups says what is missing and the rest of the app is unaffected.
 
-The optional `npm run sync:server` helper synchronizes source to an existing development server selected by `SRTL_REMOTE` (or `SRTL_REMOTE_HOST`). It preserves remote `.env`, data, dependencies, and logs, refuses an unrelated non-empty destination, and supports a non-mutating preview with `SRTL_SYNC_DRY_RUN=1`. A normal first sync initializes the destination marker that later syncs require.
+The optional `npm run sync:server` helper synchronizes source to an existing development server selected by `SRTL_REMOTE` (or `SRTL_REMOTE_HOST`). Set `SRTL_REMOTE_USER` to choose the SSH account for `SRTL_REMOTE_HOST`; without it, SSH uses its own default. It never sends local `.env` files, data, secrets, or database dumps, preserves the remote ones along with dependencies and logs, refuses an unrelated non-empty destination, and supports a non-mutating preview with `SRTL_SYNC_DRY_RUN=1`. A normal first sync initializes the destination marker that later syncs require.
 
 ## Releases And Contributions
 

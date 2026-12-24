@@ -1,0 +1,242 @@
+name: Publish Image
+
+# Builds, scans and publishes the container image. ci.yml calls it for a beta and release.yml for a stable release, so
+# both go through the same steps.
+#
+# Each job gets only what it needs, and none of them reads the Actions cache: jobs that run npm packages can write to
+# that cache, so nothing in it may reach a published image. For the same reason every action here has its caching off.
+#   build   builds one archive for both platforms. Read-only token; npm runs only inside BuildKit.
+#   scan    scans both platforms in that archive. Read-only token.
+#   push    pushes exactly the scanned archive. The only job that can write packages; it runs no third-party action.
+#   attest  signs a build provenance statement for the pushed digest. It cannot fail the release.
+on:
+  workflow_call:
+    inputs:
+      channel:
+        description: The moving tag to update, beta or latest. It also decides which versions are accepted.
+        required: true
+        type: string
+      ref:
+        description: The commit or tag to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/srtl-manager
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+      digest: ${{ steps.archive.outputs.digest }}
+      archive-sha256: ${{ steps.archive.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - id: version
+        name: Validate the publication
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          case "$CHANNEL" in
+            beta)
+              if [[ "$GITHUB_REF" != "refs/heads/beta" ]]; then
+                echo "Beta images may only be published from the beta branch."
+                exit 1
+              fi
+              if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[1-9][0-9]*$ ]]; then
+                echo "Beta versions must use the form 0.1.2-beta.1."
+                exit 1
+              fi
+              ;;
+            latest)
+              if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "Stable versions must use the form 0.1.0."
+                exit 1
+              fi
+              if [[ "$GITHUB_REF" != "refs/tags/v$version" ]]; then
+                echo "The release tag does not match package version v$version."
+                exit 1
+              fi
+              git fetch --no-tags --depth=1 origin main
+              if [[ "$(git rev-parse 'HEAD^{commit}')" != "$(git rev-parse 'FETCH_HEAD^{commit}')" ]]; then
+                echo "Stable releases must point to the current main commit."
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Unknown channel $CHANNEL."
+              exit 1
+              ;;
+          esac
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+      - name: Validate container definition
+        run: docker build --check .
+      # Changes daily, so the image carries the current Debian packages and GeoLite2 edition.
+      - id: apt-refresh
+        name: Record the package refresh date
+        run: echo "value=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: arm64
+          cache-image: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          cache-binary: false
+      - id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=${{ steps.version.outputs.value }}
+      # Provenance and SBOM attestations are attached by BuildKit and need no OIDC token.
+      - name: Build the image archive
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          outputs: type=oci,dest=${{ runner.temp }}/image.tar
+          labels: ${{ steps.metadata.outputs.labels }}
+          build-args: APT_REFRESH=${{ steps.apt-refresh.outputs.value }}
+          provenance: mode=max
+          sbom: true
+      # The later jobs compare the archive with these values, which travel as job outputs and not with the archive.
+      - id: archive
+        name: Record the image digest
+        env:
+          ARCHIVE: ${{ runner.temp }}/image.tar
+        run: |
+          digest="$(tar -xOf "$ARCHIVE" index.json | jq -er 'if (.manifests | length) == 1 then .manifests[0].digest else error("expected one image index") end')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          sha256="$(sha256sum "$ARCHIVE" | cut -d' ' -f1)"
+          echo "Image digest: $digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-archive
+          path: ${{ runner.temp }}/image.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  # Scanned before anything is pushed, so a public version tag never points at an image that failed the scan.
+  scan:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-archive
+          path: ${{ runner.temp }}/image
+      - name: Check and unpack the archive
+        env:
+          ARCHIVE: ${{ runner.temp }}/image/image.tar
+          LAYOUT: ${{ runner.temp }}/layout
+          DIGEST: ${{ needs.build.outputs.digest }}
+          SHA256: ${{ needs.build.outputs.archive-sha256 }}
+        run: |
+          echo "$SHA256  $ARCHIVE" | sha256sum -c -
+          mkdir "$LAYOUT"
+          tar -xf "$ARCHIVE" -C "$LAYOUT"
+          # Trivy scans one image, so each platform gets a layout with the same files and an index that names only it.
+          for arch in amd64 arm64; do
+            mkdir "$LAYOUT/$arch"
+            ln -s ../blobs "$LAYOUT/$arch/blobs"
+            cp "$LAYOUT/oci-layout" "$LAYOUT/$arch/"
+            jq -e --arg arch "$arch" '
+              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)]
+              | if length == 1 then {schemaVersion: 2, manifests: .} else error("expected one image for " + $arch) end
+            ' "$LAYOUT/blobs/sha256/${DIGEST#sha256:}" | tee "$LAYOUT/$arch/index.json"
+            test -s "$LAYOUT/$arch/index.json"
+          done
+      - name: Scan the amd64 image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          input: ${{ runner.temp }}/layout/amd64
+          cache: "false"
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+      - name: Scan the arm64 image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          input: ${{ runner.temp }}/layout/arm64
+          cache: "false"
+          skip-setup-trivy: "true"
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+  push:
+    needs: [build, scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      packages: write
+    env:
+      CHANNEL: ${{ inputs.channel }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+      SHA256: ${{ needs.build.outputs.archive-sha256 }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-archive
+          path: ${{ runner.temp }}/image
+      - name: Check the archive
+        run: echo "$SHA256  $RUNNER_TEMP/image/image.tar" | sha256sum -c -
+      # skopeo comes with the runner. It copies every platform and attestation unchanged. --insecure-policy only skips
+      # skopeo's own signature policy file; the checksum above and the digest below are what identify the image.
+      - name: Push the scanned image and update the moving tag
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/registry-auth.json"
+          skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$REGISTRY_TOKEN"
+          trap 'skopeo logout ghcr.io' EXIT
+          for tag in "$VERSION" "$CHANNEL"; do
+            skopeo --insecure-policy copy --all --preserve-digests --retry-times 3 "oci-archive:$RUNNER_TEMP/image/image.tar" "docker://$IMAGE:$tag"
+            published="sha256:$(skopeo inspect --raw "docker://$IMAGE:$tag" | sha256sum | cut -d' ' -f1)"
+            if [[ "$published" != "$DIGEST" ]]; then
+              echo "::error::$IMAGE:$tag has digest $published instead of $DIGEST."
+              exit 1
+            fi
+          done
+          {
+            echo "Published \`$IMAGE:$VERSION\` and \`$IMAGE:$CHANNEL\`"
+            echo
+            echo "\`$DIGEST\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The image is already public here, so when signing fails the run still succeeds. Re-running this one job tries again.
+  attest:
+    needs: [build, push]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.build.outputs.digest }}
