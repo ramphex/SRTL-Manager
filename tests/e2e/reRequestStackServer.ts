@@ -15,6 +15,7 @@ import { persistSectionSettings } from "../../src/server/lib/sectionSettings";
 import { createSonarrInstance, saveSonarrSettings } from "../../src/server/lib/sonarr";
 import { readSetupToken } from "../authHelpers";
 import { arrMockApiKey as apiKey, closeArrMocks, fakeRadarr, fakeSonarr, mockMovie } from "../reRequestMocks";
+import { recordSymlinkScan } from "../scanFixtures";
 import { createTestDatabase } from "../testDb";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
@@ -62,6 +63,7 @@ async function localFile(section: string, itemName: string, relativePath: string
 }
 
 for (const section of ["movies", "movies4k", "shows"]) await localFile(section, "Keeper (1999)", "Keeper.mkv", { integrity: "ok" });
+await recordSymlinkScan(db);
 
 const setup = await app.app.inject({ method: "POST", url: "/api/auth/setup", payload: { setupToken: readSetupToken(app), username: "the-owner", password: ownerPassword, confirmPassword: ownerPassword } });
 const owner = String(setup.headers["set-cookie"]).split(";")[0]!;
