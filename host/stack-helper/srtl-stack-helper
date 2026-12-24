@@ -3765,9 +3765,13 @@ def boot_command(cfg: Config, action: str) -> int:
             changes.remove(dropin_path)
         else:
             dockerd = dockerd_of(exec_start)
-            code, output = run_command([dockerd, "--help"], timeout=30)
-            if "--restart" not in output:
-                raise SetupError(f"{dockerd} has no --restart flag (exit {code}). This Docker version cannot hold its containers at boot, so the ordered start stays off.")
+            # The flag is deprecated, and --help hides it. With --version dockerd still refuses a flag
+            # it does not know, and otherwise prints its version and starts nothing.
+            code, output = run_command([dockerd, "--restart=false", "--version"], timeout=30)
+            if code in (124, 127):
+                raise SetupError(f"cannot check whether {dockerd} accepts --restart=false: {output.strip()[:200]}")
+            if code != 0:
+                raise SetupError(f"{dockerd} does not accept --restart=false (exit {code}). This Docker version cannot hold its containers at boot, so the ordered start stays off.")
             changes.write(dropin_path, dropin_text(exec_start), 0o644)
         changes.write(unit_path, BOOT_UNIT_TEXT, 0o644)
         systemctl_run(cfg.systemctl, "daemon-reload")

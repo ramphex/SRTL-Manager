@@ -314,7 +314,21 @@ describe.skipIf(!runnable)("installing srtl-stack-helper", () => {
     expect((await run(scratch, "sh", [installerPath, "--helper-file", helperPath, "--srtl-dir", scratch.srtl, "--no-restart"])).code).toBe(0);
     const dockerd = path.join(scratch.base, "usr-bin", "dockerd");
     await fs.mkdir(path.dirname(dockerd));
-    await fs.writeFile(dockerd, "#!/bin/sh\necho '      --restart                Restart containers (deprecated)'\n", { mode: 0o755 });
+    // Like Docker 24 to 29: the help hides the deprecated flag, and an unknown flag fails even with --version.
+    const fakeDockerd = (accepted: string) => `#!/bin/sh
+version=
+for arg in "$@"; do
+  case "$arg" in
+    --help) echo '  --debug'; exit 0 ;;
+    --version) version=1 ;;
+    ${accepted}) ;;
+    *) echo "unknown flag: $arg" >&2; exit 125 ;;
+  esac
+done
+[ -n "$version" ] || { echo started >> "${scratch.base}/dockerd-started"; exit 1; }
+echo 'Docker version 29.0.0'
+`;
+    await fs.writeFile(dockerd, fakeDockerd("--restart=false"), { mode: 0o755 });
     const fragment = path.join(scratch.base, "docker.service");
     await fs.writeFile(fragment, `[Unit]\nDescription=Docker\n\n[Service]\nType=notify\n# ExecStart=/not/this\nExecStart=${dockerd} -H fd:// \\\n    --containerd=/run/containerd/containerd.sock\nExecReload=/bin/kill -s HUP $MAINPID\n`);
     const dropinDir = path.join(scratch.root, "etc/systemd/system/docker.service.d");
@@ -344,10 +358,11 @@ describe.skipIf(!runnable)("installing srtl-stack-helper", () => {
     expect(await calls(scratch)).toEqual(["systemctl disable srtl-stack-boot.service", "systemctl daemon-reload"]);
 
     // A Docker without --restart: nothing is written.
-    await fs.writeFile(dockerd, "#!/bin/sh\necho '  --debug'\n", { mode: 0o755 });
+    await fs.writeFile(dockerd, fakeDockerd("--debug"), { mode: 0o755 });
     const refused = await installed(scratch, "boot", "enable");
     expect(refused.code).toBe(1);
-    expect(refused.output).toContain("has no --restart flag");
+    expect(refused.output).toContain("does not accept --restart=false");
+    expect(await exists(path.join(scratch.base, "dockerd-started"))).toBe(false);
     expect(await exists(dropinDir)).toBe(false);
     expect(await exists(path.join(scratch.root, "etc/systemd/system/srtl-stack-boot.service"))).toBe(false);
 

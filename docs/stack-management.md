@@ -350,7 +350,7 @@ sudo srtl-stack-helper boot enable
 ```
 
 It reads `docker.service`, finds the line that starts `dockerd`, checks that this
-Docker still has the `--restart` flag, and writes a drop-in that adds
+Docker still accepts the `--restart` flag, and writes a drop-in that adds
 `--restart=false` to that line
 (`/etc/systemd/system/docker.service.d/zz-srtl-no-autostart.conf`). It also
 installs and enables `srtl-stack-boot.service`. Nothing restarts now: the change
