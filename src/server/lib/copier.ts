@@ -8,10 +8,10 @@ import { defaultCopyJobBehaviorSettings } from "../../shared/advancedSettings";
 import type { AuditMode, CopyDirection, CopyJobBehaviorSettings, CopyLocalConflictStrategy, MediaLinkRow, PathsSettings, StorageRootType } from "../../shared/types";
 import { ConflictError } from "../errors";
 import { isMediaFile, isPathInside } from "./media";
-import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, assertReadableRegularFile, setCreatedMode, withFilesystemTimeout } from "./filesystemSafety";
+import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, assertReadableRegularFile, FilesystemTimeoutError, setCreatedMode, StorageReadError, withFilesystemTimeout } from "./filesystemSafety";
 import { childEnvironment, localInputArgs } from "./mediaCommands";
 import { appendBoundedOutput, commandTimeoutMs, terminateChildProcess } from "./processSafety";
-import { describeInspectionFailure, evaluateFfmpegValidation, inspectMediaContent, readMatroskaTail, reportsPrematureEnd, type MediaExpectation, type MediaInspection } from "./mediaIntegrity";
+import { describeInspectionFailure, evaluateFfmpegValidation, FfmpegErrorLog, inspectMediaContent, readMatroskaTail, reportsPrematureEnd, type MediaExpectation, type MediaInspection } from "./mediaIntegrity";
 
 const copyDirectoryMode = 0o755;
 const copyFileMode = 0o644;
@@ -21,6 +21,8 @@ export interface CopyCommandResult {
   output: string;
   // Set when ffmpeg validation accepted a file with something worth showing on the job.
   warning?: string;
+  // What went wrong while reading, when the command itself could not finish.
+  error?: unknown;
 }
 
 export interface CopyCommandRunner {
@@ -304,7 +306,7 @@ async function compareFilesWithProgress(sourcePath: string, targetPath: string, 
     await emitByteProgress(reportProgress, progressState, bytesProcessed, totalBytes, true);
     return { status: "pass", output: "" };
   } catch (error) {
-    return { status: "fail", output: error instanceof Error ? error.message : String(error) };
+    return { status: "fail", output: error instanceof Error ? error.message : String(error), error };
   } finally {
     await Promise.all([sourceFile.close(), targetFile.close()]);
   }
@@ -357,7 +359,7 @@ export async function runFfmpegWithProgress(mode: AuditMode, targetPath: string,
         ? ["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1", ...localInputArgs, "-i", targetPath, "-map", "0:V:0?", "-map", "0:a:0?", "-c", "copy", "-f", "null", nullOutputPath()]
         : ["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1", ...localInputArgs, "-i", targetPath, "-map", "0:V:0?", "-map", "0:a:0?", "-sn", "-dn", "-f", "null", nullOutputPath()];
     const child = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"], env: childEnvironment() });
-    let output = "";
+    const errorLog = new FfmpegErrorLog();
     let killTimer: ReturnType<typeof setTimeout> | null = null;
     const abort = () => {
       if (settled) return;
@@ -410,7 +412,7 @@ export async function runFfmpegWithProgress(mode: AuditMode, targetPath: string,
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
-      output = appendBoundedOutput(output, chunk);
+      errorLog.push(chunk);
     });
     child.on("error", (error) => {
       if (settled) return;
@@ -428,8 +430,9 @@ export async function runFfmpegWithProgress(mode: AuditMode, targetPath: string,
       progressChain
         .then(async () => {
           if (canReportProgress && code === 0) await emitByteProgress(reportProgress, progressState, totalBytes, totalBytes, true);
-          const matroskaTail = code === 0 && reportsPrematureEnd(output) ? await readMatroskaTail(targetPath, signal) : null;
-          resolve(evaluateFfmpegValidation({ exitCode: code, stderr: output, reachedSeconds, durationSeconds, matroskaTail }));
+          const { stderr, backwardTimestamps } = errorLog.finish();
+          const matroskaTail = code === 0 && reportsPrematureEnd(stderr) ? await readMatroskaTail(targetPath, signal) : null;
+          resolve(evaluateFfmpegValidation({ exitCode: code, stderr, reachedSeconds, durationSeconds, matroskaTail, backwardTimestamps }));
         })
         .catch((error: unknown) => reject(error instanceof Error ? error : new Error(String(error))));
     });
@@ -586,6 +589,18 @@ function isRetryableTransferError(error: unknown): boolean {
   const code = transferErrorCode(error);
   if (code && retryableTransferErrorCodes.has(code)) return true;
   return error instanceof Error && /timed out|temporarily unavailable/i.test(error.message);
+}
+
+/**
+ * Whether a copy failed because storage did not answer, and not because of what is in the file. Such a file may well
+ * copy fine a few minutes later.
+ */
+export function isStorageReadFailure(error: unknown): boolean {
+  for (let current = error; current && typeof current === "object"; current = "cause" in current ? current.cause : null) {
+    if (current instanceof FilesystemTimeoutError || current instanceof StorageReadError) return true;
+    if ("code" in current && typeof current.code === "string" && retryableTransferErrorCodes.has(current.code)) return true;
+  }
+  return false;
 }
 
 async function waitForSourceRetry(signal?: AbortSignal): Promise<void> {
@@ -754,7 +769,7 @@ async function requireMatchingMediaBytes(
 ): Promise<void> {
   const cmp = await compareMediaBytes(runner, sourcePath, targetPath, reportProgress, baseUpdate, message, signal);
   if (cmp.status === "fail") {
-    throw new Error(`Byte compare failed: ${cmp.output || "cmp exited non-zero"}`);
+    throw new Error(`Byte compare failed: ${cmp.output || "cmp exited non-zero"}`, { cause: cmp.error });
   }
 }
 
@@ -927,7 +942,10 @@ export async function copyMediaLink(
     await reportCopyProgress(reportProgress, { stage: "preparing", message: "Checking source media content", sourcePath, linkPath: link.linkPath, sizeBytes: sourceStatBefore.size });
     const inspection = await runner.inspectSource(sourcePath, sourceExpectation, signal);
     throwIfAborted(signal);
-    if (inspection.status === "fail") throw new Error(`Source media failed preflight checks: ${describeInspectionFailure(inspection)}`);
+    if (inspection.status === "fail") {
+      const message = `Source media failed preflight checks: ${describeInspectionFailure(inspection)}`;
+      throw inspection.readFailed ? new StorageReadError(message) : new Error(message);
+    }
   }
   const destinationPath = copyDestinationPath(link, paths, destinationRootType);
   assertInside(destinationRoot, destinationPath, "Destination path");

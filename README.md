@@ -11,7 +11,7 @@ SRTL Manager is a local-first web app for inventorying and maintaining a symlink
 - Per-location storage policies using editable friendly names, set per library folder so a 4K copy and a 1080p copy of the same title can live in different places, plus an Unassigned queue for newly discovered titles. Each folder can optionally give new titles a [default policy](docs/default-policy.md).
 - [Fast and deep audits](docs/audits.md) of titles, folders and selections, with a size and time estimate before each one, and an optional nightly fast audit of local files.
 - Nightly verified database backups with retention, and a warning on every page if one fails or is overdue. See [database backups](docs/backups.md).
-- Bidirectional copies with live progress, transient transfer retry, conflict handling, configurable verification, source/title risk checks, and source media checks that reject hollow, zero-filled, truncated, or unreadable files before transferring.
+- Bidirectional copies with live progress, later retries for files whose storage stops answering, conflict handling, configurable verification, source/title risk checks, and source media checks that reject hollow, zero-filled, truncated, or unreadable files before transferring.
 - Safe job termination, complete event timelines, restart recovery, and durable per-file copy journals.
 - Configurable parallel job and copy-file execution with database-backed overlap protection.
 - Required path-change review before different configured roots or storage mount sources can affect managed links.

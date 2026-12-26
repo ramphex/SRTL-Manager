@@ -101,6 +101,8 @@ export interface MediaInspection {
   problems: string[];
   warnings: string[];
   durationSeconds: number | null;
+  // The only problem was that storage stopped delivering the file, so it may pass later.
+  readFailed?: boolean;
 }
 
 export interface MediaProbe {
@@ -125,6 +127,8 @@ export interface FfmpegRunOutcome {
   reachedSeconds: number | null;
   durationSeconds: number | null;
   matroskaTail?: MatroskaTail | null;
+  // Packets stamped earlier than the one before them, which FfmpegErrorLog counts instead of keeping every line.
+  backwardTimestamps?: number;
 }
 
 export interface FfmpegValidation {
@@ -153,6 +157,12 @@ const fatalFfmpegPatterns = [prematureEndPattern, ...otherFatalFfmpegPatterns];
 // Packet and decoder complaints also appear in playable recordings; a handful are tolerated, a burst is not.
 const damagePattern = /Packet corrupt|error while decoding|concealing \d+ (?:DC|AC|MV) errors|Invalid NAL unit|corrupt (?:decoded )?frame/i;
 const tolerableDamageLines = 10;
+const timestampOrderPattern = /non monotonically increasing dts to muxer in stream \d+: (-?\d+) >= (-?\d+)/;
+// Recordings and joined files have a few jumps back in time; thousands mean a track is out of order.
+const tolerableBackwardTimestamps = 2_000;
+// What ffprobe prints when the storage under a file fails, as opposed to content it cannot parse.
+const probeReadErrorPattern = /\bRead error\b|Input\/output error/i;
+const overflowMarker = "[earlier command output truncated]";
 
 function bytesLabel(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
@@ -332,11 +342,14 @@ export async function inspectMediaContent(
   }
 
   let durationSeconds: number | null = null;
+  let probeReadFailed = false;
   // Skip the probe when the header is already known to be junk; ffprobe would only restate it.
   if (!problems.some((problem) => /starts with zero|does not match/.test(problem))) {
     const probe = await (options.prober ?? probeMedia)(filePath, options.signal);
-    if (!probe.ok) problems.push(`ffprobe could not read the file: ${probe.error.split("\n")[0]}`);
-    else {
+    if (!probe.ok) {
+      problems.push(`ffprobe could not read the file: ${probe.error.split("\n")[0]}`);
+      probeReadFailed = probeReadErrorPattern.test(probe.error);
+    } else {
       durationSeconds = probe.durationSeconds;
       if (!probe.streamTypes.includes("video")) problems.push("No video stream found");
       if (durationSeconds === null) warnings.push("Duration is not reported");
@@ -355,7 +368,7 @@ export async function inspectMediaContent(
     problems.push(`Duration is ${minutesLabel(durationSeconds)}, under half of the ${minutesLabel(expectation.runtimeSeconds)} runtime ${expectation.source} expects; this looks like a sample or partial file`);
   }
 
-  return { status: problems.length ? "fail" : "pass", problems, warnings, durationSeconds };
+  return { status: problems.length ? "fail" : "pass", problems, warnings, durationSeconds, ...(probeReadFailed && problems.length === 1 ? { readFailed: true } : {}) };
 }
 
 export function describeInspectionFailure(inspection: MediaInspection): string {
@@ -389,6 +402,42 @@ export function matroskaDeclaredEnd(head: Buffer): number | null {
   if (!segment) return null;
   const end = segmentOffset + 4 + segment.length + segment.value;
   return Number.isSafeInteger(end) ? end : null;
+}
+
+/**
+ * Collects what ffmpeg prints without letting one repeated complaint push out the rest. Tracks with very short packets,
+ * such as TrueHD, get equal timestamps because Matroska rounds to a millisecond: hundreds of thousands of lines for a
+ * healthy file. Those are left out, and jumps back in time are counted.
+ */
+export class FfmpegErrorLog {
+  private kept = "";
+  private partial = "";
+  private backward = 0;
+
+  push(chunk: Buffer | string): void {
+    const lines = (this.partial + chunk.toString()).split(/\r?\n/);
+    this.partial = lines.pop() ?? "";
+    // ffmpeg ends every message with a line break, so an endless line is not one of the messages looked for here.
+    if (this.partial.length > 64 * 1024) {
+      lines.push(this.partial);
+      this.partial = "";
+    }
+    const wanted = lines.filter((line) => this.keep(line));
+    if (wanted.length > 0) this.kept = appendBoundedOutput(this.kept, `${wanted.join("\n")}\n`);
+  }
+
+  finish(): { stderr: string; backwardTimestamps: number } {
+    if (this.partial && this.keep(this.partial)) this.kept = appendBoundedOutput(this.kept, this.partial);
+    this.partial = "";
+    return { stderr: this.kept, backwardTimestamps: this.backward };
+  }
+
+  private keep(line: string): boolean {
+    const order = timestampOrderPattern.exec(line);
+    if (!order) return true;
+    if (Number(order[1]) > Number(order[2])) this.backward += 1;
+    return false;
+  }
 }
 
 export function reportsPrematureEnd(stderr: string): boolean {
@@ -434,14 +483,18 @@ function shortTailWarning(outcome: FfmpegRunOutcome, lines: string[]): string | 
 export function evaluateFfmpegValidation(outcome: FfmpegRunOutcome): FfmpegValidation {
   const lines = outcome.stderr.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (outcome.exitCode !== 0) return { status: "fail", output: outcome.stderr.trim() || "ffmpeg exited non-zero" };
-  // Error-level output only overflows the capture buffer when a file is badly damaged.
-  if (outcome.stderr.startsWith("[earlier command output truncated]")) return { status: "fail", output: `ffmpeg reported more errors than could be recorded; last: ${lines.at(-1) ?? ""}` };
+  // Other error-level output only overflows the capture buffer when a file is badly damaged.
+  const overflowed = outcome.stderr.startsWith(overflowMarker);
   const fatal = lines.find((line) => fatalFfmpegPatterns.some((pattern) => pattern.test(line)));
-  const warning = fatal ? shortTailWarning(outcome, lines) : null;
+  const warning = fatal && !overflowed ? shortTailWarning(outcome, lines) : null;
   if (fatal && !warning) return { status: "fail", output: fatal };
   const damage = lines.filter((line) => damagePattern.test(line));
   if (damage.length > tolerableDamageLines) {
-    return { status: "fail", output: `${damage.length} damaged packet or decoding errors, first: ${damage[0]}` };
+    return { status: "fail", output: `${overflowed ? "More than " : ""}${damage.length} damaged packet or decoding errors, first: ${damage[0]}` };
+  }
+  if (overflowed) return { status: "fail", output: `ffmpeg reported more errors than could be recorded; last: ${lines.at(-1) ?? ""}` };
+  if ((outcome.backwardTimestamps ?? 0) > tolerableBackwardTimestamps) {
+    return { status: "fail", output: `${outcome.backwardTimestamps} packets are stamped earlier than the one before them; a track is out of order` };
   }
   if (outcome.durationSeconds && outcome.reachedSeconds !== null && isStreamShort(outcome.reachedSeconds, outcome.durationSeconds)) {
     return { status: "fail", output: `Stream ends at ${minutesLabel(outcome.reachedSeconds)} of a stated ${minutesLabel(outcome.durationSeconds)}; the file is truncated` };

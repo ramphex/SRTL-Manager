@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runFfmpegWithProgress } from "../src/server/lib/copier";
-import { containerSignatureMatches, evaluateFfmpegValidation, inspectMediaContent, isHollowAllocation, matroskaDeclaredEnd, maximumMatroskaShortfallBytes, probeMedia, readMatroskaTail, type MatroskaTail, type MediaProber } from "../src/server/lib/mediaIntegrity";
+import { containerSignatureMatches, evaluateFfmpegValidation, FfmpegErrorLog, inspectMediaContent, isHollowAllocation, matroskaDeclaredEnd, maximumMatroskaShortfallBytes, probeMedia, readMatroskaTail, type MatroskaTail, type MediaProber } from "../src/server/lib/mediaIntegrity";
 
 const mkvHeader = Buffer.from([0x1a, 0x45, 0xdf, 0xa3]);
 const healthyProbe: MediaProber = async () => ({ ok: true, error: "", durationSeconds: 60, streamTypes: ["video", "audio"] });
@@ -138,6 +138,47 @@ describe("ffmpeg validation evaluation", () => {
   });
 });
 
+describe("repeated ffmpeg messages", () => {
+  const healthy = { exitCode: 0, reachedSeconds: 599.5, durationSeconds: 600 };
+  const order = (last: number, next: number) => `[null @ 0x1] Application provided invalid, non monotonically increasing dts to muxer in stream 1: ${last} >= ${next}\n`;
+  const validate = (chunks: string[]) => {
+    const log = new FfmpegErrorLog();
+    for (const chunk of chunks) log.push(chunk);
+    return evaluateFfmpegValidation({ ...healthy, ...log.finish() });
+  };
+
+  it("accepts any number of equal timestamps, also when a message is split between two reads", () => {
+    const text = Array.from({ length: 20_000 }, (_, index) => order(index, index)).join("");
+    expect(validate([text.slice(0, 777_777), text.slice(777_777)])).toEqual({ status: "pass", output: "" });
+  });
+
+  it("names the damage that comes with them, before or after", () => {
+    const flood = order(5, 5).repeat(20_000);
+    const premature = "[matroska,webm @ 0x1] File ended prematurely";
+    expect(validate([`${premature}\n`, flood])).toEqual({ status: "fail", output: premature });
+    expect(validate([flood, premature])).toEqual({ status: "fail", output: premature });
+  });
+
+  it("accepts a few jumps back in time and fails a track that is out of order", () => {
+    expect(validate([order(90, 10).repeat(20)]).status).toBe("pass");
+    expect(validate([order(1_282_080, 1_206_912).repeat(43_399)])).toEqual({ status: "fail", output: "43399 packets are stamped earlier than the one before them; a track is out of order" });
+  });
+
+  it("still fails when other messages overflow", () => {
+    expect(validate(["[x @ 0x1] something else went wrong\n".repeat(20_000)]).output).toContain("ffmpeg reported more errors than could be recorded");
+  });
+});
+
+describe("probe read errors", () => {
+  it("marks a source whose storage failed under ffprobe, unless something else is wrong too", async () => {
+    const filePath = await writeFile("probe-read-error.mkv", mkvLike(1024 * 1024));
+    const prober: MediaProber = async () => ({ ok: false, error: "[matroska,webm @ 0x55] Read error", durationSeconds: null, streamTypes: [] });
+    expect(await inspectMediaContent(filePath, { prober })).toMatchObject({ status: "fail", readFailed: true });
+    expect((await inspectMediaContent(filePath, { prober, expectation: { source: "Radarr", sizeBytes: 5 * 1024 * 1024 } })).readFailed).toBeUndefined();
+    expect((await inspectMediaContent(filePath, { prober: async () => ({ ok: false, error: "Invalid data found when processing input", durationSeconds: null, streamTypes: [] }) })).readFailed).toBeUndefined();
+  });
+});
+
 describe("short Matroska tails", () => {
   const premature = "[matroska,webm @ 0x1] File ended prematurely";
   const matroskaTail: MatroskaTail = { missingBytes: 48, sizeBytes: 1_000_000, durationSeconds: 600 };
@@ -207,6 +248,14 @@ describe("short Matroska tails", () => {
     const clean = evaluateFfmpegValidation({ ...shortTail, stderr: "" });
     expect(clean.status).toBe("pass");
     expect(clean.warning).toBeUndefined();
+  });
+});
+
+describe.runIf(hasFfmpeg)("real TrueHD tracks", () => {
+  it("passes a healthy file in both validation modes", async () => {
+    const filePath = path.join(root, "truehd.mkv");
+    execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "20", "-c:v", "mpeg4", "-c:a", "truehd", "-strict", "-2", filePath]);
+    for (const mode of ["fast", "deep"] as const) expect((await runFfmpegWithProgress(mode, filePath)).status).toBe("pass");
   });
 });
 

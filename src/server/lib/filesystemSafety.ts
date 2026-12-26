@@ -28,6 +28,9 @@ function configuredTimeoutMs(): number {
 /** Storage did not answer in time. What was asked of it may still happen. */
 export class FilesystemTimeoutError extends Error {}
 
+/** Storage could not deliver part of a file. It says nothing about the file itself. */
+export class StorageReadError extends Error {}
+
 export async function withFilesystemTimeout<T>(operation: Promise<T>, description: string, timeoutMs = configuredTimeoutMs()): Promise<T> {
   let timeout: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_resolve, reject) => {

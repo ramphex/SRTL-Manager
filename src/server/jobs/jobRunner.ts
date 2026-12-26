@@ -13,6 +13,7 @@ import {
   copyMediaLink,
   CopyReconciliationRequiredError,
   defaultCopyRunner,
+  isStorageReadFailure,
   parseCopyFileIdentity,
   readCopyFileIdentity,
   type CopyFileIdentity,
@@ -25,7 +26,7 @@ import type { MediaExpectation } from "../lib/mediaIntegrity";
 import { deletedTitleLinksForJob, executeOrphanPurgeOperation, extraSymlinksForPurge, findCameBack, followLinksBeforeDeleting, KeepsComingBackError, linkToFolderAbove, markCameBack, maxDeleteRounds, noteListedOnly, operationsForJob, recheckCandidates, restoreHeldOrphan, purgeableDamagedFiles, purgeableLeftoverFolders, purgeableOrphans, queueReRequestsForJob, rootPathFor, symlinkInventoryStaleness, titleRelativePath } from "./orphanPurge";
 import { queueRescansForJob, queueSearchesForRemovedLinks, rescanSummaryText, titlesWithReRequest, type DeletedTitleLinks } from "../lib/reRequests";
 import type { ArrRescanSummary } from "../../shared/reRequests";
-import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, canonicalPathForClaim, openFileWithTimeout, sameEntry, withFilesystemTimeout } from "../lib/filesystemSafety";
+import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, canonicalPathForClaim, openFileWithTimeout, sameEntry, StorageReadError, withFilesystemTimeout } from "../lib/filesystemSafety";
 import { isMediaFile, isPathInside } from "../lib/media";
 import { isPathConfigurationBlocked, runPathMigration, storageRootIsProven } from "../lib/pathConfiguration";
 import { completeOnboardingScan } from "../lib/onboarding";
@@ -38,6 +39,7 @@ import { CopyTransferLimiter } from "./copyLimiter";
 import { jobPageConditions, type JobPageQuery } from "./jobPage";
 import { jobPageSize, maxJobPageSize } from "../../shared/jobLabels";
 import { runKeyedPool } from "./copyPool";
+import { copyReadRetryDelaysMs, copyReadRetryWaitMs, minutesText, ReadFailureStreak, type DeferredCopy } from "./copyReadRetry";
 import { isCopySourceLink, planCopyRetry, type CopyRetryPlanning, type CopyRetryResult } from "./copyRetry";
 import { listCopyReconciliation, reconcileProvablySettledCopyOperations, unresolvedCopyReconciliation } from "./copyReconciliation";
 import { discardPartialCopy, PartialCopyDiscardError, previewPartialCopyDiscard } from "./partialCopyDiscard";
@@ -262,6 +264,8 @@ export interface JobWorkerOptions {
   purgeRecheckWait?: (ms: number, signal: AbortSignal) => Promise<void>;
   // How a purge waits before it looks for another copy at a path it just deleted. Tests swap it.
   purgeSettleWait?: (ms: number, signal: AbortSignal) => Promise<void>;
+  // How a copy waits before it tries files again whose read failed. Resolves early when the signal aborts. Tests swap it.
+  copyReadRetryWait?: (ms: number, signal: AbortSignal) => Promise<void>;
   // Why file work must wait now, or null. While it gives a reason, jobs that read or change library files are
   // not claimed and running ones are paused and requeued (required mounts and stack management; see
   // stackHeldJobTypes). `fresh` asks without any cached answer.
@@ -3705,6 +3709,7 @@ export class JobWorker {
   private readonly backupRuntime: JobWorkerOptions["backup"];
   private readonly purgeRecheckWait: NonNullable<JobWorkerOptions["purgeRecheckWait"]>;
   private readonly purgeSettleWait: NonNullable<JobWorkerOptions["purgeSettleWait"]>;
+  private readonly copyReadRetryWait: NonNullable<JobWorkerOptions["copyReadRetryWait"]>;
   private readonly stackHold: JobWorkerOptions["stackHold"];
   private readonly activeAbortControllers = new Map<number, AbortController>();
   private readonly activeRuns = new Set<Promise<void>>();
@@ -3736,6 +3741,7 @@ export class JobWorker {
     this.backupRuntime = options.backup;
     this.purgeRecheckWait = options.purgeRecheckWait ?? waitUnlessAborted;
     this.purgeSettleWait = options.purgeSettleWait ?? waitUnlessAborted;
+    this.copyReadRetryWait = options.copyReadRetryWait ?? waitUnlessAborted;
     this.stackHold = options.stackHold;
   }
 
@@ -6087,8 +6093,28 @@ export class JobWorker {
         return mutation();
       });
     let cancellationReported = false;
-    const processLink = async (link: MediaLinkRow): Promise<void> => {
-      if (await ctx.isCancelled()) return;
+    // Files whose read failed; they are tried again after the others.
+    let deferred: Array<DeferredCopy<MediaLinkRow>> = [];
+    const readFailures = new ReadFailureStreak();
+    let readPause: Promise<void> | null = null;
+    // One pause at a time holds every lane of the job.
+    const pauseAfterReadFailures = async () => {
+      if (!readPause) {
+        const pauseMs = readFailures.takePause();
+        if (pauseMs === 0) return;
+        readPause = (async () => {
+          await setCopyProgress("preparing", `Reads from storage keep failing; pausing for ${minutesText(pauseMs)}`);
+          await ctx.event("warn", "Reads from storage keep failing; the copy job is paused", { pauseSeconds: pauseMs / 1_000, waitingForRetry: deferred.length });
+          await this.copyReadRetryWait(pauseMs, ctx.signal);
+        })().finally(() => {
+          readPause = null;
+        });
+      }
+      await readPause;
+    };
+    const processLink = async (link: MediaLinkRow, tries = 1): Promise<void> => {
+      await pauseAfterReadFailures();
+      if (ctx.signal.aborted || (await ctx.isCancelled())) return;
       let linkUpdate: Partial<CopyProgressUpdate> | undefined;
       let activeOperationId: number | null = null;
       let filesystemMutationCompleted = false;
@@ -6151,7 +6177,7 @@ export class JobWorker {
         // A file whose header check failed is not copied to local storage; one never checked is checked first.
         if (normalizedOptions.direction === "to_local") {
           const gate = await copyHeaderGate(this.db, link);
-          if (gate.blocked) throw new Error(gate.blocked);
+          if (gate.blocked) throw gate.header?.status === "retry" ? new StorageReadError(gate.blocked) : new Error(gate.blocked);
           if (gate.header?.status === "pass") {
             headerCheckedAt = gate.header.checkedAt;
             linkUpdate = { sourcePath: link.targetPath, linkPath: link.linkPath, sizeBytes: link.sizeBytes ?? undefined, headerCheckedAt };
@@ -6267,6 +6293,7 @@ export class JobWorker {
           releaseTransfer();
         }
         filesystemMutationCompleted = result.status === "copied" || result.status === "repointed";
+        readFailures.succeeded();
         if (result.status === "copied") {
           await ctx.withLeaseDb((leaseDb) => commitCopyOperation(leaseDb, operation.id, link, result));
           copied += 1;
@@ -6335,12 +6362,32 @@ export class JobWorker {
           return;
         }
         if (ctx.signal.aborted) throw (ctx.signal.reason instanceof Error ? ctx.signal.reason : error);
-        failed += 1;
+        const readFailed = isStorageReadFailure(error);
+        if (readFailed) readFailures.failed();
+        const retryLater = readFailed && tries <= copyReadRetryDelaysMs.length;
+        const message = readFailed && tries > 1 ? `Storage could not deliver the whole file in ${tries} tries; part of it may be missing. Last error: ${errorMessage(error)}` : errorMessage(error);
+        // Recorded as failed either way, so a job that stops before the next try still shows it.
         if (activeOperationId && !filesystemMutationCompleted) {
-          await ctx.withLeaseDb((leaseDb) => failCopyOperation(leaseDb, activeOperationId!, errorMessage(error)));
+          await ctx.withLeaseDb((leaseDb) => failCopyOperation(leaseDb, activeOperationId!, message));
         }
-        await setCopyProgress("failed", errorMessage(error), link);
-        await ctx.event("error", errorMessage(error), {
+        if (retryLater) {
+          deferred.push({ item: link, tries, failedAt: Date.now() });
+          current -= 1;
+          await setCopyProgress("preparing", "A read from storage failed; this file is tried again later", link);
+          await ctx.event("warn", "A read from storage failed; this file is tried again later in this job", {
+            direction: normalizedOptions.direction,
+            mediaLinkId: link.id,
+            copyOperationId: activeOperationId,
+            itemName: link.itemName,
+            linkPath: link.linkPath,
+            sourcePath: link.targetPath,
+            error: errorMessage(error)
+          });
+          return;
+        }
+        failed += 1;
+        await setCopyProgress("failed", message, link);
+        await ctx.event("error", message, {
           direction: normalizedOptions.direction,
           mediaLinkId: link.id,
           copyOperationId: activeOperationId,
@@ -6361,6 +6408,28 @@ export class JobWorker {
       },
       () => !ctx.signal.aborted
     );
+    while (deferred.length > 0 && !ctx.signal.aborted) {
+      const round = deferred;
+      deferred = [];
+      const files = round.length === 1 ? "1 file" : `${round.length} files`;
+      const waitMs = copyReadRetryWaitMs(round, Date.now());
+      if (waitMs > 0) {
+        await setCopyProgress("preparing", `Waiting ${minutesText(waitMs)} before trying ${files} again whose read failed`);
+        await this.copyReadRetryWait(waitMs, ctx.signal);
+      }
+      if (ctx.signal.aborted || (await ctx.isCancelled())) break;
+      await ctx.event("info", "Trying files again whose read failed", { files: round.length });
+      await runKeyedPool(
+        round,
+        this.concurrency.copyFileConcurrency,
+        ({ item }) => String(item.id),
+        async ({ item, tries }) => {
+          await processLink(item, tries + 1);
+          await reportCopiedTitles([item]);
+        },
+        () => !ctx.signal.aborted
+      );
+    }
 
     const cancelled = await ctx.isCancelled();
     if (!cancelled && ctx.signal.aborted) {
