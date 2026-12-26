@@ -25,8 +25,8 @@ export interface ParsedSession {
   terminateId: string | null;
   // Jellyfin: whether the client accepts remote or media control commands. Dupelix: the session's canStop.
   remoteControl: boolean;
-  // Changes when the server starts another transcode for the same session, which opens the file again. Only Plex
-  // reports one: its transcode session. A seek that restarts the transcoder within it keeps the key.
+  // Changes when the same session opens a file again. Plex: its transcode session; a seek that restarts the
+  // transcoder within it keeps the key. Dupelix: the version playing. Jellyfin reports none.
   readKey?: string | null;
 }
 
@@ -553,7 +553,7 @@ export function parseJellyfinSession(raw: unknown, now: Date = new Date()): Pars
 // SRTL does not know reads as empty. With the activity.paths scope (an admin's key only) a session carries filePath:
 // the library path as Dupelix opens it under its media root, not resolved, and for a title with several versions
 // the one playing. It is missing or null without the scope or when Dupelix does not know it, and then the card
-// has no local or remote label. Bandwidth is sendRateKbps (revision 167): the rate of bytes actually sent to the
+// has no local or remote label, unless SRTL already had one for that stream. Bandwidth is sendRateKbps (revision 167): the rate of bytes actually sent to the
 // client over about the last 20 seconds, 0 once sending stops (a player buffered ahead). Without it the card shows
 // an estimate from the bitrate. throughputKbps is not read: it is a lifetime burst rate measured inside socket writes,
 // far above what the stream uses, and Dupelix has deprecated it.
@@ -835,6 +835,7 @@ export function parseDupelixSession(raw: unknown, now: Date = new Date()): Parse
     itemKey: titleId,
     // Only the contract's field: a path read from anywhere else could label the wrong file.
     filePath: str(session.filePath),
+    readKey: str(session.versionId),
     posterPath: dupelixPosterPath(titleId),
     terminateId: null,
     // Dupelix says per session whether it can be stopped; the key also needs activity.stop.

@@ -957,8 +957,8 @@ describe("Local or remote on Dupelix streams", () => {
     // A snapshot carries paths too.
     mock.push("snapshot", { sessions: [dupelixSession({ filePath: "/media/movies/Example Movie (2024)/Example Movie (2024).mkv" })] });
     await waitFor(() => view.source(localStream) === "local");
-    // An event without the path drops the label instead of keeping the old one.
-    mock.push("session", dupelixSession({ filePath: null }));
+    // Another version without a path drops the label instead of keeping the old one.
+    mock.push("session", dupelixSession({ filePath: null, versionId: "0c3f7a52-6f0e-4d0b-9f5e-2b7f4f1f9a11" }));
     await waitFor(() => view.source(localStream) === "unknown");
     view.unsubscribe();
   });
@@ -971,11 +971,13 @@ describe("Local or remote on Dupelix streams", () => {
     mock.push("session", { ...dupelixHardwareTranscode(), filePath: remoteFile });
     await waitFor(() => view.source(remoteStream) === "local");
     expect(view.source(localStream)).toBe("remote");
-    // The same path back after an event without one is still the file the stream opened.
-    mock.push("session", dupelixSession({ filePath: null }));
-    await waitFor(() => view.source(localStream) === "unknown");
-    mock.push("session", dupelixSession({ filePath: remoteFile }));
-    await waitFor(() => view.source(localStream) === "remote");
+    // Dupelix stops reporting the path once its library lists the copy. The stream still reads the file it opened,
+    // also when the path is back.
+    for (const [filePath, positionMs] of [[null, 61_000], [remoteFile, 62_000]] as const) {
+      mock.push("session", dupelixSession({ filePath, positionMs }));
+      await waitFor(() => view.latest()!.streams.find((stream) => stream.sessionKey === localStream)!.positionMs === positionMs);
+      expect(view.source(localStream)).toBe("remote");
+    }
     view.unsubscribe();
   });
 

@@ -48,6 +48,7 @@ export class StreamSources {
     const stream = this.stream(session, mappings);
     if (!stream) return unknownSource;
     stream.lastSeenAt = Date.now();
+    if (!session.filePath) return stream.source;
     const fresh = !stream.asked;
     stream.asked = true;
     const lookup = this.resolve(this.serverId, mappings, session.filePath, fresh).then((found) => apply(stream, found), () => undefined);
@@ -62,14 +63,18 @@ export class StreamSources {
     this.expire();
     const known = this.streams.get(session.sessionKey);
     const readKey = session.readKey ?? null;
+    const sameRead = known !== undefined && (readKey === null || known.readKey === readKey);
     const samePlayback = known !== undefined && !differs(known.itemKey, session.itemKey) && !differs(known.playbackId, session.terminateId);
     if (!session.filePath) {
-      if (known && !samePlayback) this.streams.delete(session.sessionKey);
+      // Dupelix stops reporting the file once its library lists the copy instead of the file this stream opened. It
+      // still reads that file, so the label stays.
+      if (samePlayback && sameRead) return known;
+      this.streams.delete(session.sessionKey);
       return null;
     }
     const linkPath = toSrtlPath(session.filePath, mappings);
     // A transcode that appears on a stream that had none opens the file too. One that goes away only finished.
-    if (known && samePlayback && known.linkPath === linkPath && (readKey === null || known.readKey === readKey)) {
+    if (known && samePlayback && known.linkPath === linkPath && sameRead) {
       known.itemKey ??= session.itemKey;
       known.playbackId ??= session.terminateId;
       return known;

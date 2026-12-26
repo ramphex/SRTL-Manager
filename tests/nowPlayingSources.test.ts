@@ -151,6 +151,24 @@ describe("where a stream plays from", () => {
     expect([status("1"), status("2")]).toEqual(["remote", "local"]);
   });
 
+  it("keeps the label when the server stops reporting the file of a running stream", async () => {
+    // Dupelix does this once its library lists the local copy instead of the remote file the stream opened.
+    await watch([plexStream("1"), plexStream("2")], { timing: { graceMs: 20 } });
+    await repoint(movie);
+    const kept = { status: "remote", locationName: "Remote", policy: "location_2" };
+    await update(plexStream("1", { file: null }), plexStream("2", { file: null, playback: "playback-new" }), plexStream("3", { file: null }));
+    expect(source("1")).toEqual(kept);
+    // Nothing is known about another playback, or about a stream that never had a file.
+    expect([status("2"), status("3")]).toEqual(["unknown", "unknown"]);
+    // Also for someone who comes back later, and when the file is reported again.
+    await leaveForLong();
+    comeBack();
+    await live(3);
+    expect(source("1")).toEqual(kept);
+    await update(plexStream("1"), plexStream("2", { playback: "playback-new" }));
+    expect([status("1"), status("2")]).toEqual(["remote", "local"]);
+  });
+
   it("does not read the database again on updates of a running stream", async () => {
     const lookups = vi.spyOn(SourceResolver.prototype as unknown as { lookup: () => Promise<NowPlayingSource> }, "lookup");
     await watch([plexStream("1")]);
