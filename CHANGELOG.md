@@ -9,6 +9,7 @@ All notable changes are documented here. The project follows Semantic Versioning
 - **Now Playing keeps the right local or remote label while a title is copied.** A stream that started from remote storage stays labelled remote until it ends, because the media server keeps reading the file it opened, also when you leave the page and come back later, or when Dupelix stops reporting the file after the copy. A stream started after the copy shows local right away.
 - **Copy jobs ride out storage that stops answering for a while.** A file whose read fails or times out is no longer given up on after half a second. It is tried again after the rest of the job, up to two more times some minutes apart, and the job pauses for a minute when several files in a row cannot be read. A file that still cannot be read is listed as failed, with a note that part of it may be missing.
 - **Healthy files with a Dolby TrueHD track are no longer rejected by media validation** with "ffmpeg reported more errors than could be recorded". Files that really are damaged now fail with the damage named instead of that message.
+- **A complete video is no longer called truncated because its last subtitle stays on screen past the end.** A video that stops while its subtitles go on still fails.
 
 ## [0.1.6] - 2026-12-24
 

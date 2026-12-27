@@ -468,6 +468,39 @@ function isStreamShort(reachedSeconds: number, durationSeconds: number): boolean
   return reachedSeconds < durationSeconds * minimumReachedFraction - reachedSlackSeconds;
 }
 
+const lastingSubtitleWindowSeconds = 600;
+
+function clockSeconds(value: string | undefined): number {
+  const parts = value?.split(":").map(Number) ?? [];
+  return parts.length === 3 ? parts[0]! * 3_600 + parts[1]! * 60 + parts[2]! : Number.NaN;
+}
+
+// A last subtitle that stays on screen past the end of the video makes the container longer than its content.
+// Returns the length to hold the video to: the point it reached when such a subtitle alone explains the rest, and
+// the container's own duration otherwise. A subtitle that starts after the video ended means the video was cut
+// short, also when the video track's own duration agrees with where it stops.
+export async function expectedDurationSeconds(filePath: string, reachedSeconds: number, durationSeconds: number, signal?: AbortSignal): Promise<number> {
+  if (!isStreamShort(reachedSeconds, durationSeconds)) return durationSeconds;
+  const from = Math.max(0, Math.floor(reachedSeconds - lastingSubtitleWindowSeconds));
+  // The range names an end because some ffprobe versions read nothing from an open one.
+  const [video, subtitles] = await Promise.all([
+    spawnCapture("ffprobe", ["-v", "error", ...localInputArgs, "-select_streams", "V:0", "-show_entries", "stream=duration:stream_tags", "-of", "json", filePath], signal),
+    spawnCapture("ffprobe", ["-v", "error", ...localInputArgs, "-select_streams", "s", "-read_intervals", `${from}%+999999`, "-show_entries", "packet=pts_time,duration_time", "-of", "json", filePath], signal)
+  ]);
+  if (video.code !== 0 || subtitles.code !== 0) return durationSeconds;
+  try {
+    const stream = (JSON.parse(video.stdout) as { streams?: Array<{ duration?: string; tags?: Record<string, string> }> }).streams?.[0];
+    const tag = Object.entries(stream?.tags ?? {}).find(([key]) => /^DURATION(?:-|$)/i.test(key))?.[1];
+    const videoSeconds = stream?.duration === undefined ? clockSeconds(tag) : Number(stream.duration);
+    if (!Number.isFinite(videoSeconds) || isStreamShort(reachedSeconds, videoSeconds)) return durationSeconds;
+    const cues = ((JSON.parse(subtitles.stdout) as { packets?: Array<{ pts_time?: string; duration_time?: string }> }).packets ?? []).map((packet) => ({ start: Number(packet.pts_time), end: Number(packet.pts_time) + Number(packet.duration_time) }));
+    if (cues.some((cue) => cue.start > reachedSeconds + reachedSlackSeconds)) return durationSeconds;
+    return cues.some((cue) => cue.end >= durationSeconds - reachedSlackSeconds) ? reachedSeconds : durationSeconds;
+  } catch {
+    return durationSeconds;
+  }
+}
+
 // Returns the warning when a premature end is only a short tail, and null when it has to stay a failure.
 function shortTailWarning(outcome: FfmpegRunOutcome, lines: string[]): string | null {
   const tail = outcome.matroskaTail;

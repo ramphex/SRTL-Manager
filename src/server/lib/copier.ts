@@ -11,7 +11,7 @@ import { isMediaFile, isPathInside } from "./media";
 import { assertDestinationPathInside, assertExistingPathInside, assertPathParentInside, assertReadableRegularFile, FilesystemTimeoutError, setCreatedMode, StorageReadError, withFilesystemTimeout } from "./filesystemSafety";
 import { childEnvironment, localInputArgs } from "./mediaCommands";
 import { appendBoundedOutput, commandTimeoutMs, terminateChildProcess } from "./processSafety";
-import { describeInspectionFailure, evaluateFfmpegValidation, FfmpegErrorLog, inspectMediaContent, readMatroskaTail, reportsPrematureEnd, type MediaExpectation, type MediaInspection } from "./mediaIntegrity";
+import { describeInspectionFailure, evaluateFfmpegValidation, expectedDurationSeconds, FfmpegErrorLog, inspectMediaContent, readMatroskaTail, reportsPrematureEnd, type MediaExpectation, type MediaInspection } from "./mediaIntegrity";
 
 const copyDirectoryMode = 0o755;
 const copyFileMode = 0o644;
@@ -432,7 +432,8 @@ export async function runFfmpegWithProgress(mode: AuditMode, targetPath: string,
           if (canReportProgress && code === 0) await emitByteProgress(reportProgress, progressState, totalBytes, totalBytes, true);
           const { stderr, backwardTimestamps } = errorLog.finish();
           const matroskaTail = code === 0 && reportsPrematureEnd(stderr) ? await readMatroskaTail(targetPath, signal) : null;
-          resolve(evaluateFfmpegValidation({ exitCode: code, stderr, reachedSeconds, durationSeconds, matroskaTail, backwardTimestamps }));
+          const expectedSeconds = code === 0 && durationSeconds && reachedSeconds !== null ? await expectedDurationSeconds(targetPath, reachedSeconds, durationSeconds, signal) : durationSeconds;
+          resolve(evaluateFfmpegValidation({ exitCode: code, stderr, reachedSeconds, durationSeconds: expectedSeconds, matroskaTail, backwardTimestamps }));
         })
         .catch((error: unknown) => reject(error instanceof Error ? error : new Error(String(error))));
     });

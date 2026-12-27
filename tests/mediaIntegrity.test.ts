@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runFfmpegWithProgress } from "../src/server/lib/copier";
-import { containerSignatureMatches, evaluateFfmpegValidation, FfmpegErrorLog, inspectMediaContent, isHollowAllocation, matroskaDeclaredEnd, maximumMatroskaShortfallBytes, probeMedia, readMatroskaTail, type MatroskaTail, type MediaProber } from "../src/server/lib/mediaIntegrity";
+import { containerSignatureMatches, evaluateFfmpegValidation, expectedDurationSeconds, FfmpegErrorLog, inspectMediaContent, isHollowAllocation, matroskaDeclaredEnd, maximumMatroskaShortfallBytes, probeMedia, readMatroskaTail, type MatroskaTail, type MediaProber } from "../src/server/lib/mediaIntegrity";
 
 const mkvHeader = Buffer.from([0x1a, 0x45, 0xdf, 0xa3]);
 const healthyProbe: MediaProber = async () => ({ ok: true, error: "", durationSeconds: 60, streamTypes: ["video", "audio"] });
@@ -256,6 +256,33 @@ describe.runIf(hasFfmpeg)("real TrueHD tracks", () => {
     const filePath = path.join(root, "truehd.mkv");
     execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "20", "-c:v", "mpeg4", "-c:a", "truehd", "-strict", "-2", filePath]);
     for (const mode of ["fast", "deep"] as const) expect((await runFfmpegWithProgress(mode, filePath)).status).toBe("pass");
+  });
+});
+
+describe.runIf(hasFfmpeg)("subtitles that outlast the video", () => {
+  async function withCues(name: string, cues: Array<[from: string, to: string]>): Promise<string> {
+    const subtitles = await writeFile(`${name}.srt`, Buffer.from(cues.map(([from, to], index) => `${index + 1}\n00:${from},000 --> 00:${to},000\nLine ${index + 1}\n`).join("\n")));
+    const filePath = path.join(root, `${name}.mkv`);
+    execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=20", "-f", "lavfi", "-i", "sine=frequency=440:duration=20", "-i", subtitles, "-map", "0:v", "-map", "1:a", "-map", "2:s", "-c:v", "mpeg4", "-c:a", "aac", "-c:s", "srt", filePath]);
+    return filePath;
+  }
+
+  it("passes a complete video whose last subtitle stays on screen past the end", async () => {
+    const filePath = await withCues("lasting-cue", [["00:02", "00:04"], ["00:18", "01:20"]]);
+    for (const mode of ["fast", "deep"] as const) expect((await runFfmpegWithProgress(mode, filePath)).status).toBe("pass");
+  });
+
+  it("fails a video that stops while its subtitles go on, though its own track length agrees", async () => {
+    const filePath = await withCues("cut-short", [["00:18", "01:20"], ["00:40", "00:42"]]);
+    for (const mode of ["fast", "deep"] as const) expect((await runFfmpegWithProgress(mode, filePath)).output).toContain("the file is truncated");
+  });
+
+  it("keeps the container's length when no subtitle explains it or the video stops before its own length", async () => {
+    const filePath = await withCues("unexplained", [["00:01", "00:40"]]);
+    expect(await expectedDurationSeconds(filePath, 20, 40)).toBe(20);
+    expect(await expectedDurationSeconds(filePath, 20, 80)).toBe(80);
+    expect(await expectedDurationSeconds(filePath, 10, 40)).toBe(40);
+    expect(await expectedDurationSeconds(path.join(root, "missing.mkv"), 20, 40)).toBe(40);
   });
 });
 
